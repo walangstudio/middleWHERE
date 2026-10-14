@@ -52,6 +52,7 @@ impl Backend<'_> {
                 .map(|b| control_client::BastionInfo {
                     name: b.name,
                     host: b.host,
+                    port: b.port,
                     pinned: b.pinned_fingerprints,
                 })
                 .collect()),
@@ -86,21 +87,50 @@ impl Backend<'_> {
         }
     }
 
-    fn add_credential(&self, name: &str, user: &str) -> Result<()> {
+    /// `password` None prompts for it (masked).
+    fn add_credential(&self, name: &str, user: &str, password: Option<SecretStr>) -> Result<()> {
+        let password = match password {
+            Some(pw) => pw,
+            None => SecretStr::new(ops::read_secret("backend password: ", false)?),
+        };
         match self {
-            Backend::Direct(t) => ops::add_credential(*t, name, user, false),
-            Backend::Channel(sd) => {
-                let pw = ops::read_secret("backend password: ", false)?;
-                control_client::checked_call(
-                    sd,
-                    &Request::AddCred(CredInputDto {
-                        name: name.to_string(),
-                        backend_user: user.to_string(),
-                        password: SecretStr::new(pw),
-                    }),
-                )
-                .map(|_| ())
-            }
+            Backend::Direct(t) => cred::add(t.state_dir, t.ks, name, user, password),
+            Backend::Channel(sd) => control_client::checked_call(
+                sd,
+                &Request::AddCred(CredInputDto {
+                    name: name.to_string(),
+                    backend_user: user.to_string(),
+                    password,
+                }),
+            )
+            .map(|_| ()),
+        }
+    }
+
+    fn rotate_credential(&self, name: &str, password: SecretStr) -> Result<()> {
+        match self {
+            Backend::Direct(t) => cred::rotate(t.state_dir, t.ks, name, password),
+            Backend::Channel(sd) => control_client::checked_call(
+                sd,
+                &Request::RotateCred {
+                    name: name.to_string(),
+                    password,
+                },
+            )
+            .map(|_| ()),
+        }
+    }
+
+    fn rm_credential(&self, name: &str) -> Result<()> {
+        match self {
+            Backend::Direct(t) => cred::rm(t.state_dir, t.ks, name),
+            Backend::Channel(sd) => control_client::checked_call(
+                sd,
+                &Request::RmCred {
+                    name: name.to_string(),
+                },
+            )
+            .map(|_| ()),
         }
     }
 
@@ -266,8 +296,16 @@ fn run_inner(opts: WizardOpts) -> Result<()> {
             println!("\nChanges applied to the running service.");
         }
     } else {
+        // Repeat any non-default location, or the daemon looks elsewhere.
+        let mut flags = String::from("--user");
+        if let Some(dir) = &opts.state_dir {
+            flags.push_str(&format!(" --state-dir \"{}\"", dir.display()));
+        }
+        if opts.file_keystore {
+            flags.push_str(" --file-keystore");
+        }
         println!("\nDone. Run it (no elevation needed):");
-        println!("  mwsqld --user run");
+        println!("  mwsqld {flags} run");
     }
     Ok(())
 }
@@ -379,23 +417,28 @@ fn run_config_backend(b: &Backend) -> Result<bool> {
 
 fn add_bastions_loop(b: &Backend) -> Result<bool> {
     let mut added = false;
-    while confirm("Add a bastion?", true)? {
+    while confirm("Add a bastion (an SSH jump host)?", false)? {
         let name = prompt_text("Bastion name:")?;
         let host = prompt_text("SSH host:")?;
         let port = prompt_port("SSH port:", 22)?;
         let ssh_user = prompt_text("SSH user:")?;
-        let key_file = match select_index("Auth method:", &["password", "private key file"])? {
-            1 => Some(PathBuf::from(prompt_text("PEM private-key path:")?)),
+        let key_file = match select_index("Auth method:", &["private key file", "password"])? {
+            0 => Some(PathBuf::from(prompt_text(
+                "Private key path (OpenSSH or PEM):",
+            )?)),
             _ => None,
         };
         let fingerprints = match prompt_optional_text(
-            "Pinned host-key fingerprint <algo>:<sha256_b64> (blank to skip):",
+            "Host-key fingerprint (blank to fetch it from the server):",
         )? {
             Some(fp) => vec![fp],
-            None => {
-                println!("{}", unpinned_bastion_warning(&host));
-                vec![]
-            }
+            None => match trust_host_key(&host, port)? {
+                Some(fp) => vec![format!("{}:{}", fp.algo, fp.sha256_b64)],
+                None => {
+                    println!("{}", unpinned_bastion_warning(&host));
+                    vec![]
+                }
+            },
         };
         // add_bastion prompts the password / passphrase in-process (masked).
         match b.add_bastion(ops::BastionInput {
@@ -411,87 +454,141 @@ fn add_bastions_loop(b: &Backend) -> Result<bool> {
                 println!("  added bastion {name}");
                 added = true;
             }
-            Err(e) => eprintln!("  ! {e}"),
+            Err(e) => eprintln!("  ! {e:#}"),
         }
     }
     Ok(added)
+}
+
+/// Trust on first use: fetch the server's host key, show it, and return it to
+/// pin if the operator accepts it. None if they decline or it can't be read.
+fn trust_host_key(host: &str, port: u16) -> Result<Option<HostKeyFingerprint>> {
+    let fp = match ops::fetch_host_key(host, port) {
+        Ok(fp) => fp,
+        Err(e) => {
+            eprintln!("  ! {e:#}");
+            return Ok(None);
+        }
+    };
+    println!("  {host}:{port} presents this host key:");
+    println!("      {} SHA256:{}", fp.algo, fp.sha256_b64);
+    println!(
+        "  Compare it with the server's own (run `ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub`"
+    );
+    println!("  there, or check your provider's console) before you trust it.");
+    Ok(confirm("Trust and pin this key?", true)?.then_some(fp))
 }
 
 fn add_credentials_loop(b: &Backend) -> Result<bool> {
     let mut added = false;
-    while confirm("Add a credential?", true)? {
+    // Envs can create their own login from a URL or inline, so this step is
+    // only for logins shared between several envs.
+    while confirm(
+        "Add a shared credential (a database login several envs reuse)?",
+        false,
+    )? {
         let name = prompt_text("Credential name:")?;
         let user = prompt_text("Backend DB user:")?;
-        match b.add_credential(&name, &user) {
+        match b.add_credential(&name, &user, None) {
             Ok(()) => {
                 println!("  added credential {name}");
                 added = true;
             }
-            Err(e) => eprintln!("  ! {e}"),
+            Err(e) => eprintln!("  ! {e:#}"),
         }
     }
     Ok(added)
 }
 
+/// An env ready to add, and the credential made for it here (if any), which
+/// goes away with it when the env is discarded or fails to add.
+struct PendingEnv {
+    input: ops::EnvInput,
+    created_cred: Option<String>,
+}
+
+impl PendingEnv {
+    fn drop_created_cred(&mut self, b: &Backend, creds: &mut Vec<String>) {
+        if let Some(name) = self.created_cred.take() {
+            match b.rm_credential(&name) {
+                Ok(()) => creds.retain(|c| *c != name),
+                Err(e) => eprintln!("  ! could not remove credential {name}: {e:#}"),
+            }
+        }
+    }
+}
+
 fn add_envs_loop(b: &Backend) -> Result<bool> {
     let mut added = false;
-    // The cred/bastion name lists don't change inside this loop (only envs are
-    // added here), so fetch once up front instead of per iteration.
-    let creds = b.cred_names()?;
+    let mut creds = b.cred_names()?;
     let bastions: Vec<String> = b.bastion_infos()?.into_iter().map(|i| i.name).collect();
-    while confirm("Add an environment (a client listener)?", true)? {
-        if creds.is_empty() {
-            println!("  (no credentials yet — add one first; skipping envs)");
-            break;
-        }
-        let mut pending = prompt_env_input(&creds, bastions.clone())?;
-        // Add, then validate the live connection. On a connect failure, ask the
-        // operator what to do (keep / edit & retry / discard).
-        loop {
-            let name = pending.name.clone();
-            let out = match b.add_env(pending) {
+    while confirm("Add an environment (a database clients connect to)?", true)? {
+        let mut pending = prompt_env_input(b, &mut creds, &bastions)?;
+        'add: loop {
+            let name = pending.input.name.clone();
+            let out = match b.add_env(pending.input.clone()) {
                 Ok(out) => out,
                 Err(e) => {
-                    eprintln!("  ! {e}");
+                    eprintln!("  ! {e:#}");
+                    pending.drop_created_cred(b, &mut creds);
                     break;
                 }
             };
-            let print_block = |o: &NewEnvOutputDto| crate::render_new_env(&name, o);
-            match b.validate(&name) {
-                crate::probe::Validation::Ok => {
-                    println!("  ✓ connected");
-                    print_block(&out);
-                    added = true;
-                    break;
-                }
-                crate::probe::Validation::Skipped(note) => {
-                    println!("  (validation skipped: {note})");
-                    print_block(&out);
-                    added = true;
-                    break;
-                }
-                crate::probe::Validation::Failed(reason) => {
-                    println!("  ✗ could not connect: {reason}");
-                    match select_index("What now?", &["keep anyway", "edit & retry", "discard"])? {
-                        0 => {
-                            print_block(&out);
-                            println!(
-                                "  ! saved without a working connection — fix it and re-test:"
-                            );
-                            println!("      mwsqlctl env test {name}");
-                            added = true;
-                            break;
-                        }
-                        1 => {
-                            b.rm_env(&name)?;
-                            pending = prompt_env_input(&creds, bastions.clone())?;
-                            ensure_bastion_pinned(b, pending.bastion.as_deref())?;
-                            continue;
-                        }
-                        _ => {
-                            b.rm_env(&name)?;
-                            println!("  discarded {name}");
-                            break;
+            let print_block = |o: &NewEnvOutputDto| crate::render_new_env(&name, o, false);
+            // Validate the live connection; on failure the operator picks
+            // what to fix, and the check runs again.
+            loop {
+                match b.validate(&name) {
+                    crate::probe::Validation::Ok => {
+                        println!("  ✓ connected");
+                        print_block(&out);
+                        added = true;
+                        break 'add;
+                    }
+                    crate::probe::Validation::Skipped(note) => {
+                        println!("  (validation skipped: {note})");
+                        print_block(&out);
+                        added = true;
+                        break 'add;
+                    }
+                    crate::probe::Validation::Failed(reason) => {
+                        println!("  ✗ could not connect: {reason}");
+                        let choice = select_index(
+                            "What now?",
+                            &[
+                                "re-enter the password",
+                                "edit the details & retry",
+                                "keep it anyway",
+                                "discard",
+                            ],
+                        )?;
+                        match choice {
+                            0 => {
+                                let pw = ops::read_secret("backend password: ", false)?;
+                                b.rotate_credential(&pending.input.credential, SecretStr::new(pw))?;
+                            }
+                            1 => {
+                                b.rm_env(&name)?;
+                                pending.drop_created_cred(b, &mut creds);
+                                pending = prompt_env_input(b, &mut creds, &bastions)?;
+                                ensure_bastion_pinned(b, pending.input.bastion.as_deref())?;
+                                continue 'add;
+                            }
+                            2 => {
+                                print_block(&out);
+                                println!(
+                                    "  ! saved without a working connection. Fix it and re-test:"
+                                );
+                                println!("      mwsqlctl env test {name}");
+                                added = true;
+                                break 'add;
+                            }
+                            _ => {
+                                b.rm_env(&name)?;
+                                pending.drop_created_cred(b, &mut creds);
+                                println!("  discarded {name}");
+                                break 'add;
+                            }
                         }
                     }
                 }
@@ -501,35 +598,103 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
     Ok(added)
 }
 
-/// Prompt the env fields into an [`ops::EnvInput`]. Factored out so the
-/// validate-failed "edit & retry" path can re-collect them.
-fn prompt_env_input(creds: &[String], bastions: Vec<String>) -> Result<ops::EnvInput> {
+/// Prompt an env: from a pasted connection URL (what hosted databases and
+/// docker-compose files give you) or field by field. Either way the login can
+/// be created right here; no separate credential step needed.
+fn prompt_env_input(
+    b: &Backend,
+    creds: &mut Vec<String>,
+    bastions: &[String],
+) -> Result<PendingEnv> {
     let name = prompt_text("Env name:")?;
-    let backend_host = prompt_text("Backend DB host:")?;
-    let engine = match select_index("Engine:", &["mysql", "postgres"])? {
-        1 => EngineKind::Postgres,
-        _ => EngineKind::MySql,
+    let how = select_index(
+        "Connection details:",
+        &["paste a connection URL", "enter them one by one"],
+    )?;
+    let mut created_cred = None;
+    let (backend_host, backend_port, engine, database, credential) = if how == 0 {
+        let parsed = loop {
+            let raw = prompt_text(
+                "URL, e.g. postgresql://user@host:5432/db (leave the password out; you'll be asked):",
+            )?;
+            match ops::parse_connection_url(&raw) {
+                Ok(p) => break p,
+                Err(e) => eprintln!("  ! {e:#}"),
+            }
+        };
+        let cred_name = new_cred_name(&name, creds)?;
+        b.add_credential(&cred_name, &parsed.db_user, parsed.password.clone())?;
+        creds.push(cred_name.clone());
+        created_cred = Some(cred_name.clone());
+        (
+            parsed.host,
+            parsed.port,
+            parsed.engine,
+            parsed.database,
+            cred_name,
+        )
+    } else {
+        let backend_host = prompt_text("Backend DB host:")?;
+        let engine = match select_index("Engine:", &["mysql", "postgres"])? {
+            1 => EngineKind::Postgres,
+            _ => EngineKind::MySql,
+        };
+        let backend_port = prompt_optional_port("Backend port (blank = engine default):")?;
+        let database = prompt_optional_text("Default database (blank = none):")?;
+        const NEW: &str = "(new login)";
+        let mut options = vec![NEW.to_string()];
+        options.extend(creds.iter().cloned());
+        let pick = if creds.is_empty() {
+            NEW.to_string()
+        } else {
+            select_owned("Database login:", &options)?
+        };
+        let credential = if pick == NEW {
+            let cred_name = new_cred_name(&name, creds)?;
+            let user = prompt_text("Backend DB user:")?;
+            b.add_credential(&cred_name, &user, None)?;
+            creds.push(cred_name.clone());
+            created_cred = Some(cred_name.clone());
+            cred_name
+        } else {
+            pick
+        };
+        (backend_host, backend_port, engine, database, credential)
     };
-    let backend_port = prompt_optional_port("Backend port (blank = engine default):")?;
-    let database = prompt_optional_text("Default database (blank = none):")?;
-    let bastion = pick_optional("Bastion (reuse or none):", bastions)?;
-    let credential = select_owned("Credential (reuse):", creds)?;
+    let bastion = pick_optional("Bastion (reuse or none):", bastions.to_vec())?;
     let policy = match select_index("Policy:", &["read-only", "read-write"])? {
         1 => Policy::ReadWrite,
         _ => Policy::ReadOnly,
     };
-    Ok(ops::EnvInput {
-        name,
-        backend_host,
-        backend_port,
-        engine,
-        database,
-        bastion,
-        credential,
-        policy,
-        listen_port: None,
-        max_pool: None,
+    Ok(PendingEnv {
+        input: ops::EnvInput {
+            name,
+            backend_host,
+            backend_port,
+            engine,
+            database,
+            bastion,
+            credential,
+            policy,
+            listen_port: None,
+            max_pool: None,
+        },
+        created_cred,
     })
+}
+
+/// A credential named after the env, unless that name is taken.
+fn new_cred_name(env: &str, creds: &[String]) -> Result<String> {
+    if !creds.iter().any(|c| c == env) {
+        return Ok(env.to_string());
+    }
+    loop {
+        let n = prompt_text(&format!("Login name (\"{env}\" is taken):"))?;
+        if !creds.contains(&n) {
+            return Ok(n);
+        }
+        eprintln!("  ! {n:?} is taken too");
+    }
 }
 
 fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
@@ -548,15 +713,15 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 fn unpinned_bastion_warning(host: &str) -> String {
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
-         \x20   refused until one is. Obtain it with:\n\
+         \x20   refused until one is. Pin it later with the wizard, or get it with:\n\
          \x20     ssh-keyscan {host} | ssh-keygen -lf -\n\
-         \x20   then pin the SHA256 value as <algo>:<sha256_b64> (e.g. ssh-ed25519:AAAA…)."
+         \x20   and pin the SHA256:<b64> value it prints."
     )
 }
 
 /// After a failed env validation, if the chosen bastion has no pinned host key
-/// the connection can never succeed. Offer to pin one so the retry can work —
-/// keeps the wizard's "edit & retry" loop recoverable.
+/// the connection can never succeed. Offer to fetch and pin one so the retry
+/// can work.
 fn ensure_bastion_pinned(b: &Backend, bastion: Option<&str>) -> Result<()> {
     let Some(name) = bastion else { return Ok(()) };
     let Some(info) = b.bastion_infos()?.into_iter().find(|i| i.name == name) else {
@@ -565,11 +730,12 @@ fn ensure_bastion_pinned(b: &Backend, bastion: Option<&str>) -> Result<()> {
     if info.pinned > 0 {
         return Ok(());
     }
-    println!("{}", unpinned_bastion_warning(&info.host));
-    if let Some(fp) = prompt_optional_text("  Pin it now as <algo>:<sha256_b64> (blank to skip):")?
-    {
-        b.set_fingerprint(name, ops::parse_fingerprint(&fp)?)?;
+    println!("  bastion {name} has no pinned host key, so connections through it are refused.");
+    if let Some(fp) = trust_host_key(&info.host, info.port)? {
+        b.set_fingerprint(name, fp)?;
         println!("  pinned {name}");
+    } else {
+        println!("{}", unpinned_bastion_warning(&info.host));
     }
     Ok(())
 }
@@ -587,7 +753,7 @@ mod tests {
             "must hint how to obtain the fingerprint for the host"
         );
         assert!(
-            w.contains("<algo>:<sha256_b64>"),
+            w.contains("SHA256:<b64>"),
             "must state the expected pin format"
         );
     }

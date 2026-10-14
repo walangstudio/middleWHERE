@@ -169,6 +169,7 @@ pub fn policy_target(read_only: bool, read_write: bool) -> Result<PolicyTarget> 
 pub struct BastionInfo {
     pub name: String,
     pub host: String,
+    pub port: u16,
     pub pinned: usize,
 }
 
@@ -182,12 +183,16 @@ pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(endpoint);
-    let host = host_port
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host_port)
-        .to_string();
-    Some(BastionInfo { name, host, pinned })
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (host_port, 22),
+    };
+    Some(BastionInfo {
+        name,
+        host: host.to_string(),
+        port,
+        pinned,
+    })
 }
 
 /// A credential name, parsed from a `ListCreds` row (`name\tuser`).
@@ -650,7 +655,7 @@ mod tests {
             ssh_user: "ops".into(),
             key_file: None,
             password_stdin: false,
-            fingerprints: vec!["ssh-ed25519:AAAA".into()],
+            fingerprints: vec!["ssh-ed25519:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU".into()],
         }
     }
 
@@ -664,7 +669,7 @@ mod tests {
         assert_eq!(dto.ssh_user, "ops");
         let fp = dto.fingerprint.expect("fingerprint parsed");
         assert_eq!(fp.algo, "ssh-ed25519");
-        assert_eq!(fp.sha256_b64, "AAAA");
+        assert_eq!(fp.sha256_b64, "+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU");
         assert!(matches!(dto.auth, BastionAuthInput::Password(_)));
     }
 
@@ -764,6 +769,7 @@ mod tests {
             BastionInfo {
                 name: "jump".into(),
                 host: "db.example.com".into(),
+                port: 2222,
                 pinned: 2,
             }
         );

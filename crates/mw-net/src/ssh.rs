@@ -9,9 +9,9 @@
 //! and `copy_bidirectional`-s bytes. The pool's `BackendOpts` is rewritten to
 //! point at `127.0.0.1:<local_port>` so mysql_async is none the wiser.
 //!
-//! Host keys are pinned in the sealed config. With an empty pin list the
-//! handler logs a TOFU warning and accepts — Phase 7b will add capture into
-//! mwsqlctl so first-connect can be turned into a permanent pin.
+//! Host keys are pinned in the sealed config; an unpinned bastion is refused
+//! unless the daemon runs with `--allow-tofu`. [`fetch_host_key`] reads a
+//! server's key without logging in, so `mwsqlctl` can show it and pin it.
 //!
 //! Each bastion has one [`BastionSlot`]. A keepalive detects a silent drop
 //! (sleep, VPN flap, NAT timeout) in about a minute. When the next tunneled
@@ -85,15 +85,40 @@ impl client::Handler for ClientHandler {
                  first-use (insecure).");
             return Ok(false);
         }
+        // The hash covers the whole key blob, algorithm name included, so it
+        // alone identifies the key; `algo` is a label (a pin pasted from
+        // `ssh-keygen -l` may not name it). Padding varies by tool.
         let ok = self
             .pinned
             .iter()
-            .any(|p| p.algo == algo && p.sha256_b64 == b64);
+            .any(|p| p.sha256_b64.trim_end_matches('=') == b64);
         if !ok {
             warn!(algo = %algo, sha256 = %b64,
                 "host key did NOT match any pinned fingerprint — refusing");
         }
         Ok(ok)
+    }
+}
+
+/// The SSH server's host key fingerprint, read during key exchange without
+/// authenticating, so an operator can check it and pin it (trust on first
+/// use). The connection is refused right after the key is seen.
+pub async fn fetch_host_key(host: &str, port: u16) -> Result<HostKeyFingerprint> {
+    let captured = Arc::new(RwLock::new(None));
+    let handler = ClientHandler {
+        pinned: Vec::new(),
+        allow_tofu: false,
+        captured: captured.clone(),
+    };
+    let connect = client::connect(Arc::new(client::Config::default()), (host, port), handler);
+    // Refusing the key ends the handshake with an error; that is expected.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), connect).await;
+    let seen = captured.read().await.clone();
+    match (seen, outcome) {
+        (Some(fp), _) => Ok(fp),
+        (None, Err(_)) => Err(anyhow!("no SSH answer from {host}:{port} within 15s")),
+        (None, Ok(Err(e))) => Err(anyhow!(e).context(format!("ssh connect {host}:{port}"))),
+        (None, Ok(Ok(_))) => Err(anyhow!("{host}:{port} sent no host key")),
     }
 }
 
@@ -147,8 +172,26 @@ impl BastionSession {
                         .authenticate_password(b.ssh_user.clone(), password.expose())
                         .await?
                 }
-                BastionAuth::Key { .. } => {
-                    return Err(anyhow!("ssh key auth not yet wired (Phase 7b)"))
+                BastionAuth::Key {
+                    private_key_pem,
+                    passphrase,
+                } => {
+                    let pem = std::str::from_utf8(private_key_pem.expose())
+                        .context("the bastion private key is not PEM/OpenSSH text")?;
+                    let key = russh::keys::decode_secret_key(
+                        pem,
+                        passphrase.as_ref().map(|p| p.expose()),
+                    )
+                    .context("read the bastion private key (wrong passphrase?)")?;
+                    // RSA keys sign with the strongest hash the server
+                    // accepts; other key types ignore it.
+                    let hash = handle.best_supported_rsa_hash().await?.flatten();
+                    handle
+                        .authenticate_publickey(
+                            b.ssh_user.clone(),
+                            russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                        )
+                        .await?
                 }
             };
             if !authed.success() {

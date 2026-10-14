@@ -89,7 +89,7 @@ impl Engine for MySqlEngine {
         let _conn =
             be.0.get()
                 .await
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                .map_err(|e| EngineError::Backend(crate::engine::root_cause(&e)))?;
         Ok(())
     }
 

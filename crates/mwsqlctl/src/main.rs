@@ -159,7 +159,20 @@ struct InstallServiceArgs {
 #[derive(Subcommand)]
 enum BastionCmd {
     Add(BastionAddArgs),
-    Rm { name: String },
+    /// Pin a bastion's host key: one you give, or fetched from the server.
+    Pin {
+        name: String,
+        /// `<algo>:<sha256_b64>`, or `SHA256:<b64>` as `ssh-keygen -l` prints it.
+        #[arg(long, required_unless_present = "trust_host_key")]
+        fingerprint: Option<String>,
+        /// Fetch the server's current host key and pin it (trust on first use).
+        /// Check the printed fingerprint against the server's own.
+        #[arg(long, conflicts_with = "fingerprint")]
+        trust_host_key: bool,
+    },
+    Rm {
+        name: String,
+    },
     List,
 }
 
@@ -172,16 +185,22 @@ struct BastionAddArgs {
     port: u16,
     #[arg(long)]
     ssh_user: String,
-    /// Read password from stdin (one line). Otherwise prompt interactively.
-    #[arg(long, group = "auth")]
+    /// Read the password (or, with --key-file, the key's passphrase) from
+    /// stdin, one line. Otherwise prompt interactively.
+    #[arg(long)]
     password_stdin: bool,
-    /// Read PEM-encoded private key from this path.
-    #[arg(long, group = "auth")]
+    /// Authenticate with this private key (OpenSSH or PEM) instead of a
+    /// password.
+    #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Pinned host-key fingerprint in the form `<algo>:<sha256_b64>` (e.g.
-    /// `ssh-ed25519:AAAA...`). One pin per bastion.
+    /// Pinned host-key fingerprint: `<algo>:<sha256_b64>`, or `SHA256:<b64>` as
+    /// `ssh-keygen -l` prints it. One pin per bastion.
     #[arg(long = "fingerprint")]
     fingerprints: Vec<String>,
+    /// Fetch the server's current host key and pin it (trust on first use).
+    /// Check the printed fingerprint against the server's own.
+    #[arg(long, conflicts_with = "fingerprints")]
+    trust_host_key: bool,
 }
 
 #[derive(Subcommand)]
@@ -416,6 +435,15 @@ fn main() -> Result<()> {
             );
         }
     }
+    // A direct command against a dir with no config yet: say what to do, not
+    // the raw "file not found" from reading it. (`import` creates one.)
+    if !use_channel && !matches!(cli.cmd, Cmd::Import(_)) && !ops::is_initialized(&state_dir) {
+        bail!(
+            "no middleWHERE config in {} yet. Run `mwsqlctl{} init` first.",
+            state_dir.display(),
+            if user { " --user" } else { "" }
+        );
+    }
     let t = Target::new(&state_dir, &ks);
     // A daemon reads its config once at start, so a direct edit is invisible
     // to one already running.
@@ -425,8 +453,12 @@ fn main() -> Result<()> {
         Cmd::Wizard(_) | Cmd::Init(_) | Cmd::Uninstall(_) | Cmd::InstallService(_) => {
             unreachable!("handled above")
         }
-        Cmd::Bastion(BastionCmd::Add(a)) => {
+        Cmd::Bastion(BastionCmd::Add(mut a)) => {
             let name = a.name.clone();
+            if a.trust_host_key {
+                let fp = trusted_host_key(&a.host, a.port)?;
+                a.fingerprints = vec![format!("{}:{}", fp.algo, fp.sha256_b64)];
+            }
             let input = ops::BastionInput {
                 name: a.name,
                 host: a.host,
@@ -445,6 +477,44 @@ fn main() -> Result<()> {
                 ops::add_bastion(t, input)?;
             }
             eprintln!("bastion {name:?} added");
+        }
+        Cmd::Bastion(BastionCmd::Pin {
+            name,
+            fingerprint,
+            trust_host_key,
+        }) => {
+            let fp = match fingerprint {
+                Some(fp) => ops::parse_fingerprint(&fp)?,
+                None => {
+                    debug_assert!(trust_host_key);
+                    let (host, port) = if use_channel {
+                        control_client::rows(&state_dir, &Request::ListBastions)?
+                            .iter()
+                            .filter_map(|r| control_client::parse_bastion_row(r))
+                            .find(|i| i.name == name)
+                            .map(|i| (i.host, i.port))
+                    } else {
+                        bastion::list(&state_dir, &ks)?
+                            .into_iter()
+                            .find(|b| b.name == name)
+                            .map(|b| (b.host, b.port))
+                    }
+                    .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
+                    trusted_host_key(&host, port)?
+                }
+            };
+            if use_channel {
+                expect_ok(
+                    &state_dir,
+                    Request::SetFingerprint {
+                        bastion: name.clone(),
+                        fingerprint: fp,
+                    },
+                )?;
+            } else {
+                bastion::set_fingerprint(&state_dir, &ks, &name, fp)?;
+            }
+            eprintln!("bastion {name:?} host key pinned");
         }
         Cmd::Bastion(BastionCmd::Rm { name }) => {
             if use_channel {
@@ -581,17 +651,34 @@ fn main() -> Result<()> {
                 listen_port: a.listen_port,
                 max_pool: a.max_pool,
             };
-            let out: NewEnvOutputDto = if use_channel {
+            let added: anyhow::Result<NewEnvOutputDto> = if use_channel {
                 let dto = control_client::env_dto(&input);
-                expect_token(&state_dir, Request::AddEnv(dto))?
+                expect_token(&state_dir, Request::AddEnv(dto))
             } else {
-                ops::add_env(t, input)?.into()
+                ops::add_env(t, input).map(Into::into)
+            };
+            let out = match added {
+                Ok(out) => out,
+                Err(e) => {
+                    // All or nothing: don't leave the login made for this env.
+                    if a.url.is_some() {
+                        let rm = if use_channel {
+                            expect_ok(&state_dir, Request::RmCred { name: name.clone() })
+                        } else {
+                            cred::rm(&state_dir, &ks, &name)
+                        };
+                        if let Err(rm) = rm {
+                            eprintln!("warning: could not remove credential {name:?}: {rm:#}");
+                        }
+                    }
+                    return Err(e);
+                }
             };
             eprintln!("env {name:?} added.");
             // The token is one-time — always print it, even if validation then
             // fails (the env is kept; the operator fixes and re-tests). A
             // persisted-but-not-live note (online apply failure) is surfaced too.
-            mwsqlctl::render_new_env(&name, &out);
+            mwsqlctl::render_new_env(&name, &out, true);
             if !no_validate {
                 // Validation may fail after the env is persisted: hint first.
                 if std::mem::take(&mut restart_hint) {
@@ -713,7 +800,7 @@ fn main() -> Result<()> {
                 eprintln!("env {:?} token rotated; any prior token is now dead", g.env);
             }
             eprintln!("Deliver the token below to that identity over a secure channel.");
-            mwsqlctl::render_new_env(&g.env, &out);
+            mwsqlctl::render_new_env(&g.env, &out, true);
         }
         Cmd::Import(i) => {
             let report = if use_channel {
@@ -780,6 +867,17 @@ fn expect_token(state_dir: &Path, req: Request) -> Result<NewEnvOutputDto> {
 /// env. Mirrors the `cred add` arm across both modes. A password in the URL is
 /// used as-is but called out: it is already in the shell history by then, and
 /// the operator should know to rotate it.
+/// Fetch a server's host key for `--trust-host-key`, showing it so the operator
+/// can compare it with the server's own.
+fn trusted_host_key(host: &str, port: u16) -> anyhow::Result<mw_core::config::HostKeyFingerprint> {
+    let fp = ops::fetch_host_key(host, port)?;
+    eprintln!(
+        "{host}:{port} host key: {} SHA256:{} (pinned; compare it with the server's own)",
+        fp.algo, fp.sha256_b64
+    );
+    Ok(fp)
+}
+
 fn add_credential_for_url(
     use_channel: bool,
     state_dir: &std::path::Path,

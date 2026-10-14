@@ -5,6 +5,43 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.5.0] - Unreleased
+
+Easier credential setup.
+
+### Added
+
+- **The wizard takes a connection URL.** Each environment can be entered by
+  pasting the URL a provider or `docker-compose` file gives you, or field by
+  field. Either way the wizard creates the database login in place: no
+  separate credential step, and no dead end when none exists yet.
+- **Re-enter the password from the wizard.** When the connection check fails,
+  the wizard shows the server's own reason (`password authentication failed
+  for user ...`, `connection refused`) instead of a pool error, and offers to
+  re-enter the password, edit the details, keep the entry, or discard it.
+  Discarding also removes the login it created.
+- **Trust a bastion's host key on first use.** The wizard, `bastion add
+  --trust-host-key`, and the new `bastion pin <name> --trust-host-key` fetch
+  the SSH host key without logging in, show its fingerprint to compare with
+  the server's, and pin it. `mwsqld hostkey <host>` prints it.
+- **SSH key auth for bastions works.** `--key-file` (OpenSSH or PEM, with an
+  optional passphrase) used to be stored but refused at connect time. With a
+  key, `--password-stdin` reads the passphrase.
+
+### Fixed
+
+- A host-key pin pasted from `ssh-keygen -l` (`SHA256:<b64>`, or its whole
+  output line) never matched, so the bastion was always refused. Pins match
+  on the hash, and anything that isn't a SHA-256 is rejected when added.
+- `env add --url` no longer leaves its credential behind when adding the env
+  fails.
+- Commands run before `init` say to run `init` instead of failing with "the
+  system cannot find the file specified".
+- `init --user` and the wizard's closing hint repeat a custom `--state-dir`
+  and `--file-keystore`, so the suggested next command finds the config.
+- A Postgres env's token block suggests `psql`; `mwsql` is the MySQL wrapper.
+- The wizard no longer prints the token a second time on a bare line.
+
 ## [0.4.3] - 2026-12-03
 
 Fixes from a field test of 0.4.2 on Fedora 44 against MySQL 8.0 behind SSH

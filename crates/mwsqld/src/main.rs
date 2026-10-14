@@ -75,6 +75,14 @@ enum Cmd {
         #[arg(long)]
         allow_tofu: bool,
     },
+    /// Print an SSH server's host-key fingerprint as `<algo>:<sha256_b64>`,
+    /// without logging in, so it can be checked and pinned. `mwsqlctl` shells
+    /// out to this for trust-on-first-use.
+    Hostkey {
+        host: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+    },
     /// Internal: launched by the Windows Service Control Manager. Not for
     /// interactive use.
     #[cfg(windows)]
@@ -155,6 +163,11 @@ fn main() -> Result<()> {
                     let _ = tx.send(());
                 });
                 std::sync::Arc::new(daemon).run(rx).await
+            }
+            Cmd::Hostkey { host, port } => {
+                let fp = mw_net::ssh::fetch_host_key(&host, port).await?;
+                println!("{}:{}", fp.algo, fp.sha256_b64);
+                Ok(())
             }
             Cmd::Test {
                 env,
