@@ -434,12 +434,10 @@ fn add_bastions_loop(b: &Backend) -> Result<bool> {
             Some(fp) => vec![fp],
             None => match trust_host_key(&host, port)? {
                 Some(fp) => vec![format!("{}:{}", fp.algo, fp.sha256_b64)],
-                None => {
-                    println!("{}", unpinned_bastion_warning(&name));
-                    vec![]
-                }
+                None => vec![],
             },
         };
+        let unpinned = fingerprints.is_empty();
         // add_bastion prompts the password / passphrase in-process (masked).
         match b.add_bastion(ops::BastionInput {
             name: name.clone(),
@@ -452,6 +450,9 @@ fn add_bastions_loop(b: &Backend) -> Result<bool> {
         }) {
             Ok(()) => {
                 println!("  added bastion {name}");
+                if unpinned {
+                    println!("{}", unpinned_bastion_warning(&name));
+                }
                 added = true;
             }
             Err(e) => eprintln!("  ! {e:#}"),
@@ -734,6 +735,15 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 /// refuses every connection through an unpinned bastion (and so do the probes
 /// and service units), so the env can never validate until one is pinned.
 fn unpinned_bastion_warning(name: &str) -> String {
+    // Quoted when it would not survive a paste into a shell as one word.
+    let plain = name
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    let name = if plain {
+        name.to_string()
+    } else {
+        format!("{name:?}")
+    };
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
          \x20   refused until one is. Pin it later (fetches the key and shows it):\n\

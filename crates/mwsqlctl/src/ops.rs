@@ -413,11 +413,20 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
         .with_context(|| format!("run {} check-key", daemon.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         // A daemon that exits early closes the pipe; its status and stderr
-        // below say why.
-        let _ = writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or(""));
+        // below say why. Any other write failure is real.
+        match writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or("")) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => {}
+        }
     }
     let out = child.wait_with_output()?;
     let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("unrecognized subcommand 'check-key'") {
+        bail!(
+            "{} is older than this mwsqlctl and can't check keys; update it to the same version",
+            daemon.display()
+        );
+    }
     if !out.status.success() {
         bail!(
             "{}: {}",
