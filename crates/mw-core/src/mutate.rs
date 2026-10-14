@@ -46,18 +46,23 @@ pub struct BastionAddArgs<'a> {
 /// Names show up in commands the CLI prints for pasting (`mwsql login <env>`,
 /// `bastion pin <name>`), so they stay shell-safe: letters, digits, `-`, `_`,
 /// `.`, starting with a letter or digit.
-fn check_name(kind: &str, name: &str) -> Result<()> {
-    let ok = name.len() <= 64
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
-    if !ok {
+pub fn check_name(kind: &str, name: &str) -> Result<()> {
+    if !is_valid_name(name) {
         bail!(
             "{kind} name {name:?} must be letters, digits, '-', '_' or '.', start with a letter or digit, and be at most 64 characters"
         );
     }
     Ok(())
+}
+
+/// Whether `name` meets [`check_name`]'s rule. Names added before the rule
+/// may not: print those as a placeholder, never raw, in a command to paste.
+pub fn is_valid_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
@@ -341,16 +346,19 @@ pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Res
 /// live config.
 pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
     for n in fragment.bastions.keys() {
+        check_name("bastion", n)?;
         if existing.bastions.contains_key(n) {
             bail!("bastion {n:?} already exists in target config");
         }
     }
     for n in fragment.credentials.keys() {
+        check_name("credential", n)?;
         if existing.credentials.contains_key(n) {
             bail!("credential {n:?} already exists in target config");
         }
     }
     for n in fragment.envs.keys() {
+        check_name("env", n)?;
         if existing.envs.contains_key(n) {
             bail!("env {n:?} already exists in target config");
         }

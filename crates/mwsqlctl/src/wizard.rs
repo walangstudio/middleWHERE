@@ -418,7 +418,7 @@ fn run_config_backend(b: &Backend) -> Result<bool> {
 fn add_bastions_loop(b: &Backend) -> Result<bool> {
     let mut added = false;
     while confirm("Add a bastion (an SSH jump host)?", false)? {
-        let name = prompt_text("Bastion name:")?;
+        let name = prompt_name("bastion", "Bastion name:")?;
         let host = prompt_text("SSH host:")?;
         let port = prompt_port("SSH port:", 22)?;
         let ssh_user = prompt_text("SSH user:")?;
@@ -488,7 +488,7 @@ fn add_credentials_loop(b: &Backend) -> Result<bool> {
         "Add a shared credential (a database login several envs reuse)?",
         false,
     )? {
-        let name = prompt_text("Credential name:")?;
+        let name = prompt_name("credential", "Credential name:")?;
         let user = prompt_text("Backend DB user:")?;
         match b.add_credential(&name, &user, None) {
             Ok(()) => {
@@ -620,7 +620,7 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
 /// docker-compose files give you) or field by field. Either way the login can
 /// be created right here; no separate credential step needed.
 fn prompt_env_input(creds: &[String], bastions: &[String]) -> Result<PendingEnv> {
-    let name = prompt_text("Env name:")?;
+    let name = prompt_name("env", "Env name:")?;
     let how = select_index(
         "Connection details:",
         &["paste a connection URL", "enter them one by one"],
@@ -708,12 +708,23 @@ fn prompt_env_input(creds: &[String], bastions: &[String]) -> Result<PendingEnv>
 }
 
 /// A credential named after the env, unless that name is taken.
+/// A name, re-asked until it meets the naming rule.
+fn prompt_name(kind: &str, label: &str) -> Result<String> {
+    loop {
+        let n = prompt_text(label)?;
+        match mw_core::mutate::check_name(kind, &n) {
+            Ok(()) => return Ok(n),
+            Err(e) => eprintln!("  ! {e}"),
+        }
+    }
+}
+
 fn new_cred_name(env: &str, creds: &[String]) -> Result<String> {
     if !creds.iter().any(|c| c == env) {
         return Ok(env.to_string());
     }
     loop {
-        let n = prompt_text(&format!("Login name (\"{env}\" is taken):"))?;
+        let n = prompt_name("login", &format!("Login name (\"{env}\" is taken):"))?;
         if !creds.contains(&n) {
             return Ok(n);
         }
@@ -735,7 +746,12 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 /// refuses every connection through an unpinned bastion (and so do the probes
 /// and service units), so the env can never validate until one is pinned.
 fn unpinned_bastion_warning(name: &str) -> String {
-    // Names are shell-safe: mw_core::mutate checks them when they're added.
+    // Only a name that meets the naming rule goes into a command to paste.
+    let name = if mw_core::mutate::is_valid_name(name) {
+        name
+    } else {
+        "<name>"
+    };
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
          \x20   refused until one is. Pin it later (fetches the key and shows it):\n\

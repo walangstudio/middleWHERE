@@ -50,13 +50,25 @@ pub fn print_token_block(
     eprintln!("{bar}");
     eprintln!("  env:     {env}");
     eprintln!("  token:   {token}");
-    // `mwsql` wraps the MySQL client; Postgres users have psql.
+    // `mwsql` wraps the MySQL client; Postgres users have psql. An env named
+    // before the naming rule may not be safe to paste: placeholder it.
+    let cmd_env = if mw_core::mutate::is_valid_name(env) {
+        env
+    } else {
+        "<env>"
+    };
     match engine {
         EngineKind::Postgres => eprintln!(
-            "  connect: psql -h 127.0.0.1 -p {port} -U {env}{}   (password: the token)",
-            database.map(|d| format!(" -d {d}")).unwrap_or_default()
+            "  connect: psql -h 127.0.0.1 -p {port} -U {cmd_env}{}   (password: the token)",
+            database
+                .map(|d| if mw_core::mutate::is_valid_name(d) {
+                    format!(" -d {d}")
+                } else {
+                    " -d <database>".to_string()
+                })
+                .unwrap_or_default()
         ),
-        _ => eprintln!("  connect: mwsql login {env} --port {port}"),
+        _ => eprintln!("  connect: mwsql login {cmd_env} --port {port}"),
     }
     eprintln!();
     eprintln!("  DBeaver / any SQL client — enter these fields:");

@@ -635,6 +635,8 @@ fn main() -> Result<()> {
             // pieces (and an existing --credential) the long way.
             let (backend_host, backend_port, engine, database, credential) = match &a.url {
                 Some(raw) => {
+                    // Before the credential named after it is created.
+                    mw_core::mutate::check_name("env", &name)?;
                     let p = ops::parse_connection_url(raw)?;
                     let cred_name = name.clone();
                     add_credential_for_url(

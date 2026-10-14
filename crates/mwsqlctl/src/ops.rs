@@ -419,7 +419,7 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
         .map(|mut stdin| writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or("")));
     let out = child.wait_with_output()?;
     let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && err.contains("check-key") && err.contains("subcommand") {
+    if !out.status.success() && err.contains("unrecognized subcommand 'check-key'") {
         bail!(
             "{} is older than this mwsqlctl and can't check keys; update it to the same version",
             daemon.display()
