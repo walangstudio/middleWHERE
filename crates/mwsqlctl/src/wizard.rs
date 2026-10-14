@@ -435,7 +435,7 @@ fn add_bastions_loop(b: &Backend) -> Result<bool> {
             None => match trust_host_key(&host, port)? {
                 Some(fp) => vec![format!("{}:{}", fp.algo, fp.sha256_b64)],
                 None => {
-                    println!("{}", unpinned_bastion_warning(&host));
+                    println!("{}", unpinned_bastion_warning(&name));
                     vec![]
                 }
             },
@@ -733,12 +733,12 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 /// Warning shown when a bastion is left without a pinned host key. The daemon
 /// refuses every connection through an unpinned bastion (and so do the probes
 /// and service units), so the env can never validate until one is pinned.
-fn unpinned_bastion_warning(host: &str) -> String {
+fn unpinned_bastion_warning(name: &str) -> String {
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
-         \x20   refused until one is. Pin it later with the wizard, or get it with:\n\
-         \x20     ssh-keyscan -t ed25519 {host} | ssh-keygen -lf -\n\
-         \x20   and pin the SHA256:<b64> value it prints."
+         \x20   refused until one is. Pin it later (fetches the key and shows it):\n\
+         \x20     mwsqlctl bastion pin {name} --trust-host-key\n\
+         \x20   or pin a known SHA256:<b64> fingerprint with --fingerprint."
     )
 }
 
@@ -758,7 +758,7 @@ fn ensure_bastion_pinned(b: &Backend, bastion: Option<&str>) -> Result<()> {
         b.set_fingerprint(name, fp)?;
         println!("  pinned {name}");
     } else {
-        println!("{}", unpinned_bastion_warning(&info.host));
+        println!("{}", unpinned_bastion_warning(name));
     }
     Ok(())
 }
@@ -769,11 +769,11 @@ mod tests {
 
     #[test]
     fn unpinned_warning_states_refusal_and_how_to_obtain() {
-        let w = unpinned_bastion_warning("db.example.com");
+        let w = unpinned_bastion_warning("jump");
         assert!(w.contains("refused"), "must say connections are refused");
         assert!(
-            w.contains("ssh-keyscan -t ed25519 db.example.com"),
-            "must hint how to obtain the fingerprint for the host"
+            w.contains("mwsqlctl bastion pin jump --trust-host-key"),
+            "must say how to pin it later"
         );
         assert!(
             w.contains("SHA256:<b64>"),

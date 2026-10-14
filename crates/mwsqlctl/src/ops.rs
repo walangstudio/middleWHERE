@@ -412,18 +412,12 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
         .spawn()
         .with_context(|| format!("run {} check-key", daemon.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or(""))?;
+        // A daemon that exits early closes the pipe; its status and stderr
+        // below say why.
+        let _ = writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or(""));
     }
     let out = child.wait_with_output()?;
     let err = String::from_utf8_lossy(&out.stderr);
-    // An older daemon without `check-key`: skip, as when it's missing.
-    if err.contains("unrecognized subcommand") {
-        eprintln!(
-            "warning: {} can't check keys (older version); the key is not checked",
-            daemon.display()
-        );
-        return Ok(());
-    }
     if !out.status.success() {
         bail!(
             "{}: {}",
