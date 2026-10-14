@@ -55,14 +55,14 @@ pub fn check_name(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `name` meets [`check_name`]'s rule. Names added before the rule
-/// may not: print those as a placeholder, never raw, in a command to paste.
-pub fn is_valid_name(name: &str) -> bool {
-    name.len() <= 64
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+fn is_valid_name(name: &str) -> bool {
+    name.len() <= 64 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && plain_word(name)
+}
+
+/// Letters, digits, `-`, `_` and `.` only: one word to any shell.
+fn plain_word(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 /// `s` if it can go into a command printed for pasting as one plain word
@@ -70,10 +70,7 @@ pub fn is_valid_name(name: &str) -> bool {
 /// `placeholder`. Names added before the naming rule, and database names,
 /// may not.
 pub fn paste_safe<'a>(s: &'a str, placeholder: &'a str) -> &'a str {
-    let safe = !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    let safe = !s.is_empty() && !s.starts_with('-') && plain_word(s);
     if safe {
         s
     } else {
