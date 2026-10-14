@@ -707,7 +707,6 @@ fn prompt_env_input(creds: &[String], bastions: &[String]) -> Result<PendingEnv>
     })
 }
 
-/// A credential named after the env, unless that name is taken.
 /// A name, re-asked until it meets the naming rule.
 fn prompt_name(kind: &str, label: &str) -> Result<String> {
     loop {
@@ -719,6 +718,7 @@ fn prompt_name(kind: &str, label: &str) -> Result<String> {
     }
 }
 
+/// A credential named after the env, unless that name is taken.
 fn new_cred_name(env: &str, creds: &[String]) -> Result<String> {
     if !creds.iter().any(|c| c == env) {
         return Ok(env.to_string());
@@ -746,12 +746,7 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 /// refuses every connection through an unpinned bastion (and so do the probes
 /// and service units), so the env can never validate until one is pinned.
 fn unpinned_bastion_warning(name: &str) -> String {
-    // Only a name that meets the naming rule goes into a command to paste.
-    let name = if mw_core::mutate::is_valid_name(name) {
-        name
-    } else {
-        "<name>"
-    };
+    let name = mw_core::mutate::paste_safe(name, "<name>");
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
          \x20   refused until one is. Pin it later (fetches the key and shows it):\n\

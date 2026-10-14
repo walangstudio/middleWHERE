@@ -406,6 +406,9 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
     let mut child = Command::new(&daemon)
         .args(["check-key", "--"])
         .arg(path)
+        // Plain stderr: the version check below matches clap's wording.
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

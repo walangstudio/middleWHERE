@@ -65,6 +65,22 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
+/// `s` if it can go into a command printed for pasting as one plain word
+/// (letters, digits, `-`, `_`, `.`, not starting with `-`), else
+/// `placeholder`. Names added before the naming rule, and database names,
+/// may not.
+pub fn paste_safe<'a>(s: &'a str, placeholder: &'a str) -> &'a str {
+    let safe = !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if safe {
+        s
+    } else {
+        placeholder
+    }
+}
+
 pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
     check_name("bastion", args.name)?;
     if cfg.bastions.contains_key(args.name) {
@@ -383,6 +399,33 @@ pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_safe_keeps_plain_words_only() {
+        for ok in ["jump", "_analytics", "prod-db.1"] {
+            assert_eq!(paste_safe(ok, "<x>"), ok);
+        }
+        for bad in ["", "-x", "a b", "$(id)", "a;b", "a'b"] {
+            assert_eq!(paste_safe(bad, "<x>"), "<x>", "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_unsafe_names() {
+        let mut existing = Config::default();
+        let mut fragment = Config::default();
+        fragment.credentials.insert(
+            "$(id)".into(),
+            Credential {
+                backend_user: "u".into(),
+                backend_password: SecretStr::new("p"),
+            },
+        );
+        let err = merge_import(&mut existing, fragment)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credential name"), "{err}");
+    }
 
     #[test]
     fn names_stay_shell_safe() {
