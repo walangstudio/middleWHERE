@@ -415,13 +415,20 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
         writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or(""))?;
     }
     let out = child.wait_with_output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    // An older daemon without `check-key`: skip, as when it's missing.
+    if err.contains("unrecognized subcommand") {
+        eprintln!(
+            "warning: {} can't check keys (older version); the key is not checked",
+            daemon.display()
+        );
+        return Ok(());
+    }
     if !out.status.success() {
         bail!(
             "{}: {}",
             path.display(),
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .trim_start_matches("Error: ")
+            err.trim().trim_start_matches("Error: ")
         );
     }
     Ok(())

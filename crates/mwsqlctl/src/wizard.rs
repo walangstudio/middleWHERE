@@ -737,7 +737,7 @@ fn unpinned_bastion_warning(host: &str) -> String {
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
          \x20   refused until one is. Pin it later with the wizard, or get it with:\n\
-         \x20     ssh-keyscan {host} | ssh-keygen -lf -\n\
+         \x20     ssh-keyscan -t ed25519 {host} | ssh-keygen -lf -\n\
          \x20   and pin the SHA256:<b64> value it prints."
     )
 }
@@ -772,7 +772,7 @@ mod tests {
         let w = unpinned_bastion_warning("db.example.com");
         assert!(w.contains("refused"), "must say connections are refused");
         assert!(
-            w.contains("ssh-keyscan db.example.com"),
+            w.contains("ssh-keyscan -t ed25519 db.example.com"),
             "must hint how to obtain the fingerprint for the host"
         );
         assert!(
