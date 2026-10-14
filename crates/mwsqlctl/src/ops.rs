@@ -411,21 +411,25 @@ pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("run {} check-key", daemon.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A daemon that exits early closes the pipe; its status and stderr
-        // below say why. Any other write failure is real.
-        match writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or("")) {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
-            _ => {}
-        }
-    }
+    // A daemon that exits early closes the pipe, so a write error is judged
+    // only after it exits: its status and stderr say why.
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or("")));
     let out = child.wait_with_output()?;
     let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("unrecognized subcommand 'check-key'") {
+    if !out.status.success() && err.contains("check-key") && err.contains("subcommand") {
         bail!(
             "{} is older than this mwsqlctl and can't check keys; update it to the same version",
             daemon.display()
         );
+    }
+    if let Some(Err(e)) = written {
+        if out.status.success() {
+            // The daemon passed a key it may never have got the passphrase for.
+            return Err(anyhow!(e).context("send the key passphrase to the check"));
+        }
     }
     if !out.status.success() {
         bail!(

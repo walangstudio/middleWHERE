@@ -46,6 +46,10 @@ Easier credential setup.
   and `--file-keystore`, so the suggested next command finds the config.
 - A Postgres env's token block suggests `psql`; `mwsql` is the MySQL wrapper.
 - The wizard no longer prints the token a second time on a bare line.
+- Bastion, credential and env names are limited to letters, digits, `-`,
+  `_` and `.`, starting with a letter or digit. They appear in commands the
+  CLI prints for pasting, so a name like `$(...)` or `--flag` could run or
+  mean something else. Existing names are unaffected.
 
 ## [0.4.3] - 2026-12-03
 

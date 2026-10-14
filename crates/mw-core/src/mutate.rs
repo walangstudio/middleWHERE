@@ -43,7 +43,25 @@ pub struct BastionAddArgs<'a> {
     pub fingerprint: Option<HostKeyFingerprint>,
 }
 
+/// Names show up in commands the CLI prints for pasting (`mwsql login <env>`,
+/// `bastion pin <name>`), so they stay shell-safe: letters, digits, `-`, `_`,
+/// `.`, starting with a letter or digit.
+fn check_name(kind: &str, name: &str) -> Result<()> {
+    let ok = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if !ok {
+        bail!(
+            "{kind} name {name:?} must be letters, digits, '-', '_' or '.', start with a letter or digit, and be at most 64 characters"
+        );
+    }
+    Ok(())
+}
+
 pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
+    check_name("bastion", args.name)?;
     if cfg.bastions.contains_key(args.name) {
         bail!("bastion {:?} already exists", args.name);
     }
@@ -112,6 +130,7 @@ pub fn add_cred(
     backend_user: &str,
     password: SecretStr,
 ) -> Result<()> {
+    check_name("credential", name)?;
     if cfg.credentials.contains_key(name) {
         bail!("credential {:?} already exists", name);
     }
@@ -190,6 +209,7 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
                supported engines: mysql, postgres"
         );
     }
+    check_name("env", args.name)?;
     if cfg.envs.contains_key(args.name) {
         bail!("env {:?} already exists", args.name);
     }
@@ -355,6 +375,26 @@ pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_stay_shell_safe() {
+        for ok in ["jump", "prod-db.1", "a_b", "X9"] {
+            assert!(check_name("env", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "--fingerprint",
+            ".hidden",
+            "a b",
+            "$(id)",
+            "a\"b",
+            "a;b",
+            &"x".repeat(65),
+        ] {
+            assert!(check_name("env", bad).is_err(), "{bad}");
+        }
+    }
 
     fn cfg_with_cred() -> Config {
         let mut cfg = Config::default();

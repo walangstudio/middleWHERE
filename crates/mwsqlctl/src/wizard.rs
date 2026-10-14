@@ -735,15 +735,7 @@ fn pick_optional(msg: &str, names: Vec<String>) -> Result<Option<String>> {
 /// refuses every connection through an unpinned bastion (and so do the probes
 /// and service units), so the env can never validate until one is pinned.
 fn unpinned_bastion_warning(name: &str) -> String {
-    // Quoted when it would not survive a paste into a shell as one word.
-    let plain = name
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
-    let name = if plain {
-        name.to_string()
-    } else {
-        format!("{name:?}")
-    };
+    // Names are shell-safe: mw_core::mutate checks them when they're added.
     format!(
         "  ! no host-key fingerprint pinned. Connections through this bastion WILL be\n\
          \x20   refused until one is. Pin it later (fetches the key and shows it):\n\
