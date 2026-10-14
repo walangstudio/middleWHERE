@@ -100,6 +100,22 @@ impl client::Handler for ClientHandler {
     }
 }
 
+fn read_private_key(pem: &str, passphrase: Option<&str>) -> Result<russh::keys::PrivateKey> {
+    russh::keys::decode_secret_key(pem, passphrase).map_err(|e| match (&e, passphrase) {
+        (russh::keys::Error::KeyIsEncrypted, None) => {
+            anyhow!("the private key is encrypted: give its passphrase")
+        }
+        _ => anyhow!(
+            "not a usable private key, or the passphrase is wrong ({e}). Use an OpenSSH or PEM private key, not the .pub file"
+        ),
+    })
+}
+
+/// Check that a private key reads with this passphrase, without connecting.
+pub fn check_private_key(pem: &str, passphrase: Option<&str>) -> Result<()> {
+    read_private_key(pem, passphrase).map(|_| ())
+}
+
 /// The SSH server's host key fingerprint, read during key exchange without
 /// authenticating, so an operator can check it and pin it (trust on first
 /// use). The connection is refused right after the key is seen.
@@ -178,11 +194,7 @@ impl BastionSession {
                 } => {
                     let pem = std::str::from_utf8(private_key_pem.expose())
                         .context("the bastion private key is not PEM/OpenSSH text")?;
-                    let key = russh::keys::decode_secret_key(
-                        pem,
-                        passphrase.as_ref().map(|p| p.expose()),
-                    )
-                    .context("read the bastion private key (wrong passphrase?)")?;
+                    let key = read_private_key(pem, passphrase.as_ref().map(|p| p.expose()))?;
                     // RSA keys sign with the strongest hash the server
                     // accepts; other key types ignore it.
                     let hash = handle.best_supported_rsa_hash().await?.flatten();

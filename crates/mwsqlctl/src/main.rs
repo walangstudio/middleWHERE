@@ -169,6 +169,11 @@ enum BastionCmd {
         /// Check the printed fingerprint against the server's own.
         #[arg(long, conflicts_with = "fingerprint")]
         trust_host_key: bool,
+        /// Replace a key that is already pinned. A changed host key means the
+        /// server was rebuilt, or someone is intercepting the connection:
+        /// confirm the new fingerprint with the server's owner first.
+        #[arg(long)]
+        replace: bool,
     },
     Rm {
         name: String,
@@ -436,12 +441,25 @@ fn main() -> Result<()> {
         }
     }
     // A direct command against a dir with no config yet: say what to do, not
-    // the raw "file not found" from reading it. (`import` creates one.)
-    if !use_channel && !matches!(cli.cmd, Cmd::Import(_)) && !ops::is_initialized(&state_dir) {
+    // the raw "file not found" from reading it. (`import` creates one;
+    // `audit-tail` reads only the audit log, which outlives an uninstall.)
+    if !use_channel
+        && !matches!(cli.cmd, Cmd::Import(_) | Cmd::AuditTail(_))
+        && !ops::is_initialized(&state_dir)
+    {
+        let mut flags = String::new();
+        if user {
+            flags.push_str(" --user");
+        }
+        if let Some(dir) = &cli.state_dir {
+            flags.push_str(&format!(" --state-dir \"{}\"", dir.display()));
+        }
+        if cli.file_keystore {
+            flags.push_str(" --file-keystore");
+        }
         bail!(
-            "no middleWHERE config in {} yet. Run `mwsqlctl{} init` first.",
-            state_dir.display(),
-            if user { " --user" } else { "" }
+            "no middleWHERE config in {} yet. Run `mwsqlctl{flags} init` first.",
+            state_dir.display()
         );
     }
     let t = Target::new(&state_dir, &ks);
@@ -482,27 +500,36 @@ fn main() -> Result<()> {
             name,
             fingerprint,
             trust_host_key,
+            replace,
         }) => {
+            let (host, port, pinned) = if use_channel {
+                control_client::rows(&state_dir, &Request::ListBastions)?
+                    .iter()
+                    .filter_map(|r| control_client::parse_bastion_row(r))
+                    .find(|i| i.name == name)
+                    .map(|i| (i.host, i.port, i.pinned))
+            } else {
+                bastion::list(&state_dir, &ks)?
+                    .into_iter()
+                    .find(|b| b.name == name)
+                    .map(|b| (b.host, b.port, b.pinned_fingerprints))
+            }
+            .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
             let fp = match fingerprint {
                 Some(fp) => ops::parse_fingerprint(&fp)?,
                 None => {
                     debug_assert!(trust_host_key);
-                    let (host, port) = if use_channel {
-                        control_client::rows(&state_dir, &Request::ListBastions)?
-                            .iter()
-                            .filter_map(|r| control_client::parse_bastion_row(r))
-                            .find(|i| i.name == name)
-                            .map(|i| (i.host, i.port))
-                    } else {
-                        bastion::list(&state_dir, &ks)?
-                            .into_iter()
-                            .find(|b| b.name == name)
-                            .map(|b| (b.host, b.port))
-                    }
-                    .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
                     trusted_host_key(&host, port)?
                 }
             };
+            if pinned > 0 && !replace {
+                bail!(
+                    "bastion {name:?} already has a pinned host key. A changed key means \
+                     the server was rebuilt, or someone is intercepting the connection. \
+                     Confirm SHA256:{} with the server's owner, then re-run with --replace.",
+                    fp.sha256_b64
+                );
+            }
             if use_channel {
                 expect_ok(
                     &state_dir,
@@ -863,21 +890,21 @@ fn expect_token(state_dir: &Path, req: Request) -> Result<NewEnvOutputDto> {
     }
 }
 
-/// Store the login carried by `env add --url` as a credential named after the
-/// env. Mirrors the `cred add` arm across both modes. A password in the URL is
-/// used as-is but called out: it is already in the shell history by then, and
-/// the operator should know to rotate it.
 /// Fetch a server's host key for `--trust-host-key`, showing it so the operator
 /// can compare it with the server's own.
 fn trusted_host_key(host: &str, port: u16) -> anyhow::Result<mw_core::config::HostKeyFingerprint> {
     let fp = ops::fetch_host_key(host, port)?;
     eprintln!(
-        "{host}:{port} host key: {} SHA256:{} (pinned; compare it with the server's own)",
+        "{host}:{port} host key: {} SHA256:{} (compare it with the server's own)",
         fp.algo, fp.sha256_b64
     );
     Ok(fp)
 }
 
+/// Store the login carried by `env add --url` as a credential named after the
+/// env. Mirrors the `cred add` arm across both modes. A password in the URL is
+/// used as-is but called out: it is already in the shell history by then, and
+/// the operator should know to rotate it.
 fn add_credential_for_url(
     use_channel: bool,
     state_dir: &std::path::Path,

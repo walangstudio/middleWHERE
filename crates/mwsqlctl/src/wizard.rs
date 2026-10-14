@@ -504,7 +504,16 @@ fn add_credentials_loop(b: &Backend) -> Result<bool> {
 /// goes away with it when the env is discarded or fails to add.
 struct PendingEnv {
     input: ops::EnvInput,
+    /// A login to create just before the env, so an abort mid-prompt leaves
+    /// nothing behind.
+    new_login: Option<NewLogin>,
     created_cred: Option<String>,
+}
+
+struct NewLogin {
+    name: String,
+    user: String,
+    password: SecretStr,
 }
 
 impl PendingEnv {
@@ -523,9 +532,17 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
     let mut creds = b.cred_names()?;
     let bastions: Vec<String> = b.bastion_infos()?.into_iter().map(|i| i.name).collect();
     while confirm("Add an environment (a database clients connect to)?", true)? {
-        let mut pending = prompt_env_input(b, &mut creds, &bastions)?;
+        let mut pending = prompt_env_input(&creds, &bastions)?;
         'add: loop {
             let name = pending.input.name.clone();
+            if let Some(login) = pending.new_login.take() {
+                if let Err(e) = b.add_credential(&login.name, &login.user, Some(login.password)) {
+                    eprintln!("  ! {e:#}");
+                    break;
+                }
+                creds.push(login.name.clone());
+                pending.created_cred = Some(login.name);
+            }
             let out = match b.add_env(pending.input.clone()) {
                 Ok(out) => out,
                 Err(e) => {
@@ -553,28 +570,28 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
                     }
                     crate::probe::Validation::Failed(reason) => {
                         println!("  ✗ could not connect: {reason}");
-                        let choice = select_index(
-                            "What now?",
-                            &[
-                                "re-enter the password",
-                                "edit the details & retry",
-                                "keep it anyway",
-                                "discard",
-                            ],
-                        )?;
+                        // Only a login made for this env: changing a shared
+                        // one would break the other envs that use it.
+                        const REENTER: &str = "re-enter the password";
+                        let mut options =
+                            vec!["edit the details & retry", "keep it anyway", "discard"];
+                        if pending.created_cred.is_some() {
+                            options.insert(0, REENTER);
+                        }
+                        let choice = options[select_index("What now?", &options)?];
                         match choice {
-                            0 => {
+                            REENTER => {
                                 let pw = ops::read_secret("backend password: ", false)?;
                                 b.rotate_credential(&pending.input.credential, SecretStr::new(pw))?;
                             }
-                            1 => {
+                            "edit the details & retry" => {
                                 b.rm_env(&name)?;
                                 pending.drop_created_cred(b, &mut creds);
-                                pending = prompt_env_input(b, &mut creds, &bastions)?;
+                                pending = prompt_env_input(&creds, &bastions)?;
                                 ensure_bastion_pinned(b, pending.input.bastion.as_deref())?;
                                 continue 'add;
                             }
-                            2 => {
+                            "keep it anyway" => {
                                 print_block(&out);
                                 println!(
                                     "  ! saved without a working connection. Fix it and re-test:"
@@ -601,17 +618,13 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
 /// Prompt an env: from a pasted connection URL (what hosted databases and
 /// docker-compose files give you) or field by field. Either way the login can
 /// be created right here; no separate credential step needed.
-fn prompt_env_input(
-    b: &Backend,
-    creds: &mut Vec<String>,
-    bastions: &[String],
-) -> Result<PendingEnv> {
+fn prompt_env_input(creds: &[String], bastions: &[String]) -> Result<PendingEnv> {
     let name = prompt_text("Env name:")?;
     let how = select_index(
         "Connection details:",
         &["paste a connection URL", "enter them one by one"],
     )?;
-    let mut created_cred = None;
+    let mut new_login = None;
     let (backend_host, backend_port, engine, database, credential) = if how == 0 {
         let parsed = loop {
             let raw = prompt_text(
@@ -623,9 +636,15 @@ fn prompt_env_input(
             }
         };
         let cred_name = new_cred_name(&name, creds)?;
-        b.add_credential(&cred_name, &parsed.db_user, parsed.password.clone())?;
-        creds.push(cred_name.clone());
-        created_cred = Some(cred_name.clone());
+        let password = match parsed.password {
+            Some(pw) => pw,
+            None => SecretStr::new(ops::read_secret("backend password: ", false)?),
+        };
+        new_login = Some(NewLogin {
+            name: cred_name.clone(),
+            user: parsed.db_user,
+            password,
+        });
         (
             parsed.host,
             parsed.port,
@@ -652,9 +671,12 @@ fn prompt_env_input(
         let credential = if pick == NEW {
             let cred_name = new_cred_name(&name, creds)?;
             let user = prompt_text("Backend DB user:")?;
-            b.add_credential(&cred_name, &user, None)?;
-            creds.push(cred_name.clone());
-            created_cred = Some(cred_name.clone());
+            let password = SecretStr::new(ops::read_secret("backend password: ", false)?);
+            new_login = Some(NewLogin {
+                name: cred_name.clone(),
+                user,
+                password,
+            });
             cred_name
         } else {
             pick
@@ -679,7 +701,8 @@ fn prompt_env_input(
             listen_port: None,
             max_pool: None,
         },
-        created_cred,
+        new_login,
+        created_cred: None,
     })
 }
 

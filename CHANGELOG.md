@@ -19,14 +19,19 @@ Easier credential setup.
   the wizard shows the server's own reason (`password authentication failed
   for user ...`, `connection refused`) instead of a pool error, and offers to
   re-enter the password, edit the details, keep the entry, or discard it.
-  Discarding also removes the login it created.
+  Discarding also removes the login it created. Re-entering is offered only
+  for a login made for that env, never one other envs share.
 - **Trust a bastion's host key on first use.** The wizard, `bastion add
   --trust-host-key`, and the new `bastion pin <name> --trust-host-key` fetch
   the SSH host key without logging in, show its fingerprint to compare with
-  the server's, and pin it. `mwsqld hostkey <host>` prints it.
+  the server's, and pin it. `mwsqld hostkey <host>` prints it. Replacing a
+  key that is already pinned needs `--replace`: a changed key can mean someone
+  is intercepting the connection.
 - **SSH key auth for bastions works.** `--key-file` (OpenSSH or PEM, with an
   optional passphrase) used to be stored but refused at connect time. With a
-  key, `--password-stdin` reads the passphrase.
+  key, `--password-stdin` reads the passphrase. The key and passphrase are
+  checked when the bastion is added, so a wrong passphrase or a `.pub` file
+  fails then, not at first connect.
 
 ### Fixed
 

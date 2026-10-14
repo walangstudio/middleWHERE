@@ -90,6 +90,8 @@ pub fn resolve_bastion_auth(input: &BastionInput) -> Result<bastion::BastionAuth
         } else {
             None
         };
+        // Catch a wrong passphrase or a non-key file now, not at first connect.
+        check_key(path, passphrase.as_ref())?;
         Ok(bastion::BastionAuthInput::Key {
             pem: SecretBytes::new(pem),
             passphrase,
@@ -357,6 +359,8 @@ pub fn parse_fingerprint(s: &str) -> Result<HostKeyFingerprint> {
     use base64::Engine;
     const FORMAT: &str =
         "fingerprint must be <algo>:<sha256_b64>, or SHA256:<b64> as `ssh-keygen -l` prints it";
+    // One key per pin: a pasted multi-line `ssh-keygen -lf` takes the first.
+    let s = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let token = s
         .split_whitespace()
         .find(|t| t.contains(':'))
@@ -383,6 +387,44 @@ pub fn parse_fingerprint(s: &str) -> Result<HostKeyFingerprint> {
         algo,
         sha256_b64: b64.to_string(),
     })
+}
+
+/// Check that a private key reads with this passphrase, through the daemon
+/// binary's `check-key` (which links the SSH stack). The passphrase goes over
+/// stdin, never argv. Without the daemon binary the check is skipped.
+pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let daemon = default_daemon_path()?;
+    if !daemon.exists() {
+        eprintln!(
+            "warning: {} not found; the key is not checked",
+            daemon.display()
+        );
+        return Ok(());
+    }
+    let mut child = Command::new(&daemon)
+        .args(["check-key", "--"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run {} check-key", daemon.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or(""))?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "{}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .trim_start_matches("Error: ")
+        );
+    }
+    Ok(())
 }
 
 /// Ask an SSH server for its host key without logging in (trust on first
@@ -538,9 +580,16 @@ mod tests {
         // Drive ops::add_bastion via a key file: no stdin read, and a
         // non-terminal stdin makes the passphrase prompt return false.
         let key = tmp.path().join("id_ed25519");
+        // A real (test-only) key: adding a bastion now checks that it reads.
         std::fs::write(
             &key,
-            b"-----BEGIN OPENSSH PRIVATE KEY-----\nDUMMY\n-----END OPENSSH PRIVATE KEY-----\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+             b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+             QyNTUxOQAAACBjYB3+5hdIxwZUQWix9vH/LSQ2C+nvZaftFvADx4FEMgAAAJDWMN3Q1jDd\n\
+             0AAAAAtzc2gtZWQyNTUxOQAAACBjYB3+5hdIxwZUQWix9vH/LSQ2C+nvZaftFvADx4FEMg\n\
+             AAAEBc1+jlhd4Rab8V08LKYQ66QNsuuZIn9lArqKEKd08EUGNgHf7mF0jHBlRBaLH28f8t\n\
+             JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=\n\
+             -----END OPENSSH PRIVATE KEY-----\n",
         )
         .unwrap();
         add_bastion(
