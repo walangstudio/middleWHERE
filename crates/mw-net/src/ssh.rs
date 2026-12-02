@@ -24,7 +24,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use russh::client::{self, Handle};
-use russh::keys::PublicKey;
+use russh::keys::PublicKeyOrCertificate;
 use sha2::{Digest, Sha256};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
@@ -48,7 +48,15 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        // Pins are raw host-key fingerprints; a host certificate is refused.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            warn!("bastion presented a host certificate; only pinned host keys are accepted");
+            return Ok(false);
+        };
         let blob = key.to_bytes().map_err(|_| russh::Error::Inconsistent)?;
         let digest = Sha256::digest(&blob);
         let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);

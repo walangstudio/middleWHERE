@@ -293,7 +293,7 @@ pub fn build_from_dir(src_dir: &Path) -> Result<(Config, ImportReport)> {
                 let mut best: Option<&String> = None;
                 for up in &bastion_names_up {
                     if format!("{env_up}_").starts_with(&format!("{up}_"))
-                        && best.map_or(true, |b| up.len() > b.len())
+                        && best.is_none_or(|b| up.len() > b.len())
                     {
                         best = Some(up);
                     }

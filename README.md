@@ -2,7 +2,7 @@
 
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
-![rust](https://img.shields.io/badge/rust-1.78%2B-orange)
+![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
 ![tests](https://img.shields.io/badge/tests-346%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.4.1; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.4.2; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.4.1'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.4.2'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -546,7 +546,7 @@ you set `MIDDLEWHERE_ALLOW_INSECURE_PG_CLEARTEXT=1`. Use a tunnel instead.
 
 ## Build and test
 
-Rust 1.78 or newer.
+Rust 1.89 or newer.
 
 ```sh
 cargo build --release
@@ -561,10 +561,8 @@ PG_TEST_URL='postgres://user:pass@127.0.0.1:5432/db' \
 cargo test --workspace
 ```
 
-Two host settings are pinned in `.cargo/config.toml`:
-`http.check-revoke = false` (Windows schannel cannot reach the revocation
-endpoints here) and `AWS_LC_SYS_PREBUILT_NASM = 1` (builds the crypto
-dependency without a NASM install).
+`.cargo/config.toml` pins `http.check-revoke = false` (Windows schannel
+cannot reach the revocation endpoints here).
 
 ## Versioning
 
