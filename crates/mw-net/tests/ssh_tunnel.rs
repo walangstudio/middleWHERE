@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use russh::keys::PrivateKey;
-use russh::server::{self, Auth, Msg, Server as _, Session};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -94,8 +94,10 @@ impl server::Handler for TestSshHandler {
         port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
         let host = host_to_connect.to_string();
         let port = port_to_connect as u16;
         tokio::spawn(async move {
@@ -106,7 +108,7 @@ impl server::Handler for TestSshHandler {
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         });
-        Ok(true)
+        Ok(())
     }
 
     async fn channel_eof(

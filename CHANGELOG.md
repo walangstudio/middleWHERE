@@ -5,6 +5,23 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.4.2] - 2026-12-02
+
+### Security
+
+- **Dependency advisories fixed.** russh 0.61 → 0.65 (RUSTSEC-2026-0492,
+  RUSTSEC-2026-0495), plus lockfile updates for crypto-bigint, ctutils,
+  curve25519-dalek, libz-sys, url, lru, rustix and tokio. pageant
+  0.2.0 → 0.2.5.
+
+### Changed
+
+- Minimum Rust is now 1.89 (required by russh 0.65).
+- russh now uses the `ring` crypto backend instead of `aws-lc-rs`, so no
+  NASM or CMake is needed to build on any platform.
+- SSH host certificates are never negotiated with a bastion, and one that is
+  presented anyway is refused. Pins are raw host-key fingerprints.
+
 ## [0.4.1] - 2026-10-12
 
 ### Security

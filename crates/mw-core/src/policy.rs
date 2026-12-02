@@ -903,7 +903,7 @@ fn check_set(
         if matches!(key.as_str(), "transaction_isolation" | "tx_isolation")
             && !allow_dml
             && profile.serializable_locks
-            && text.map_or(true, |t| {
+            && text.is_none_or(|t| {
                 t.to_ascii_lowercase().replace(['-', ' '], "") == "serializable"
                     || !t
                         .bytes()
