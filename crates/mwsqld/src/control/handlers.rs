@@ -96,6 +96,7 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
         Request::ListBastions => list_bastions(daemon, peer),
         Request::ListCreds => list_creds(daemon, peer),
         Request::ListEnvs => list_envs(daemon, peer),
+        Request::Status => status(daemon, peer).await,
         Request::AuditTail { n } => audit_tail(daemon, peer, n),
         Request::Probe { env, all } => probe_req(daemon, peer, env, all).await,
     }
@@ -606,6 +607,54 @@ fn list_envs(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
     Response::Rows(rows)
 }
 
+async fn status(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
+    let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
+        Ok(c) => c,
+        Err(e) => return fail(peer, "status", "", e),
+    };
+    let mut rows = Vec::new();
+    for (name, e) in &cfg.envs {
+        let runtime = daemon
+            .envs
+            .lock()
+            .await
+            .get(name)
+            .map(|h| h.current.borrow().clone());
+        let mut row = match &runtime {
+            Some(rt) => {
+                let p = rt.backend.status();
+                format!(
+                    "{name}\tlistening {}\t{}\tconns {} open ({} idle) of {}",
+                    rt.listen_addr,
+                    engine_label(e.engine),
+                    p.open,
+                    p.idle,
+                    p.max
+                )
+            }
+            None => format!(
+                "{name}\tNOT SERVED (see the mwsqld log)\t{}\t-",
+                engine_label(e.engine)
+            ),
+        };
+        if let Some(b) = &e.bastion {
+            let state = daemon
+                .bastions
+                .status(b)
+                .await
+                .unwrap_or_else(|| "not dialed yet".into());
+            row.push_str(&format!("\tbastion {b}: {state}"));
+        }
+        if let Some((at, why)) = runtime.and_then(|rt| rt.backend.status().last_error) {
+            let ago = at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            row.push_str(&format!("\tlast backend error {ago}s ago: {why}"));
+        }
+        rows.push(row);
+    }
+    admin_event(peer, "status", "", Decision::Allow, None).emit();
+    Response::Rows(rows)
+}
+
 fn engine_label(e: EngineKind) -> &'static str {
     match e {
         EngineKind::MySql => "mysql",
@@ -925,6 +974,42 @@ mod tests {
             .await
             .expect("the env serves on its new port");
         assert_eq!(daemon.env_count().await, 1);
+    }
+
+    /// `status` shows each env's listener and, behind a bastion that is down,
+    /// the bastion's state and the backend error a connect ran into.
+    #[tokio::test]
+    async fn status_reports_a_down_bastion_and_the_last_error() {
+        let (daemon, _tmp) = empty_daemon().await;
+        let mut b = bastion_dto("b");
+        b.host = "127.0.0.1".into();
+        b.port = 1;
+        let resp = dispatch(&daemon, &peer(), Request::AddBastion(b)).await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        let resp = dispatch(&daemon, &peer(), Request::AddCred(cred_dto("c"))).await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        let mut env = env_dto("e", "c");
+        env.bastion = Some("b".into());
+        let resp = dispatch(&daemon, &peer(), Request::AddEnv(env)).await;
+        assert!(matches!(&resp, Response::Token(_)), "{resp:?}");
+
+        // A client connect: the pool dials through the dead bastion.
+        let rt = daemon.envs.lock().await["e"].current.borrow().clone();
+        assert!(rt.engine.probe(rt.backend.as_ref()).await.is_err());
+
+        let Response::Rows(rows) = dispatch(&daemon, &peer(), Request::Status).await else {
+            panic!("expected rows")
+        };
+        let [row] = rows.as_slice() else {
+            panic!("one env: {rows:?}")
+        };
+        for part in [
+            "e\tlistening 127.0.0.1:",
+            "bastion b: down",
+            "last backend error",
+        ] {
+            assert!(row.contains(part), "{part:?} missing from {row}");
+        }
     }
 
     #[tokio::test]

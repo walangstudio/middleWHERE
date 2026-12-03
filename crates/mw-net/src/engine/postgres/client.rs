@@ -18,11 +18,15 @@ pub enum PgBackendError {
 
 pub struct PgManager {
     opts: BackendOpts,
+    pub last_error: crate::engine::LastError,
 }
 
 impl PgManager {
     pub fn new(opts: BackendOpts) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            last_error: Default::default(),
+        }
     }
 
     fn config(&self) -> tokio_postgres::Config {
@@ -43,6 +47,24 @@ impl Manager for PgManager {
     type Error = PgBackendError;
 
     async fn create(&self) -> Result<Client, PgBackendError> {
+        let client = self.connect().await;
+        if let Err(e) = &client {
+            self.last_error.record(e);
+        }
+        client
+    }
+
+    async fn recycle(&self, client: &mut Client, _: &Metrics) -> RecycleResult<PgBackendError> {
+        client
+            .simple_query("SELECT 1")
+            .await
+            .map(|_| ())
+            .map_err(|e| RecycleError::Backend(PgBackendError::Pg(e)))
+    }
+}
+
+impl PgManager {
+    async fn connect(&self) -> Result<Client, PgBackendError> {
         let (client, conn) = self.config().connect(NoTls).await?;
         // The connection object owns the socket; it must be polled for the
         // client to make progress. Drop = disconnect, which is what we want
@@ -62,14 +84,6 @@ impl Manager for PgManager {
             .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
             .await?;
         Ok(client)
-    }
-
-    async fn recycle(&self, client: &mut Client, _: &Metrics) -> RecycleResult<PgBackendError> {
-        client
-            .simple_query("SELECT 1")
-            .await
-            .map(|_| ())
-            .map_err(|e| RecycleError::Backend(PgBackendError::Pg(e)))
     }
 }
 

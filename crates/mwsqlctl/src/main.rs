@@ -81,6 +81,9 @@ enum Cmd {
     Grant(GrantArgs),
     /// Import an existing `.env` + `secrets/` deployment into the sealed config.
     Import(ImportArgs),
+    /// Show what the running mwsqld is serving: each env's listener, backend
+    /// connections, bastion state, and last backend error.
+    Status,
     /// Configure connections (bastions, credentials, envs) on an
     /// already-installed deployment. Run `init` first. Service mode talks to the
     /// running service over its control channel (no elevation, changes applied
@@ -855,6 +858,13 @@ fn main() -> Result<()> {
             }
             eprintln!("env {:?} policy updated", p.env);
         }
+        // Live state exists only in the daemon, so this always asks it, for
+        // `--user` deployments too (their daemon listens in the state dir).
+        Cmd::Status => {
+            for row in control_client::rows(&state_dir, &Request::Status)? {
+                println!("{row}");
+            }
+        }
         Cmd::AuditTail(a) => {
             let lines = if use_channel {
                 match control_client::checked_call(&state_dir, &Request::AuditTail { n: a.n })? {
@@ -917,6 +927,7 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Env(EnvCmd::List)
         | Cmd::Env(EnvCmd::Test { .. })
         | Cmd::AuditTail(_)
+        | Cmd::Status
         | Cmd::Wizard(_)
         | Cmd::Init(_)
         | Cmd::Uninstall(_)

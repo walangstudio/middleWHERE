@@ -314,6 +314,8 @@ struct SlotState {
     /// Set after a latching [`Rejected`] dial: no redial until the bastion
     /// changes.
     rejected: Option<String>,
+    /// Why the last dial failed, for status; cleared by a successful one.
+    last_error: Option<String>,
 }
 
 impl BastionSlot {
@@ -324,6 +326,33 @@ impl BastionSlot {
             retired: AtomicBool::new(false),
             dials: AtomicUsize::new(0),
             state: RwLock::new(SlotState::default()),
+        }
+    }
+
+    /// One line for `mwsqlctl status`. Never waits: a slot locked by a dial
+    /// in progress reports "dialing".
+    pub fn status(&self) -> String {
+        if self.retired.load(Ordering::Acquire) {
+            return "retired (configuration changed)".into();
+        }
+        let Ok(st) = self.state.try_read() else {
+            return "dialing".into();
+        };
+        let dials = self.dials();
+        if let Some(why) = &st.rejected {
+            return format!("refused: {why}; not retrying until the bastion is changed");
+        }
+        if st.session.as_ref().is_some_and(|s| !s.is_closed()) {
+            return format!("up (dials: {dials})");
+        }
+        let why = st.last_error.as_deref().unwrap_or("no error recorded");
+        match st.not_before {
+            Some(t) if t > Instant::now() => format!(
+                "down, next dial in {}s: {why}",
+                (t - Instant::now()).as_secs().max(1)
+            ),
+            _ if dials == 0 => "not dialed yet".into(),
+            _ => format!("down, dials on the next connection: {why}"),
         }
     }
 
@@ -389,12 +418,14 @@ impl BastionSlot {
                 }
                 st.not_before = None;
                 st.delay = Duration::ZERO;
+                st.last_error = None;
                 let s = Arc::new(s);
                 st.session = Some(s.clone());
                 Ok(s)
             }
             Err(e) => {
                 st.session = None;
+                st.last_error = Some(format!("{e:#}"));
                 match e.downcast_ref::<Rejected>() {
                     Some(r) if r.latch => st.rejected = Some(r.msg.clone()),
                     Some(_) => st.not_before = Some(Instant::now() + AUTH_RETRY),
@@ -484,6 +515,11 @@ impl BastionRegistry {
             Err(e) if !e.is::<BackingOff>() => Err(e),
             _ => Ok(slot),
         }
+    }
+
+    /// The status line of `name`'s slot, if one exists.
+    pub async fn status(&self, name: &str) -> Option<String> {
+        self.inner.read().await.get(name).map(|s| s.status())
     }
 
     /// The bastion's slot without dialing: its first tunneled connection

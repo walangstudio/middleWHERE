@@ -341,6 +341,14 @@ mwsqlctl cred rm <credential>
 mwsqlctl bastion rm <bastion>
 ```
 
+See what the running daemon is serving: one line per env with its listener,
+backend connections in use, its bastion's state (up, down and when it next
+dials, or refused), and the last backend connect error:
+
+```sh
+mwsqlctl status
+```
+
 Read the audit log. Every query decision and every admin action is one JSON
 line; this prints the tail:
 

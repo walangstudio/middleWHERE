@@ -51,6 +51,7 @@ pub struct BackendManager {
     /// The server's `innodb_rollback_on_timeout` (global, read-only), seen at
     /// connect. When on, a lock wait timeout rolls back the whole transaction.
     pub rollback_on_timeout: std::sync::atomic::AtomicBool,
+    pub last_error: crate::engine::LastError,
 }
 
 impl BackendManager {
@@ -58,6 +59,7 @@ impl BackendManager {
         Self {
             opts,
             rollback_on_timeout: Default::default(),
+            last_error: Default::default(),
         }
     }
 }
@@ -127,6 +129,22 @@ impl Manager for BackendManager {
     type Error = BackendError;
 
     async fn create(&self) -> Result<Conn, BackendError> {
+        let conn = self.connect().await;
+        if let Err(e) = &conn {
+            self.last_error.record(e);
+        }
+        conn
+    }
+
+    async fn recycle(&self, conn: &mut Conn, _: &Metrics) -> RecycleResult<BackendError> {
+        conn.query_drop("SELECT 1")
+            .await
+            .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
+    }
+}
+
+impl BackendManager {
+    async fn connect(&self) -> Result<Conn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
         pin_session(&mut conn).await?;
         // Option<String>: query_first panics on a value it can't convert, and
@@ -147,12 +165,6 @@ impl Manager for BackendManager {
             Err(e) => return Err(e.into()),
         }
         Ok(conn)
-    }
-
-    async fn recycle(&self, conn: &mut Conn, _: &Metrics) -> RecycleResult<BackendError> {
-        conn.query_drop("SELECT 1")
-            .await
-            .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
     }
 }
 

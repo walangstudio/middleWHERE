@@ -55,6 +55,30 @@ pub enum EngineError {
     Other(String),
 }
 
+/// A snapshot of an env's backend pool for `mwsqlctl status`.
+#[derive(Debug, Default)]
+pub struct PoolStatus {
+    pub max: usize,
+    pub open: usize,
+    pub idle: usize,
+    /// The last failed backend connect: when, and why.
+    pub last_error: Option<(std::time::SystemTime, String)>,
+}
+
+/// The last failed backend connect, kept by a pool manager for status.
+#[derive(Debug, Default)]
+pub struct LastError(std::sync::Mutex<Option<(std::time::SystemTime, String)>>);
+
+impl LastError {
+    pub fn record(&self, e: &dyn std::fmt::Display) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((std::time::SystemTime::now(), e.to_string()));
+    }
+    pub fn get(&self) -> Option<(std::time::SystemTime, String)> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
 /// Per-env backend connection source. Concrete pools stay engine-typed inside
 /// the impl; only `&dyn Backend` crosses into the daemon. Engines recover
 /// their concrete type via `as_any` so MySQL keeps its zero-recode fast path.
@@ -68,6 +92,10 @@ pub trait Backend: Send + Sync {
     /// a zero timeout) return 0.
     fn reap_idle(&self, _idle_timeout: Duration) -> usize {
         0
+    }
+
+    fn status(&self) -> PoolStatus {
+        PoolStatus::default()
     }
 }
 

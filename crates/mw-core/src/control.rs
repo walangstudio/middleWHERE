@@ -113,6 +113,8 @@ pub enum Request {
     ListBastions,
     ListCreds,
     ListEnvs,
+    /// One line per env: listener, pool use, bastion state, last error.
+    Status,
     AuditTail {
         n: usize,
     },

@@ -41,6 +41,16 @@ impl Backend for PgBackend {
             .removed
             .len()
     }
+
+    fn status(&self) -> crate::engine::PoolStatus {
+        let s = self.0.status();
+        crate::engine::PoolStatus {
+            max: s.max_size,
+            open: s.size,
+            idle: s.available,
+            last_error: self.0.manager().last_error.get(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
