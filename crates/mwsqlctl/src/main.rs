@@ -126,6 +126,9 @@ struct ImportArgs {
     /// Path to a directory containing `.env` and `secrets/`.
     #[arg(long)]
     from_dir: PathBuf,
+    /// First client port; imported envs take consecutive ports from here.
+    #[arg(long, default_value_t = mwsqlctl::import_poc::DEFAULT_PORT_BASE)]
+    port_base: u16,
 }
 
 #[derive(Args)]
@@ -834,11 +837,12 @@ fn main() -> Result<()> {
         Cmd::Import(i) => {
             let report = if use_channel {
                 // Parse the legacy source locally; the daemon merges the fragment.
-                let (fragment, report) = mwsqlctl::import_poc::build_from_dir(&i.from_dir)?;
+                let (fragment, report) =
+                    mwsqlctl::import_poc::build_from_dir(&i.from_dir, i.port_base)?;
                 expect_ok(&state_dir, Request::Import(Box::new(fragment)))?;
                 report
             } else {
-                mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir)?
+                mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir, i.port_base)?
             };
             print_import_report(&report);
         }

@@ -59,7 +59,8 @@ fn import_maps_poc_faithfully() {
     make_poc(poc.path(), true);
     let (state, ks) = fresh_state();
 
-    let report = import_poc::import(state.path(), &ks, poc.path()).unwrap();
+    let report =
+        import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
     assert_eq!(report.bastions, vec!["stage"]);
     let mut creds = report.credentials.clone();
     creds.sort();
@@ -116,7 +117,8 @@ fn missing_known_hosts_warns_unpinned() {
     let poc = TempDir::new().unwrap();
     make_poc(poc.path(), false);
     let (state, ks) = fresh_state();
-    let report = import_poc::import(state.path(), &ks, poc.path()).unwrap();
+    let report =
+        import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
     assert!(
         report.warnings.iter().any(|w| w.contains("UNPINNED")),
         "{:?}",
@@ -137,7 +139,8 @@ fn missing_password_file_errors() {
     make_poc(poc.path(), false);
     std::fs::remove_file(poc.path().join("secrets/stage_password")).unwrap();
     let (state, ks) = fresh_state();
-    let err = import_poc::import(state.path(), &ks, poc.path()).unwrap_err();
+    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
+        .unwrap_err();
     assert!(err.to_string().contains("stage_password"), "{err}");
 }
 
@@ -146,9 +149,10 @@ fn collision_with_existing_env_is_refused() {
     let poc = TempDir::new().unwrap();
     make_poc(poc.path(), false);
     let (state, ks) = fresh_state();
-    import_poc::import(state.path(), &ks, poc.path()).unwrap();
+    import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
     // Second import of the same POC must refuse (names already present).
-    let err = import_poc::import(state.path(), &ks, poc.path()).unwrap_err();
+    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
+        .unwrap_err();
     assert!(err.to_string().contains("already exists"), "{err}");
 }
 
@@ -164,7 +168,7 @@ fn parses_quotes_and_export_prefix() {
     std::fs::create_dir_all(&s).unwrap();
     std::fs::write(s.join("db_password"), "p\n").unwrap();
     let (state, ks) = fresh_state();
-    import_poc::import(state.path(), &ks, poc.path()).unwrap();
+    import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
     let cfg = load_config(state.path(), &ks).unwrap();
     assert_eq!(
         cfg.envs.get("DB").unwrap().backend_host,
@@ -184,6 +188,22 @@ fn path_traversal_secret_name_refused() {
     .unwrap();
     std::fs::create_dir_all(poc.path().join("secrets")).unwrap();
     let (state, ks) = fresh_state();
-    let err = import_poc::import(state.path(), &ks, poc.path()).unwrap_err();
+    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
+        .unwrap_err();
     assert!(err.to_string().contains("refusing secret name"), "{err}");
+}
+
+#[test]
+fn port_base_moves_the_imported_ports() {
+    let poc = TempDir::new().unwrap();
+    make_poc(poc.path(), true);
+    let (state, ks) = fresh_state();
+    import_poc::import(state.path(), &ks, poc.path(), 7033).unwrap();
+    let cfg = load_config(state.path(), &ks).unwrap();
+    let mut ports: Vec<u16> = cfg.envs.values().map(|e| e.listen_port).collect();
+    ports.sort();
+    assert_eq!(ports, [7033, 7034, 7035]);
+
+    let err = import_poc::build_from_dir(poc.path(), u16::MAX).unwrap_err();
+    assert!(err.to_string().contains("--port-base"), "{err}");
 }
