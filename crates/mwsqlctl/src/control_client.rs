@@ -115,18 +115,17 @@ pub fn offline_privilege_ok(offline: bool, target_needs_root: bool, privileged: 
 // ---------------------------------------------------------------------------
 
 /// Build an [`AddBastion`](Request::AddBastion) payload from the CLI's bastion
-/// input plus the already-resolved auth secret (prompted/read locally). Shares
-/// `ops::single_fingerprint` with the offline path so both reject a second pin
-/// instead of one silently keeping the first.
+/// input plus the already-resolved auth secret (prompted/read locally). Parses
+/// pins with `ops::parse_fingerprints`, the same as the offline path.
 pub fn bastion_dto(input: &ops::BastionInput, auth: BastionAuthInput) -> Result<BastionInputDto> {
-    let fingerprint = ops::single_fingerprint(&input.fingerprints)?;
+    let fingerprints = ops::parse_fingerprints(&input.fingerprints)?;
     Ok(BastionInputDto {
         name: input.name.clone(),
         host: input.host.clone(),
         port: input.port,
         ssh_user: input.ssh_user.clone(),
         auth,
-        fingerprint,
+        fingerprints,
     })
 }
 
@@ -660,14 +659,16 @@ mod tests {
     }
 
     #[test]
-    fn bastion_dto_carries_fields_and_parses_first_fingerprint() {
+    fn bastion_dto_carries_fields_and_parses_the_fingerprint() {
         let input = bastion_input();
         let dto = bastion_dto(&input, BastionAuthInput::Password(SecretStr::new("pw"))).unwrap();
         assert_eq!(dto.name, "jump");
         assert_eq!(dto.host, "db.example.com");
         assert_eq!(dto.port, 2222);
         assert_eq!(dto.ssh_user, "ops");
-        let fp = dto.fingerprint.expect("fingerprint parsed");
+        let [fp] = dto.fingerprints.as_slice() else {
+            panic!("one fingerprint parsed")
+        };
         assert_eq!(fp.algo, "ssh-ed25519");
         assert_eq!(fp.sha256_b64, "+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU");
         assert!(matches!(dto.auth, BastionAuthInput::Password(_)));
@@ -678,7 +679,7 @@ mod tests {
         let mut input = bastion_input();
         input.fingerprints.clear();
         let dto = bastion_dto(&input, BastionAuthInput::Password(SecretStr::new("pw"))).unwrap();
-        assert!(dto.fingerprint.is_none());
+        assert!(dto.fingerprints.is_empty());
     }
 
     #[test]

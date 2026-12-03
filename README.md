@@ -225,7 +225,8 @@ literal. Commands are shown flagless (live, against the running service);
 add `--user` for a per-user deployment.
 
 **Bastions.** Add the jump hosts. Pinning the host key makes a swapped jump
-host fail closed; a bastion with no pin is refused. One pin per bastion.
+host fail closed; a bastion with no pin is refused. Repeat `--fingerprint` to
+pin each key the bastion presents (one per host-key algorithm).
 `--trust-host-key` fetches the key and pins it, printing the fingerprint so
 you can compare it with the server's own (`ssh-keygen -lf
 /etc/ssh/ssh_host_ed25519_key.pub` there). Or pass it yourself with
@@ -354,8 +355,10 @@ instead of re-entering everything:
 mwsqlctl import --from-dir /path/to/deployment
 ```
 
-Import refuses to overwrite: a name or listen port that already exists is an
-error, so clear the target first or rename.
+Imported envs take client ports from 6033 up, the same as the proxy they
+replace. To run both side by side during a migration, start elsewhere with
+`--port-base 7033`. Import refuses to overwrite: a name or listen port that
+already exists is an error, so clear the target first or rename.
 
 ### Scripting credential setup
 
@@ -429,6 +432,7 @@ Or the MySQL wrapper, which remembers the token:
 ```sh
 mwsql login <staging-1> --port <6433>
 mwsql <staging-1> -e "SELECT count(*) FROM <table>"
+mwsql <staging-1> -D <other-db> -e "SHOW TABLES"
 mwsql logout <staging-1>          # forget the stored token
 ```
 

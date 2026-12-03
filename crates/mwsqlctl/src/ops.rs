@@ -57,22 +57,17 @@ pub struct BastionInput {
     pub fingerprints: Vec<String>,
 }
 
-/// Only one pinned key per bastion is wired end to end today: the mutation and
-/// the control DTO both carry a single fingerprint. Accepting several and
-/// keeping `.first()` would silently drop the rest, and the drop only surfaces
-/// much later as a hard connection refusal when the unpinned host answers.
-pub fn single_fingerprint(fingerprints: &[String]) -> Result<Option<HostKeyFingerprint>> {
-    if fingerprints.len() > 1 {
-        bail!(
-            "only one --fingerprint is supported per bastion (got {}); \
-             pin the key the bastion presents today",
-            fingerprints.len()
-        );
+/// Parse every `--fingerprint`, dropping repeats of the same key. A bastion
+/// presents one key per algorithm, so several pins are normal.
+pub fn parse_fingerprints(fingerprints: &[String]) -> Result<Vec<HostKeyFingerprint>> {
+    let mut out: Vec<HostKeyFingerprint> = Vec::new();
+    for s in fingerprints {
+        let fp = parse_fingerprint(s)?;
+        if !out.iter().any(|p| p.sha256_b64 == fp.sha256_b64) {
+            out.push(fp);
+        }
     }
-    fingerprints
-        .first()
-        .map(|s| parse_fingerprint(s))
-        .transpose()
+    Ok(out)
 }
 
 /// Resolve a bastion's auth secret in-process: read the PEM key file (prompting
@@ -104,7 +99,7 @@ pub fn resolve_bastion_auth(input: &BastionInput) -> Result<bastion::BastionAuth
 
 pub fn add_bastion(t: Target, input: BastionInput) -> Result<()> {
     let auth = resolve_bastion_auth(&input)?;
-    let fingerprint = single_fingerprint(&input.fingerprints)?;
+    let fingerprints = parse_fingerprints(&input.fingerprints)?;
     bastion::add(
         t.state_dir,
         t.ks,
@@ -114,7 +109,7 @@ pub fn add_bastion(t: Target, input: BastionInput) -> Result<()> {
             port: input.port,
             ssh_user: &input.ssh_user,
             auth,
-            fingerprint,
+            fingerprints,
         },
     )
 }
@@ -565,18 +560,18 @@ mod tests {
         }
     }
 
-    /// Silently keeping only the first pin is the dangerous outcome: the drop
-    /// surfaces later as an unexplained connection refusal.
     #[test]
-    fn single_fingerprint_rejects_a_second_pin() {
-        assert!(single_fingerprint(&[]).unwrap().is_none());
-
-        let one = [format!("ssh-ed25519:{GH}")];
-        assert_eq!(single_fingerprint(&one).unwrap().unwrap().sha256_b64, GH);
-
-        let two = [format!("ssh-ed25519:{GH}"), format!("ssh-ed25519:{OTHER}")];
-        let err = single_fingerprint(&two).unwrap_err().to_string();
-        assert!(err.contains("only one --fingerprint"), "{err}");
+    fn every_fingerprint_is_kept_once() {
+        assert!(parse_fingerprints(&[]).unwrap().is_empty());
+        let pins = [
+            format!("ssh-ed25519:{GH}"),
+            format!("ecdsa-sha2-nistp256:{OTHER}"),
+            format!("SHA256:{GH}"),
+        ];
+        let fps = parse_fingerprints(&pins).unwrap();
+        let hashes: Vec<_> = fps.iter().map(|f| f.sha256_b64.as_str()).collect();
+        assert_eq!(hashes, [GH, OTHER]);
+        assert!(parse_fingerprints(&["nonsense".into()]).is_err());
     }
 
     #[test]

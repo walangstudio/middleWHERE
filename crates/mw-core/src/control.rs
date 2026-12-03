@@ -19,7 +19,7 @@ use crate::secret::SecretStr;
 
 /// Bumped whenever the wire format changes incompatibly. The CLI sends it in
 /// [`Request::Hello`]; the daemon rejects a mismatch before doing any work.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Hard cap on a single frame's CBOR body. Bounds both the CLI's outbound
 /// encode and the daemon's inbound decode allocation.
@@ -39,7 +39,8 @@ pub struct BastionInputDto {
     pub port: u16,
     pub ssh_user: String,
     pub auth: BastionAuthInput,
-    pub fingerprint: Option<HostKeyFingerprint>,
+    /// Every key the bastion may present (one per host-key algorithm).
+    pub fingerprints: Vec<HostKeyFingerprint>,
 }
 
 /// Mirrors `mwsqlctl::ops::EnvInput`. `backend_port` stays optional so the
@@ -237,10 +238,10 @@ mod tests {
                     pem: SecretBytes::new(b"PEMBYTES".to_vec()),
                     passphrase: Some(SecretStr::new("pp")),
                 },
-                fingerprint: Some(HostKeyFingerprint {
+                fingerprints: vec![HostKeyFingerprint {
                     algo: "ssh-ed25519".into(),
                     sha256_b64: "AAAA".into(),
-                }),
+                }],
             }),
             Request::RmBastion { name: "b".into() },
             Request::SetFingerprint {
@@ -321,7 +322,7 @@ mod tests {
                         }
                         _ => panic!("auth variant changed"),
                     }
-                    assert_eq!(a.fingerprint.is_some(), b.fingerprint.is_some());
+                    assert_eq!(a.fingerprints.len(), b.fingerprints.len());
                 }
                 (Request::RmBastion { name: a }, Request::RmBastion { name: b }) => {
                     assert_eq!(a, b)

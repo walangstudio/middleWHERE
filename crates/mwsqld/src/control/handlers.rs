@@ -143,7 +143,7 @@ async fn add_bastion_req(
                 port: dto.port,
                 ssh_user: &dto.ssh_user,
                 auth: dto.auth,
-                fingerprint: dto.fingerprint,
+                fingerprints: dto.fingerprints,
             },
         )
     });
@@ -747,7 +747,7 @@ mod tests {
             port: 22,
             ssh_user: "u".into(),
             auth: BastionAuthInput::Password(SecretStr::new("pw")),
-            fingerprint: None,
+            fingerprints: Vec::new(),
         }
     }
 
@@ -1122,7 +1122,7 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
                     port,
                     ssh_user: sshd::USER,
                     auth: BastionAuthInput::Password(SecretStr::new(sshd::PASSWORD)),
-                    fingerprint: None,
+                    fingerprints: Vec::new(),
                 },
             )?;
             mw_core::mutate::add_cred(cfg, "c", "u", SecretStr::new("p"))?;

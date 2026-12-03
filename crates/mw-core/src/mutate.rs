@@ -40,7 +40,7 @@ pub struct BastionAddArgs<'a> {
     pub port: u16,
     pub ssh_user: &'a str,
     pub auth: BastionAuthInput,
-    pub fingerprint: Option<HostKeyFingerprint>,
+    pub fingerprints: Vec<HostKeyFingerprint>,
 }
 
 /// Names show up in commands the CLI prints for pasting (`mwsql login <env>`,
@@ -97,7 +97,7 @@ pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
             port: args.port,
             ssh_user: args.ssh_user.to_string(),
             auth,
-            pinned_host_keys: args.fingerprint.into_iter().collect(),
+            pinned_host_keys: args.fingerprints,
         },
     );
     Ok(())
@@ -625,7 +625,7 @@ mod tests {
                 port: 22,
                 ssh_user: "u",
                 auth: BastionAuthInput::Password(SecretStr::new("pw")),
-                fingerprint: None,
+                fingerprints: Vec::new(),
             },
         )
         .unwrap();
@@ -637,7 +637,7 @@ mod tests {
                 port: 22,
                 ssh_user: "u",
                 auth: BastionAuthInput::Password(SecretStr::new("pw")),
-                fingerprint: None,
+                fingerprints: Vec::new(),
             },
         )
         .unwrap_err()

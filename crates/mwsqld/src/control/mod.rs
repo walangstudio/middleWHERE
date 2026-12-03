@@ -112,13 +112,13 @@ where
     //    large-Request client reads the error instead of dying on a broken pipe.
     match read_request_timeout(&mut stream).await {
         Ok(Request::Hello { version }) if version == PROTOCOL_VERSION => {}
-        Ok(Request::Hello { .. }) => {
+        Ok(Request::Hello { version }) => {
             drain_pending_request(&mut stream).await;
-            let _ = write_response(
-                &mut stream,
-                &Response::Error("protocol version mismatch; upgrade the client".into()),
-            )
-            .await;
+            let msg = format!(
+                "control protocol mismatch: mwsqlctl speaks v{version}, mwsqld v{PROTOCOL_VERSION}; \
+                 run the same middleWHERE version for both (restart mwsqld after upgrading)"
+            );
+            let _ = write_response(&mut stream, &Response::Error(msg)).await;
             return;
         }
         Ok(_) => {

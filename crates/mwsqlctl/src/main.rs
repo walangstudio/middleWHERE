@@ -202,7 +202,8 @@ struct BastionAddArgs {
     #[arg(long)]
     key_file: Option<PathBuf>,
     /// Pinned host-key fingerprint: `<algo>:<sha256_b64>`, or `SHA256:<b64>` as
-    /// `ssh-keygen -l` prints it. One pin per bastion.
+    /// `ssh-keygen -l` prints it. Repeat for each key the bastion presents
+    /// (one per host-key algorithm).
     #[arg(long = "fingerprint")]
     fingerprints: Vec<String>,
     /// Fetch the server's current host key and pin it (trust on first use).
