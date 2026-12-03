@@ -50,6 +50,10 @@ pub fn use_statement(db: &str) -> Option<String> {
     Some(format!("USE `{}`", db.replace('`', "``")))
 }
 
+/// How long a finished session's connection may take to reset before it is
+/// closed instead.
+pub(crate) const RESET_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn serve_session<S>(
     stream: &mut S,
     env_name: &str,
@@ -62,7 +66,6 @@ pub async fn serve_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut seq = SequenceCounter::default();
     let mut backend = Pinned {
         conn: SessionConn::new(pool),
         txn: TxnState::default(),
@@ -70,6 +73,42 @@ where
         // Some drivers send CONNECT_WITH_DB with an empty name for "none".
         pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
     };
+    let result = session_loop(
+        stream,
+        env_name,
+        client_user,
+        pol,
+        idle_timeout,
+        &mut backend,
+    )
+    .await;
+    // An error may have left the connection mid-result; in a transaction the
+    // reset would roll back what the client did not end. Both close it.
+    if result.is_ok() && !backend.txn.in_txn {
+        let manager = backend.conn.manager();
+        if let Some(conn) = backend.conn.current() {
+            match tokio::time::timeout(RESET_TIMEOUT, manager.reset_for_reuse(conn)).await {
+                Ok(Ok(())) => backend.conn.return_to_pool(),
+                Ok(Err(e)) => debug!(env = env_name, err = %e, "backend conn not reusable"),
+                Err(_) => debug!(env = env_name, "backend conn reset timed out"),
+            }
+        }
+    }
+    result
+}
+
+async fn session_loop<S>(
+    stream: &mut S,
+    env_name: &str,
+    client_user: &str,
+    pol: &Policy,
+    idle_timeout: Duration,
+    backend: &mut Pinned<'_>,
+) -> Result<(), RouterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut seq = SequenceCounter::default();
     loop {
         seq.reset();
         let wait = next_wait(idle_timeout, backend.txn.in_txn, backend.last_statement);
@@ -105,16 +144,8 @@ where
             0x03 => {
                 let sql_bytes = &pkt[1..];
                 let sql = String::from_utf8_lossy(sql_bytes);
-                handle_com_query(
-                    stream,
-                    &mut seq,
-                    env_name,
-                    client_user,
-                    &sql,
-                    &mut backend,
-                    pol,
-                )
-                .await?;
+                handle_com_query(stream, &mut seq, env_name, client_user, &sql, backend, pol)
+                    .await?;
             }
             0x02 => {
                 let db = String::from_utf8_lossy(&pkt[1..]);
@@ -127,16 +158,8 @@ where
                     .await?;
                     continue;
                 };
-                handle_com_query(
-                    stream,
-                    &mut seq,
-                    env_name,
-                    client_user,
-                    &sql,
-                    &mut backend,
-                    pol,
-                )
-                .await?;
+                handle_com_query(stream, &mut seq, env_name, client_user, &sql, backend, pol)
+                    .await?;
             }
             other => {
                 warn!(

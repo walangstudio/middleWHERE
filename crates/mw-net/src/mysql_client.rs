@@ -144,6 +144,33 @@ impl Manager for BackendManager {
 }
 
 impl BackendManager {
+    /// Make a session's connection fit for the next session: reset it, pin
+    /// the lexer settings again (the reset restores the server's), and select
+    /// the env's database (the reset keeps the session's). With no default
+    /// database, a connection the session moved to one is refused.
+    pub async fn reset_for_reuse(&self, conn: &mut Conn) -> Result<(), BackendError> {
+        if !conn.reset().await? {
+            return Err(BackendError::Setup(
+                "server has no COM_RESET_CONNECTION".into(),
+            ));
+        }
+        pin_session(conn).await?;
+        match &self.opts.database {
+            Some(db) => {
+                let sql = crate::router::use_statement(db)
+                    .ok_or_else(|| BackendError::Setup(format!("bad database {db:?}")))?;
+                conn.query_drop(sql).await?;
+            }
+            None => {
+                let db: Option<Option<String>> = conn.query_first("SELECT DATABASE()").await?;
+                if db.flatten().is_some() {
+                    return Err(BackendError::Setup("session selected a database".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn connect(&self) -> Result<Conn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
         pin_session(&mut conn).await?;

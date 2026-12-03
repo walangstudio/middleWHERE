@@ -1081,6 +1081,45 @@ pub async fn serve(
         txn: TxnState::default(),
         last_statement: std::time::Instant::now(),
     };
+    let result = session_loop(
+        stream,
+        env_name,
+        client_user,
+        settings,
+        pol,
+        idle_timeout,
+        &mut backend,
+    )
+    .await;
+    // An error may have left the connection mid-exchange, and a transaction
+    // the client never ended must not carry over. Both close it.
+    if result.is_ok() && !backend.txn.in_txn {
+        let manager = backend.conn.manager();
+        if let Some(client) = backend.conn.current() {
+            match tokio::time::timeout(
+                crate::router::RESET_TIMEOUT,
+                manager.reset_for_reuse(client),
+            )
+            .await
+            {
+                Ok(Ok(())) => backend.conn.return_to_pool(),
+                Ok(Err(e)) => info!(env = env_name, err = %e, "pg backend conn not reusable"),
+                Err(_) => info!(env = env_name, "pg backend conn reset timed out"),
+            }
+        }
+    }
+    result
+}
+
+async fn session_loop(
+    stream: &mut TcpStream,
+    env_name: &str,
+    client_user: &str,
+    settings: &[(String, String)],
+    pol: &Policy,
+    idle_timeout: Duration,
+    backend: &mut Pinned<'_>,
+) -> Result<(), EngineError> {
     let mut prepared: HashMap<String, Prepared> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     // Set once an error occurs in an extended-protocol series; suppresses
@@ -1178,8 +1217,7 @@ pub async fn serve(
                 if sql.trim().is_empty() {
                     proto::write_raw(stream, &proto::empty_query_response()).await?;
                 } else {
-                    let _ =
-                        exec(stream, env_name, client_user, &sql, &mut backend, pol, None).await?;
+                    let _ = exec(stream, env_name, client_user, &sql, backend, pol, None).await?;
                 }
                 proto::write_raw(stream, &proto::ready_for_query(rfq_status(&backend.txn))).await?;
             }
@@ -1394,7 +1432,7 @@ pub async fn serve(
                     env_name,
                     client_user,
                     &sql,
-                    &mut backend,
+                    backend,
                     pol,
                     Some(&cols),
                 )

@@ -31,6 +31,7 @@ fn build_pg_state(
     env_name: &str,
     port: u16,
     backend_url: Option<&str>,
+    tweak: fn(&mut Env),
 ) -> KeystoreChoice {
     std::fs::create_dir_all(state_dir).unwrap();
     let mk = MasterKey::generate();
@@ -67,24 +68,23 @@ fn build_pg_state(
             backend_password: SecretStr::new(pw),
         },
     );
-    let mut envs = BTreeMap::new();
-    envs.insert(
-        env_name.to_string(),
-        Env {
-            backend_host: host,
-            backend_port: bport,
-            default_database: db,
-            bastion: None,
-            credential: "only".into(),
-            policy: Policy::ReadOnly,
-            client_auth: ClientAuth::PgCleartext {
-                sha256: sha256(TOKEN.as_bytes()),
-            },
-            listen_port: port,
-            pool: PoolSettings::default(),
-            engine: EngineKind::Postgres,
+    let mut env = Env {
+        backend_host: host,
+        backend_port: bport,
+        default_database: db,
+        bastion: None,
+        credential: "only".into(),
+        policy: Policy::ReadOnly,
+        client_auth: ClientAuth::PgCleartext {
+            sha256: sha256(TOKEN.as_bytes()),
         },
-    );
+        listen_port: port,
+        pool: PoolSettings::default(),
+        engine: EngineKind::Postgres,
+    };
+    tweak(&mut env);
+    let mut envs = BTreeMap::new();
+    envs.insert(env_name.to_string(), env);
     let cfg = Config {
         schema_version: CURRENT_SCHEMA_VERSION,
         bastions: BTreeMap::new(),
@@ -112,7 +112,7 @@ async fn show_timeout(c: &tokio_postgres::Client) -> String {
 async fn pg_bind_shutdown_no_backend() {
     let tmp = TempDir::new().unwrap();
     let port = pick_free_port().await;
-    let ks = build_pg_state(tmp.path(), "pg_env", port, None);
+    let ks = build_pg_state(tmp.path(), "pg_env", port, None, |_| {});
 
     let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
     let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
@@ -139,7 +139,7 @@ async fn pg_end_to_end_through_real_backend() {
     };
     let tmp = TempDir::new().unwrap();
     let port = pick_free_port().await;
-    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url));
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |_| {});
     let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
     let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
         .await
@@ -271,4 +271,130 @@ async fn pg_end_to_end_through_real_backend() {
 
     tx.send(()).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+}
+
+async fn pg_connect(port: u16) -> tokio_postgres::Client {
+    let conn_str =
+        format!("host=127.0.0.1 port={port} user=pg_env password={TOKEN} dbname=postgres");
+    let (client, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+        .await
+        .expect("connect through proxy");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+async fn pg_one(c: &tokio_postgres::Client, sql: &str) -> String {
+    c.simple_query(sql)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap_or("").to_string()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// A cleanly ended session's backend connection is reset and reused: same
+/// backend pid, none of the previous session's state, the firewall's
+/// standard_conforming_strings pinned again, and a describe of an enum column
+/// still works (DEALLOCATE ALL would drop tokio-postgres's type lookups).
+#[tokio::test]
+async fn pg_ended_session_conn_is_reset_and_reused() {
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    let (admin, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let db = tokio_postgres::Config::from_str(&url)
+        .unwrap()
+        .get_dbname()
+        .unwrap()
+        .to_string();
+    admin
+        .batch_execute(&format!(
+            "DROP TABLE IF EXISTS mw_moods; DROP TYPE IF EXISTS mw_mood; \
+             CREATE TYPE mw_mood AS ENUM ('ok', 'meh'); \
+             CREATE TABLE mw_moods (m mw_mood); INSERT INTO mw_moods VALUES ('ok'); \
+             ALTER DATABASE \"{db}\" SET standard_conforming_strings = off"
+        ))
+        .await
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let port = pick_free_port().await;
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |e| {
+        e.pool.max_size = 1;
+        e.policy = Policy::Custom {
+            allow_dml: true,
+            allow_ddl: true,
+            allow_admin: false,
+        };
+    });
+    let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
+    let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
+        .await
+        .unwrap();
+    let (tx, rx) = broadcast::channel(1);
+    let h = tokio::spawn(std::sync::Arc::new(daemon).run(rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let observed = async {
+        let a = pg_connect(port).await;
+        let a_pid = pg_one(&a, "SELECT pg_backend_pid()").await;
+        for sql in [
+            "SET statement_timeout = '4321ms'",
+            "CREATE TEMP TABLE mw_tmp (x int)",
+            "SELECT pg_advisory_lock(4242)",
+        ] {
+            a.simple_query(sql).await.unwrap();
+        }
+        // Prepare = Parse + Describe: the proxy looks up the enum type.
+        let moods = a.prepare("SELECT m FROM mw_moods").await.unwrap();
+        assert_eq!(moods.columns().len(), 1);
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let b = pg_connect(port).await;
+        let got = [
+            pg_one(&b, "SELECT pg_backend_pid()").await,
+            pg_one(&b, "SHOW statement_timeout").await,
+            pg_one(&b, "SELECT count(*) FROM pg_tables WHERE tablename = 'mw_tmp'").await,
+            pg_one(
+                &b,
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()",
+            )
+            .await,
+            pg_one(&b, "SHOW standard_conforming_strings").await,
+        ];
+        let described = b
+            .prepare("SELECT m FROM mw_moods")
+            .await
+            .map(|s| s.columns().len());
+        (a_pid, got, described)
+    }
+    .await;
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE \"{db}\" RESET standard_conforming_strings"
+        ))
+        .await
+        .unwrap();
+    tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+
+    let (a_pid, got, described) = observed;
+    assert_eq!(got[0], a_pid, "the next session reuses the connection");
+    assert_ne!(got[1], "4321ms", "SET leaked");
+    assert_eq!(got[2], "0", "temp table leaked");
+    assert_eq!(got[3], "0", "advisory lock leaked");
+    assert_eq!(got[4], "on", "standard_conforming_strings not pinned again");
+    assert_eq!(described.unwrap(), 1, "describe after DISCARD ALL");
 }

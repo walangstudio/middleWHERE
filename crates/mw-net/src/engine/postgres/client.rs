@@ -80,11 +80,31 @@ impl PgManager {
         // client_encoding to UTF8 at startup.)
         // DateStyle too: the greeting advertises ISO, and binary results are
         // encoded from ISO text. Clients may still SET it for their session.
-        client
-            .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
-            .await?;
+        pin_session(&client).await?;
         Ok(client)
     }
+
+    /// Make a session's connection fit for the next session (outside a
+    /// transaction only): DISCARD ALL without its DEALLOCATE ALL, which would
+    /// also drop tokio-postgres's cached type-lookup statements and fail the
+    /// next describe of a custom type. Clients cannot PREPARE (the firewall
+    /// denies it); the proxy's own statements are closed when dropped. Then
+    /// pin the lexer settings again: RESET ALL restored the server's.
+    pub async fn reset_for_reuse(&self, client: &Client) -> Result<(), PgBackendError> {
+        client
+            .batch_execute(
+                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *;                  SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES",
+            )
+            .await?;
+        pin_session(client).await?;
+        Ok(())
+    }
+}
+
+async fn pin_session(client: &Client) -> Result<(), tokio_postgres::Error> {
+    client
+        .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
+        .await
 }
 
 pub type PgPool = Pool<PgManager>;

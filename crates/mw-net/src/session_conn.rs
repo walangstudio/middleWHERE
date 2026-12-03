@@ -3,11 +3,11 @@
 //! A client's `USE`, `SET`, `BEGIN`, temp tables and locks live on the backend
 //! connection. Sharing pooled connections per statement leaked that state to
 //! other clients and split transactions across connections. So a session pins
-//! the connection it first checks out, and on session end the connection is
-//! detached from the pool and closed, never handed to another client.
-//!
-//! ponytail: connect per session; reset-and-reuse (COM_RESET_CONNECTION /
-//! DISCARD ALL) if backend connect latency ever matters.
+//! the connection it first checks out. A session that ends cleanly outside a
+//! transaction has the engine reset the connection (COM_RESET_CONNECTION /
+//! the parts of DISCARD ALL, then the lexer pins again) and hands it back with
+//! [`SessionConn::return_to_pool`]. Every other end, including a task aborted
+//! mid-reset, drops it: detached from the pool and closed, never reused.
 
 use deadpool::managed::{Manager, Object, Pool, PoolError};
 
@@ -36,6 +36,12 @@ impl<'a, M: Manager> SessionConn<'a, M> {
     /// The connection, if the session has checked one out yet.
     pub fn current(&mut self) -> Option<&mut M::Type> {
         self.conn.as_deref_mut()
+    }
+
+    /// Hand the connection to the next session. Only for one the engine has
+    /// fully reset: until this runs, dropping the session closes it.
+    pub fn return_to_pool(mut self) {
+        drop(self.conn.take());
     }
 }
 
@@ -82,5 +88,8 @@ mod tests {
         let mut b = SessionConn::new(&pool);
         assert_eq!(*b.get().await.unwrap(), 1);
         assert_eq!(pool.status().size, 1);
+        b.return_to_pool();
+        let mut c = SessionConn::new(&pool);
+        assert_eq!(*c.get().await.unwrap(), 1, "a returned conn is reused");
     }
 }
