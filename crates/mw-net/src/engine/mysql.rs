@@ -112,6 +112,7 @@ impl Engine for MySqlEngine {
             &be.0,
             policy,
             idle_timeout,
+            session.database.as_deref(),
         )
         .await
         .map_err(|e| EngineError::Other(e.to_string()))

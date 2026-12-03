@@ -13,13 +13,18 @@
 //! handler logs a TOFU warning and accepts — Phase 7b will add capture into
 //! mwsqlctl so first-connect can be turned into a permanent pin.
 //!
-//! Reconnect-on-failure is intentionally minimal in this phase: a failed
-//! `open_direct_tcpip` returns the error to the pool, which surfaces as a
-//! backend-unavailable result to the client; the next request will trigger
-//! a fresh session on demand. Exponential-backoff keepalive is a follow-up.
+//! Each bastion has one [`BastionSlot`]. A keepalive detects a silent drop
+//! (sleep, VPN flap, NAT timeout) in about a minute. When the next tunneled
+//! connection finds the session dead, the slot redials once, re-checking the
+//! host key, while concurrent connections wait for that one dial. Failed dials
+//! back off from 1s to 30s. A host key that is not pinned stops redialing
+//! until the bastion is changed; rejected credentials retry after 5 minutes,
+//! so repeated failures cannot lock a shared account.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -99,32 +104,66 @@ pub struct BastionSession {
 }
 
 impl BastionSession {
-    pub async fn open(b: &Bastion, allow_tofu: bool) -> Result<Self> {
-        let config = Arc::new(client::Config::default());
+    /// `first_key` pins an unpinned bastion to the key its first session
+    /// presented, so a redial never re-trusts whatever answers.
+    pub async fn open(
+        b: &Bastion,
+        allow_tofu: bool,
+        first_key: Option<&HostKeyFingerprint>,
+    ) -> Result<Self> {
+        let config = Arc::new(client::Config {
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
+            keepalive_max: KEEPALIVE_MAX,
+            ..Default::default()
+        });
         let captured = Arc::new(RwLock::new(None));
+        let pinned = match (b.pinned_host_keys.is_empty(), first_key) {
+            (true, Some(k)) => vec![k.clone()],
+            _ => b.pinned_host_keys.clone(),
+        };
         let handler = ClientHandler {
-            pinned: b.pinned_host_keys.clone(),
+            pinned,
             allow_tofu,
             captured: captured.clone(),
         };
 
-        let mut handle = client::connect(config, (b.host.as_str(), b.port), handler)
-            .await
-            .with_context(|| format!("ssh connect {}:{}", b.host, b.port))?;
-
-        let authed = match &b.auth {
-            BastionAuth::Password { password } => {
-                handle
-                    .authenticate_password(b.ssh_user.clone(), password.expose())
-                    .await?
+        let dial = async {
+            let mut handle = match client::connect(config, (b.host.as_str(), b.port), handler).await
+            {
+                Err(russh::Error::UnknownKey) => {
+                    return Err(anyhow!(Rejected {
+                        msg: format!(
+                            "bastion {}:{} presented a host key that is not pinned",
+                            b.host, b.port
+                        ),
+                        latch: true,
+                    }))
+                }
+                r => r.with_context(|| format!("ssh connect {}:{}", b.host, b.port))?,
+            };
+            let authed = match &b.auth {
+                BastionAuth::Password { password } => {
+                    handle
+                        .authenticate_password(b.ssh_user.clone(), password.expose())
+                        .await?
+                }
+                BastionAuth::Key { .. } => {
+                    return Err(anyhow!("ssh key auth not yet wired (Phase 7b)"))
+                }
+            };
+            if !authed.success() {
+                return Err(anyhow!(Rejected {
+                    msg: format!("ssh auth failed for {}@{}", b.ssh_user, b.host),
+                    latch: false,
+                }));
             }
-            BastionAuth::Key { .. } => {
-                return Err(anyhow!("ssh key auth not yet wired (Phase 7b)"))
-            }
+            Ok(handle)
         };
-        if !authed.success() {
-            return Err(anyhow!("ssh auth failed for {}@{}", b.ssh_user, b.host));
-        }
+        // One bound for connect, key exchange and auth: the slot's lock is
+        // held for the whole dial.
+        let handle = tokio::time::timeout(DIAL_TIMEOUT, dial)
+            .await
+            .map_err(|_| anyhow!("ssh dial to {}:{} timed out", b.host, b.port))??;
         info!(host = %b.host, port = b.port, user = %b.ssh_user, "bastion session open");
 
         let fp = captured.read().await.clone();
@@ -132,6 +171,10 @@ impl BastionSession {
             handle,
             captured_fingerprint: fp,
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     pub async fn open_direct_tcpip(
@@ -148,13 +191,222 @@ impl BastionSession {
     }
 }
 
-/// Registry of bastion sessions keyed by `Bastion.name`. Sessions are
-/// opened lazily on first need and shared across envs that reference the
-/// same bastion.
+/// Keepalive after this much silence; the session is dropped once
+/// [`KEEPALIVE_MAX`] go unanswered, so a dead link is noticed in about 60s.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const KEEPALIVE_MAX: usize = 3;
+/// Bounds a TCP connect + key exchange + auth, and a channel open: until the
+/// keepalive notices, a dead link otherwise hangs each one indefinitely.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Retry after rejected credentials: rare enough not to lock a shared
+/// account, soon enough that a passing LDAP/PAM outage heals on its own.
+const AUTH_RETRY: Duration = Duration::from_secs(300);
+
+/// A dial the bastion refused. A host key that is not pinned latches (no
+/// redial until the bastion is changed: retrying cannot make the key right,
+/// and it may be an attacker); rejected credentials retry after
+/// [`AUTH_RETRY`].
+#[derive(Debug)]
+struct Rejected {
+    msg: String,
+    latch: bool,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// No dial: the slot is waiting out a backoff after a failed one.
+#[derive(Debug)]
+struct BackingOff;
+
+impl std::fmt::Display for BackingOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("backing off after a failed dial")
+    }
+}
+
+impl std::error::Error for BackingOff {}
+
+/// One bastion's shared SSH session, redialed in place when it dies.
+pub struct BastionSlot {
+    bastion: Bastion,
+    allow_tofu: bool,
+    /// Set by [`BastionRegistry::evict`]: the bastion was removed or re-pinned,
+    /// so forwards built from the old config must never redial with it.
+    /// Outside the lock so evict never waits on a dial.
+    retired: AtomicBool,
+    dials: AtomicUsize,
+    state: RwLock<SlotState>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    session: Option<Arc<BastionSession>>,
+    /// The host key the first session presented, required on every redial
+    /// of an unpinned bastion.
+    first_key: Option<HostKeyFingerprint>,
+    /// No dial before this instant (backoff after a failed one).
+    not_before: Option<Instant>,
+    delay: Duration,
+    /// Set after a latching [`Rejected`] dial: no redial until the bastion
+    /// changes.
+    rejected: Option<String>,
+}
+
+impl BastionSlot {
+    fn new(bastion: Bastion, allow_tofu: bool) -> Self {
+        Self {
+            bastion,
+            allow_tofu,
+            retired: AtomicBool::new(false),
+            dials: AtomicUsize::new(0),
+            state: RwLock::new(SlotState::default()),
+        }
+    }
+
+    /// How many SSH dials this slot has attempted.
+    pub fn dials(&self) -> usize {
+        self.dials.load(Ordering::Relaxed)
+    }
+
+    /// The live session, redialing once if it is gone. Concurrent callers wait
+    /// for a single dial and share its result.
+    pub async fn session(&self) -> Result<Arc<BastionSession>> {
+        // A retired slot opens nothing new, not even over a session that is
+        // still up: the operator re-pinned or removed this bastion. Channels
+        // already open stay up until their connections end.
+        if self.retired.load(Ordering::Acquire) {
+            return Err(anyhow!(
+                "bastion configuration changed; this tunnel is retired"
+            ));
+        }
+        if let Some(s) = self.state.read().await.session.as_ref() {
+            if !s.is_closed() {
+                return Ok(s.clone());
+            }
+        }
+        let mut st = self.state.write().await;
+        if let Some(s) = st.session.as_ref() {
+            if !s.is_closed() {
+                return Ok(s.clone());
+            }
+        }
+        if self.retired.load(Ordering::Acquire) {
+            return Err(anyhow!(
+                "bastion configuration changed; this tunnel is retired"
+            ));
+        }
+        if let Some(why) = &st.rejected {
+            return Err(anyhow!("{why}; not retrying until the bastion is changed"));
+        }
+        if let Some(t) = st.not_before {
+            let now = Instant::now();
+            if now < t {
+                return Err(anyhow!(BackingOff)).context(anyhow!(
+                    "bastion {}:{} unavailable after a failed dial; next attempt in {}s",
+                    self.bastion.host,
+                    self.bastion.port,
+                    (t - now).as_secs().max(1)
+                ));
+            }
+        }
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        let opened =
+            BastionSession::open(&self.bastion, self.allow_tofu, st.first_key.as_ref()).await;
+        match opened {
+            Ok(s) => {
+                // An evict that landed mid-dial wins: drop the new session.
+                if self.retired.load(Ordering::Acquire) {
+                    return Err(anyhow!(
+                        "bastion configuration changed; this tunnel is retired"
+                    ));
+                }
+                if st.first_key.is_none() {
+                    st.first_key = s.captured_fingerprint.clone();
+                }
+                st.not_before = None;
+                st.delay = Duration::ZERO;
+                let s = Arc::new(s);
+                st.session = Some(s.clone());
+                Ok(s)
+            }
+            Err(e) => {
+                st.session = None;
+                match e.downcast_ref::<Rejected>() {
+                    Some(r) if r.latch => st.rejected = Some(r.msg.clone()),
+                    Some(_) => st.not_before = Some(Instant::now() + AUTH_RETRY),
+                    None => {
+                        st.delay = (st.delay * 2).clamp(BACKOFF_START, BACKOFF_MAX);
+                        st.not_before = Some(Instant::now() + st.delay);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Drop `dead` so the next [`Self::session`] redials, unless another
+    /// caller already replaced it.
+    async fn discard(&self, dead: &Arc<BastionSession>) {
+        let mut st = self.state.write().await;
+        if st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, dead)) {
+            st.session = None;
+        }
+    }
+
+    /// Open a `direct-tcpip` channel, redialing the bastion once if its
+    /// session is dead. A channel the bastion refuses (backend down) is the
+    /// backend's failure, not the session's: no redial, so one env's dead
+    /// backend never makes every connect redial the shared bastion.
+    pub async fn open_channel(&self, host: &str, port: u16) -> Result<russh::Channel<client::Msg>> {
+        let mut redialed = false;
+        loop {
+            let session = self.session().await?;
+            match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, session.open_direct_tcpip(host, port))
+                .await
+            {
+                Ok(Ok(ch)) => return Ok(ch),
+                // A failure on a live session is this channel's, not the
+                // session's: a refused or never-answered channel is the
+                // backend's, and dropping the session would cut every tunnel
+                // on it. Only a closed session is redialed.
+                outcome if !session.is_closed() => {
+                    return Err(match outcome {
+                        Ok(Err(e)) => e,
+                        _ => anyhow!("channel to {host}:{port} timed out"),
+                    })
+                }
+                outcome => {
+                    let why = match outcome {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "channel open timed out".to_string(),
+                    };
+                    warn!(host = %self.bastion.host, err = %why, "bastion session dead");
+                    self.discard(&session).await;
+                    if redialed {
+                        return Err(anyhow!(why));
+                    }
+                    redialed = true;
+                }
+            }
+        }
+    }
+}
+
+/// Registry of bastion slots keyed by `Bastion.name`. Sessions are opened
+/// lazily on first need and shared across envs that reference the same
+/// bastion.
 #[derive(Default, Clone)]
 pub struct BastionRegistry {
-    #[allow(clippy::type_complexity)]
-    inner: Arc<RwLock<HashMap<String, Arc<RwLock<Option<BastionSession>>>>>>,
+    inner: Arc<RwLock<HashMap<String, Arc<BastionSlot>>>>,
 }
 
 impl BastionRegistry {
@@ -162,52 +414,44 @@ impl BastionRegistry {
         Self::default()
     }
 
+    /// The bastion's slot, with a live session dialed now if needed. A slot
+    /// waiting out a backoff is returned without one: it redials on the next
+    /// tunneled connection, so a sibling env's failed dial a moment ago must
+    /// not fail this one's setup. Any other dial failure is returned.
     pub async fn get_or_open(
         &self,
         name: &str,
         bastion: &Bastion,
         allow_tofu: bool,
-    ) -> Result<Arc<RwLock<Option<BastionSession>>>> {
-        // Fast path: existing live slot.
-        {
-            let r = self.inner.read().await;
-            if let Some(slot) = r.get(name) {
-                if slot.read().await.is_some() {
-                    return Ok(slot.clone());
-                }
-            }
+    ) -> Result<Arc<BastionSlot>> {
+        let slot = self
+            .inner
+            .write()
+            .await
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(BastionSlot::new(bastion.clone(), allow_tofu)))
+            .clone();
+        match slot.session().await {
+            Err(e) if !e.is::<BackingOff>() => Err(e),
+            _ => Ok(slot),
         }
-        // Slow path: create/upgrade.
-        let slot = {
-            let mut w = self.inner.write().await;
-            w.entry(name.to_string())
-                .or_insert_with(|| Arc::new(RwLock::new(None)))
-                .clone()
-        };
-        let mut s = slot.write().await;
-        if s.is_none() {
-            *s = Some(BastionSession::open(bastion, allow_tofu).await?);
-        }
-        drop(s);
-        Ok(slot)
     }
 
-    /// Forget the cached session for `name` so the next [`Self::get_or_open`]
-    /// opens a fresh one, re-authenticating and re-checking the host-key pin.
-    /// Called on bastion removal and fingerprint re-pin: without it a
-    /// name-keyed slot would keep serving the OLD tunnel (old host, old key)
-    /// forever. Returns whether an entry was cached.
-    ///
-    /// Only the registry's reference is dropped, never the session itself. A
-    /// live forward holds a read guard on its slot for the whole lifetime of
-    /// each tunneled connection, so taking the write lock here would block the
-    /// caller (which holds the config-write lock) until every in-flight query
-    /// through that bastion finished. Instead the session closes on its own
-    /// once the last forward still holding it goes away, which matches how a
-    /// credential rotation already behaves: in-flight sessions finish on the
-    /// old tunnel, new connections get the re-checked one.
+    /// Forget the slot for `name` so the next [`Self::get_or_open`] starts a
+    /// fresh one, re-authenticating and re-checking the host-key pin. Called
+    /// on bastion removal and fingerprint re-pin. The old slot is marked
+    /// retired so forwards still holding it can never redial under the old
+    /// config. Its live session is left alone: in-flight connections finish on
+    /// it, new ones get the re-checked tunnel. Never waits on a dial or a
+    /// tunneled connection. Returns whether a slot was cached.
     pub async fn evict(&self, name: &str) -> bool {
-        self.inner.write().await.remove(name).is_some()
+        match self.inner.write().await.remove(name) {
+            Some(slot) => {
+                slot.retired.store(true, Ordering::Release);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -217,7 +461,7 @@ impl BastionRegistry {
 ///
 /// Dropping a `LocalForward` ABORTS its accept task (see the `Drop` impl): a bare
 /// `JoinHandle` only detaches on drop, which would leave the 127.0.0.1 listener
-/// (and, via the captured bastion-session slot, the SSH tunnel) running forever
+/// (and, via the captured bastion slot, the SSH tunnel) running forever
 /// after a live `env rm` / credential-or-bastion rotate / probe teardown.
 pub struct LocalForward {
     pub local_port: u16,
@@ -235,7 +479,7 @@ impl Drop for LocalForward {
 /// Bind a local listener on 127.0.0.1:0 and start forwarding accepted conns
 /// through `slot`'s SSH session to `(target_host, target_port)`.
 pub async fn start_local_forward(
-    slot: Arc<RwLock<Option<BastionSession>>>,
+    slot: Arc<BastionSlot>,
     target_host: String,
     target_port: u16,
 ) -> Result<LocalForward> {
@@ -253,12 +497,7 @@ pub async fn start_local_forward(
             let slot = slot.clone();
             let target_host = target_host.clone();
             tokio::spawn(async move {
-                let s = slot.read().await;
-                let Some(session) = s.as_ref() else {
-                    warn!("bastion session vanished mid-flight");
-                    return;
-                };
-                let ch = match session.open_direct_tcpip(&target_host, target_port).await {
+                let ch = match slot.open_channel(&target_host, target_port).await {
                     Ok(c) => c,
                     Err(e) => {
                         warn!(err = %e, "direct-tcpip open failed");
@@ -294,7 +533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evict_removes_slot_so_next_open_reconnects() {
+    async fn evict_removes_slot_and_retires_it() {
         let reg = BastionRegistry::new();
         assert!(!reg.evict("nope").await, "unknown name is a no-op");
 
@@ -302,26 +541,39 @@ mod tests {
             .get_or_open("b", &unreachable_bastion(), false)
             .await
             .is_err());
-        assert!(reg.inner.read().await.contains_key("b"));
+        let slot = reg.inner.read().await.get("b").cloned().unwrap();
         assert!(reg.evict("b").await);
         assert!(!reg.inner.read().await.contains_key("b"));
+        assert!(slot.retired.load(Ordering::Acquire));
+        let before = slot.dials();
+        assert!(slot.session().await.is_err());
+        assert_eq!(slot.dials(), before, "a retired slot never redials");
     }
 
-    /// A forward holds a read guard on its slot for the whole life of a
-    /// tunneled connection. Evicting must not wait on it: the caller holds the
-    /// config-write lock, so one long-running query would otherwise wedge every
-    /// admin command until it finished.
+    /// Evicting must not wait on a dial in progress: the caller holds the
+    /// config-write lock, so a hung dial would otherwise wedge every admin
+    /// command until it finished.
     #[tokio::test]
-    async fn evict_does_not_wait_on_a_live_forwards_read_guard() {
+    async fn evict_does_not_wait_on_the_slot_lock() {
         let reg = BastionRegistry::new();
-        let slot = Arc::new(RwLock::new(None));
+        let slot = Arc::new(BastionSlot::new(unreachable_bastion(), false));
         reg.inner.write().await.insert("b".into(), slot.clone());
 
-        let held = slot.read().await;
-        let evicted = tokio::time::timeout(std::time::Duration::from_secs(5), reg.evict("b"))
+        let held = slot.state.write().await;
+        let evicted = tokio::time::timeout(Duration::from_secs(5), reg.evict("b"))
             .await
-            .expect("evict blocked on a live forward's read guard");
+            .expect("evict blocked on the slot lock");
         drop(held);
         assert!(evicted);
+    }
+
+    /// A failed dial backs off: connects inside the window fail fast without
+    /// dialing again.
+    #[tokio::test]
+    async fn failed_dial_backs_off() {
+        let slot = BastionSlot::new(unreachable_bastion(), false);
+        assert!(slot.session().await.is_err());
+        assert!(slot.session().await.is_err());
+        assert_eq!(slot.dials(), 1, "second attempt is inside the backoff");
     }
 }

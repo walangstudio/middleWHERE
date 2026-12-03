@@ -97,14 +97,14 @@ impl server::Handler for TestSshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // Like OpenSSH: reach the target first, refuse the channel if it is down.
+        let Ok(mut upstream) = TcpStream::connect((host_to_connect, port_to_connect as u16)).await
+        else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
         reply.accept().await;
-        let host = host_to_connect.to_string();
-        let port = port_to_connect as u16;
         tokio::spawn(async move {
-            let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
-                Ok(s) => s,
-                Err(_) => return,
-            };
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         });
@@ -118,6 +118,97 @@ impl server::Handler for TestSshHandler {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+}
+
+/// A second host key, for a bastion whose key changes under it.
+const OTHER_HOST_KEY: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACCX9p+UsAr7jZ7WpdCISrPkZIaabHPYAeAyDQ86cS5WvQAAAJBBVjCCQVYw
+ggAAAAtzc2gtZWQyNTUxOQAAACCX9p+UsAr7jZ7WpdCISrPkZIaabHPYAeAyDQ86cS5WvQ
+AAAEDkPeyPnFYo8LnLdza5yNR8a8BsNHQIW3gBuxT6qHv5VJf2n5SwCvuNntal0IhKs+Rk
+hppsc9gB4DINDzpxLla9AAAAC3Rlc3Qtb25seS0yAQI=
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// sshd with the given host key; returns its port.
+async fn sshd_with_key(key: &str) -> u16 {
+    let config = Arc::new(server::Config {
+        inactivity_timeout: Some(std::time::Duration::from_secs(30)),
+        auth_rejection_time: std::time::Duration::from_millis(10),
+        keys: vec![PrivateKey::from_openssh(key).unwrap()],
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((sock, peer)) = listener.accept().await {
+            let handler = TestSshServer.new_client(Some(peer));
+            let cfg = config.clone();
+            tokio::spawn(async move {
+                let _ = russh::server::run_stream(cfg, sock, handler).await;
+            });
+        }
+    });
+    port
+}
+
+/// The network link to the bastion: a TCP relay that can be cut (every
+/// connection dropped, like a sleep, VPN flap or bastion restart) and brought
+/// back on the same port, as `socat` in the field repro.
+struct Link {
+    port: u16,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Link {
+    async fn up(port: u16, sshd_port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let t = tasks.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let h = tokio::spawn(async move {
+                    let mut up = TcpStream::connect(("127.0.0.1", sshd_port)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                });
+                t.lock().unwrap().push(h.abort_handle());
+            }
+        });
+        tasks.lock().unwrap().push(accept.abort_handle());
+        Self { port, tasks }
+    }
+
+    async fn cut(self) {
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        // Let the aborted tasks drop their sockets.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+fn fingerprint_of(key: &str) -> HostKeyFingerprint {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let public = PrivateKey::from_openssh(key).unwrap().public_key().clone();
+    HostKeyFingerprint {
+        algo: public.algorithm().to_string(),
+        sha256_b64: base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode(Sha256::digest(public.to_bytes().unwrap())),
+    }
+}
+
+async fn echo_round_trip(local_port: u16, msg: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut c = TcpStream::connect(("127.0.0.1", local_port)).await?;
+    c.write_all(msg).await?;
+    let mut buf = vec![0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(20), c.read(&mut buf))
+        .await
+        .map_err(|_| std::io::Error::other("timed out"))??;
+    buf.truncate(n);
+    Ok(buf)
 }
 
 /// Spawn the russh server. Returns (port, host_key_fingerprint).
@@ -273,4 +364,180 @@ async fn empty_pin_list_accepted_with_allow_tofu() {
     let mut buf = [0u8; 16];
     let n = client.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"tofu-ok");
+}
+
+/// A bastion that drops every session (restart, dead link) is redialed on the
+/// next connection, with no daemon restart, even while another tunneled
+/// connection is still open on the dead session.
+#[tokio::test]
+async fn reconnects_after_the_bastion_drops() {
+    let echo_port = spawn_echo_server().await;
+    let sshd = sshd_with_key(TEST_HOST_KEY).await;
+    let link = Link::up(0, sshd).await;
+    let port = link.port;
+    let bastion = build_bastion(port, vec![fingerprint_of(TEST_HOST_KEY)]).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, false)
+        .await
+        .unwrap();
+    let fwd = start_local_forward(slot.clone(), "127.0.0.1".into(), echo_port)
+        .await
+        .unwrap();
+    assert_eq!(
+        echo_round_trip(fwd.local_port, b"before").await.unwrap(),
+        b"before"
+    );
+    // An idle tunneled connection stays open across the drop.
+    let _idle = TcpStream::connect(("127.0.0.1", fwd.local_port))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    link.cut().await;
+    let _link = Link::up(port, sshd).await;
+
+    assert_eq!(
+        echo_round_trip(fwd.local_port, b"after").await.unwrap(),
+        b"after"
+    );
+    assert_eq!(slot.dials(), 2, "exactly one redial");
+}
+
+/// A backend that refuses the channel is the backend's failure: the healthy
+/// shared session is kept and the bastion is not redialed.
+#[tokio::test]
+async fn refused_channel_does_not_redial_the_bastion() {
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let sshd = sshd_with_key(TEST_HOST_KEY).await;
+    let bastion = build_bastion(sshd, vec![fingerprint_of(TEST_HOST_KEY)]).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, false)
+        .await
+        .unwrap();
+    let fwd = start_local_forward(slot.clone(), "127.0.0.1".into(), closed_port)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let r = echo_round_trip(fwd.local_port, b"x").await;
+        assert!(
+            r.map(|b| b.is_empty()).unwrap_or(true),
+            "no data from a refused channel"
+        );
+    }
+    assert_eq!(slot.dials(), 1, "refused channels never redial");
+}
+
+/// An unpinned bastion accepted on first use (--allow-tofu) is held to that
+/// first key on every redial: a different key answering later is refused and
+/// not retried, so a reset connection cannot be used to swap in a new host.
+#[tokio::test]
+async fn tofu_redial_requires_the_first_key() {
+    let echo_port = spawn_echo_server().await;
+    let link = Link::up(0, sshd_with_key(TEST_HOST_KEY).await).await;
+    let port = link.port;
+    let bastion = build_bastion(port, vec![]).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, true)
+        .await
+        .unwrap();
+    let fwd = start_local_forward(slot.clone(), "127.0.0.1".into(), echo_port)
+        .await
+        .unwrap();
+    assert_eq!(
+        echo_round_trip(fwd.local_port, b"one").await.unwrap(),
+        b"one"
+    );
+
+    link.cut().await;
+    let _imposter = Link::up(port, sshd_with_key(OTHER_HOST_KEY).await).await;
+
+    let r = echo_round_trip(fwd.local_port, b"two").await;
+    assert!(
+        r.map(|b| b.is_empty()).unwrap_or(true),
+        "imposter must not carry data"
+    );
+    assert_eq!(slot.dials(), 2);
+    let err = slot
+        .session()
+        .await
+        .err()
+        .expect("still refused")
+        .to_string();
+    assert!(err.contains("not retrying"), "{err}");
+    assert_eq!(slot.dials(), 2, "a refused host key is not retried");
+}
+
+/// An evict that lands while a dial is in flight wins: the new session is
+/// dropped, never used under the old config.
+#[tokio::test]
+async fn evict_during_a_dial_discards_the_new_session() {
+    let sshd_port = sshd_with_key(TEST_HOST_KEY).await;
+    // A gate in front of sshd that holds connections until released.
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let r = release.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = gate.accept().await {
+            let r = r.clone();
+            tokio::spawn(async move {
+                r.notified().await;
+                let mut up = TcpStream::connect(("127.0.0.1", sshd_port)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+            });
+        }
+    });
+    let bastion = build_bastion(gate_port, vec![fingerprint_of(TEST_HOST_KEY)]).await;
+    let reg = BastionRegistry::new();
+    let dial = {
+        let reg = reg.clone();
+        tokio::spawn(async move { reg.get_or_open("test", &bastion, false).await.err() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(reg.evict("test").await, "slot exists while dialing");
+    release.notify_waiters();
+    let err = dial.await.unwrap().expect("dial must fail after evict");
+    assert!(err.to_string().contains("retired"), "{err}");
+}
+
+/// Rejected credentials back off instead of retrying on every connect, which
+/// could lock a shared bastion account, but are not latched for good.
+#[tokio::test]
+async fn rejected_password_backs_off() {
+    let sshd = sshd_with_key(TEST_HOST_KEY).await;
+    let mut b = build_bastion(sshd, vec![fingerprint_of(TEST_HOST_KEY)]).await;
+    b.auth = BastionAuth::Password {
+        password: SecretStr::new("wrong"),
+    };
+    let reg = BastionRegistry::new();
+    assert!(reg.get_or_open("test", &b, false).await.is_err());
+    // A sibling env set up during the backoff still gets its slot, but no
+    // dial happens until the backoff ends.
+    let slot = reg.get_or_open("test", &b, false).await.unwrap();
+    let err = slot
+        .open_channel("127.0.0.1", 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("next attempt"), "{err}");
+    assert_eq!(slot.dials(), 1);
+}
+
+/// A backend that silently drops packets times the channel open out on a
+/// healthy session: that is the backend's failure, so the shared session is
+/// kept and the bastion is not redialed.
+#[tokio::test]
+async fn blackholed_backend_does_not_redial_the_bastion() {
+    let sshd = sshd_with_key(TEST_HOST_KEY).await;
+    let bastion = build_bastion(sshd, vec![fingerprint_of(TEST_HOST_KEY)]).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, false)
+        .await
+        .unwrap();
+    // Non-routable: the bastion's own connect hangs (or fails fast).
+    assert!(slot.open_channel("10.255.255.1", 3306).await.is_err());
+    assert_eq!(slot.dials(), 1, "the healthy session is kept");
 }

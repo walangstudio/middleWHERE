@@ -37,9 +37,18 @@ has "$CI" 'ignore RUSTSEC-2023-0071' "cargo audit ignores unpatched rsa advisory
 # picks deps that outrun the toolchain this job pins.
 has "$CI" 'cargo install cargo-audit --locked' "cargo-audit installed with --locked"
 
-# x86_64-apple-darwin builds on macos-14 (Rosetta), not the deprecated Intel macos-13.
+# x86_64-apple-darwin builds on an arm64 macOS runner (Rosetta), not the deprecated Intel macos-13.
 hasnot "$CI"  'macos-13' "ci.yml does not use deprecated macos-13"
 hasnot "$REL" 'macos-13' "release.yml does not use deprecated macos-13"
+
+# keyring has no platform backend by default: without these features it falls
+# back to an in-memory mock and every --user master key and mwsql token is lost
+# at process exit.
+for f in apple-native windows-native sync-secret-service; do
+  has "${ROOT}/Cargo.toml" "^keyring .*\"${f}\"" "keyring keeps the ${f} backend"
+done
+# The keychain tests run against a real Secret Service on Linux.
+has "$CI" 'dbus-run-session' "CI runs Linux tests under a D-Bus session"
 
 # Each build.rs hard-fails so a missing resource compiler can't ship a bare PE.
 for c in mwsqld mwsqlctl mwsql; do

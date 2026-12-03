@@ -310,6 +310,14 @@ impl Decision {
     }
 }
 
+/// Whether `sql` is exactly one `USE` statement, comments allowed.
+pub fn is_use(sql: &str, profile: &PolicyProfile) -> bool {
+    matches!(
+        Parser::parse_sql(profile.dialect, sql).as_deref(),
+        Ok([Statement::Use(_)])
+    )
+}
+
 pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision {
     check(sql, policy, profile).0
 }
@@ -317,7 +325,9 @@ pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision
 /// [`evaluate`], plus what each statement does to the session's
 /// transaction, in order, from the same parse.
 pub fn check(sql: &str, policy: &Policy, profile: &PolicyProfile) -> (Decision, Vec<TxnEffect>) {
-    const UNPARSED: Decision = Decision::Deny("statement did not parse");
+    // sqlparser cannot tell "not SQL" from "valid MySQL it doesn't model"
+    // (DO, GRANT, XA, HANDLER, ...); both are denied, so don't claim either.
+    const UNPARSED: Decision = Decision::Deny("statement not supported");
     // Tokenize once: the comment check reads the tokens, the parser reuses them.
     let Ok(tokens) = Tokenizer::new(profile.dialect, sql).tokenize() else {
         return (UNPARSED, Vec::new());
@@ -770,7 +780,7 @@ fn check_statement(
 }
 
 fn check_query(q: &Query) -> Decision {
-    // `INTO OUTFILE/DUMPFILE` only ever hangs off a Select node, so the
+    // `SELECT ... INTO` only ever hangs off a Select node, so the
     // recursive Query/SetOperation/Select walk below is complete for it.
     // Dangerous functions are checked by PolicyVisitor.
     if let Some(d) = scan_select_for_outfile(&q.body) {
@@ -783,7 +793,9 @@ fn scan_select_for_outfile(body: &SetExpr) -> Option<Decision> {
     match body {
         SetExpr::Select(sel) => {
             if sel.into.is_some() {
-                return Some(Decision::Deny("INTO OUTFILE/DUMPFILE not allowed"));
+                // The parsed target is a variable or table: sqlparser rejects
+                // OUTFILE/DUMPFILE before this, as an unsupported statement.
+                return Some(Decision::Deny("SELECT ... INTO not allowed"));
             }
             None
         }
@@ -1007,6 +1019,41 @@ mod tests {
     #[test]
     fn select_into_outfile_denied() {
         deny("SELECT * FROM t INTO OUTFILE '/tmp/x'");
+    }
+    #[test]
+    fn is_use_reads_the_parsed_statement() {
+        for sql in [
+            "USE db",
+            "/* app */ USE `db`",
+            "-- tag
+use db",
+        ] {
+            assert!(is_use(sql, &MYSQL_PROFILE), "{sql}");
+        }
+        for sql in ["SELECT USER()", "USE a; USE b", "useful", "ééé"] {
+            assert!(!is_use(sql, &MYSQL_PROFILE), "{sql}");
+        }
+    }
+
+    /// Deny reasons name what was actually refused.
+    #[test]
+    fn deny_reasons_are_accurate() {
+        let reason = |sql| evaluate(sql, &Policy::ReadOnly).reason();
+        assert_eq!(
+            reason("SELECT 1 INTO @v"),
+            Some("SELECT ... INTO not allowed")
+        );
+        for sql in [
+            "DO 1",
+            "XA START 'x'",
+            "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+        ] {
+            let r = reason(sql);
+            assert!(
+                r.is_some() && r != Some("SELECT ... INTO not allowed"),
+                "{sql}: {r:?}"
+            );
+        }
     }
     #[test]
     fn load_file_denied() {

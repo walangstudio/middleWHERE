@@ -1,9 +1,13 @@
 //! OS-keystore-backed storage for the 32-byte master key.
 //!
 //! Default backend uses the `keyring` crate, which dispatches to:
-//!   - DPAPI / Windows Credential Manager
+//!   - Windows Credential Manager
 //!   - macOS Keychain
-//!   - Secret Service (libsecret) on Linux
+//!   - Secret Service over D-Bus on Linux
+//!
+//! Each backend is a cargo feature of `keyring`. Without them it silently
+//! falls back to an in-memory mock that loses everything at process exit, so
+//! the workspace `Cargo.toml` must keep all three (guarded in CI).
 //!
 //! For headless Linux (no D-Bus session), [`FileStore`] keeps the key in a
 //! mode-0400 file owned by the running user. Callers pick the backend at
@@ -76,7 +80,18 @@ impl MasterKeyStore for OsStore {
         let encoded = hex::encode(key.expose());
         entry
             .set_password(&encoded)
-            .map_err(|e| KeyringError::Backend(e.to_string()))
+            .map_err(|e| KeyringError::Backend(e.to_string()))?;
+        // Read it back through a fresh entry: a keystore that accepts the
+        // write but does not keep it would otherwise leave a sealed config
+        // nothing can ever open.
+        let why = match self.load() {
+            Ok(back) if back.expose() == key.expose() => return Ok(()),
+            Ok(_) => "a different key came back".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(KeyringError::Backend(format!(
+            "the OS keystore did not keep the master key ({why}); use --file-keystore if this machine has no working keychain"
+        )))
     }
 
     fn delete(&self) -> Result<(), KeyringError> {

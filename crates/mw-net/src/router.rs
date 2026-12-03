@@ -1,7 +1,8 @@
 //! Per-session router. After handshake completes successfully, this loops
 //! over command packets: COM_QUIT closes, COM_PING replies OK, COM_QUERY is
 //! firewalled by [`mw_core::policy`] and then forwarded to the backend
-//! pool. Anything else gets a polite ERR.
+//! pool, and COM_INIT_DB runs as a `USE` through the same path. Anything else
+//! gets a polite ERR.
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,18 @@ const ER_NOT_ALLOWED_COMMAND: u16 = 1148;
 const ER_INTERNAL: u16 = 1815;
 const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const ER_LOCK_DEADLOCK: u16 = 1213;
+const ER_WRONG_DB_NAME: u16 = 1102;
+const ER_BAD_DB: u16 = 1049;
+
+/// `USE` for `db`, or None if MySQL would reject the name anyway: empty,
+/// over 64 characters, or containing NUL. A backtick is doubled, which keeps
+/// the whole name one quoted identifier.
+pub fn use_statement(db: &str) -> Option<String> {
+    if db.is_empty() || db.chars().count() > 64 || db.contains('\0') {
+        return None;
+    }
+    Some(format!("USE `{}`", db.replace('`', "``")))
+}
 
 pub async fn serve_session<S>(
     stream: &mut S,
@@ -44,6 +57,7 @@ pub async fn serve_session<S>(
     pool: &BackendPool,
     pol: &Policy,
     idle_timeout: Duration,
+    initial_db: Option<&str>,
 ) -> Result<(), RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -53,6 +67,8 @@ where
         conn: SessionConn::new(pool),
         txn: TxnState::default(),
         last_statement: Instant::now(),
+        // Some drivers send CONNECT_WITH_DB with an empty name for "none".
+        pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
     };
     loop {
         seq.reset();
@@ -100,6 +116,28 @@ where
                 )
                 .await?;
             }
+            0x02 => {
+                let db = String::from_utf8_lossy(&pkt[1..]);
+                let Some(sql) = use_statement(&db) else {
+                    write_packet(
+                        stream,
+                        &mut seq,
+                        &err_packet(ER_WRONG_DB_NAME, b"42000", "incorrect database name"),
+                    )
+                    .await?;
+                    continue;
+                };
+                handle_com_query(
+                    stream,
+                    &mut seq,
+                    env_name,
+                    client_user,
+                    &sql,
+                    &mut backend,
+                    pol,
+                )
+                .await?;
+            }
             other => {
                 warn!(
                     env = env_name,
@@ -127,6 +165,9 @@ struct Pinned<'a> {
     txn: TxnState,
     /// When the backend last ran a statement; bounds idle-in-transaction.
     last_statement: Instant,
+    /// The database the client named in the handshake, selected on the
+    /// session's backend connection before its first statement runs.
+    pending_db: Option<String>,
 }
 
 async fn handle_com_query<S>(
@@ -174,6 +215,7 @@ where
         conn,
         txn,
         last_statement,
+        pending_db,
     } = backend;
     // Read at error time: the first connect is what records the setting.
     let manager = conn.manager();
@@ -204,6 +246,19 @@ where
         }
     };
 
+    // The client's own USE replaces a handshake database still pending,
+    // which is cleared only once that USE succeeds: a failed one must not
+    // leave later statements on the env's default database.
+    let replaces_pending = pending_db.is_some() && policy::is_use(sql, &policy::MYSQL_PROFILE);
+    if !replaces_pending {
+        if let Some(db) = pending_db.as_deref() {
+            if !select_handshake_db(stream, seq, env_name, client_user, conn, db, sql).await? {
+                return Ok(());
+            }
+            *pending_db = None;
+        }
+    }
+
     // The OK/EOF that ends a successful result must already carry the state
     // this statement leaves behind (e.g. IN_TRANS after BEGIN).
     let mut on_success = *txn;
@@ -213,6 +268,9 @@ where
     match outcome {
         Ok(row_count) => {
             *txn = on_success;
+            if replaces_pending {
+                *pending_db = None;
+            }
             debug!(env = env_name, rows = row_count, "query ok");
             AuditEvent::new(
                 env_name,
@@ -255,21 +313,7 @@ where
             )
             .emit();
             // Valid at any point, including mid result set: ERR ends it.
-            write_packet(
-                stream,
-                seq,
-                // The server's code and SQLSTATE, so deadlock and lock-wait
-                // retries still work; the message stays hidden.
-                &match &e {
-                    mysql_async::Error::Server(se) => err_packet(
-                        se.code,
-                        se.state.as_bytes().try_into().unwrap_or(b"HY000"),
-                        "query execution failed",
-                    ),
-                    _ => err_packet(ER_INTERNAL, b"HY000", "query execution failed"),
-                },
-            )
-            .await?;
+            write_packet(stream, seq, &backend_err_packet(&e)).await?;
             // A server-side SQL error leaves the pinned connection usable.
             // Anything else means it (and any transaction on it) is gone, or
             // left unread packets behind; end the session rather than
@@ -281,6 +325,94 @@ where
                 Err(e.into())
             }
         }
+    }
+}
+
+/// Select the handshake database before the session's first statement.
+/// Returns false, with the ERR already sent in place of the statement, when
+/// the database cannot be selected: running the client's SQL anyway would hit
+/// the env's default database instead of the one it asked for. The selection
+/// stays pending, so every later statement gets the same error. Ending the
+/// session instead would hide the error: `mysql -D` swallows the one on its
+/// startup probe and then reports a lost connection.
+async fn select_handshake_db<S>(
+    stream: &mut S,
+    seq: &mut SequenceCounter,
+    env_name: &str,
+    client_user: &str,
+    conn: &mut mysql_async::Conn,
+    db: &str,
+    client_sql: &str,
+) -> Result<bool, RouterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    // The client's statement is refused unrun; audit it too.
+    let refused = || {
+        AuditEvent::new(
+            env_name,
+            client_user,
+            client_sql,
+            AuditDecision::Error,
+            Some("handshake database not selected".into()),
+            None,
+            started.elapsed(),
+        )
+        .emit()
+    };
+    let Some(sql) = use_statement(db) else {
+        refused();
+        write_packet(
+            stream,
+            seq,
+            &err_packet(ER_WRONG_DB_NAME, b"42000", "incorrect database name"),
+        )
+        .await?;
+        return Ok(false);
+    };
+    let result = conn.query_drop(&sql).await;
+    let (decision, reason) = match &result {
+        Ok(()) => (AuditDecision::Allow, None),
+        Err(e) => (AuditDecision::Error, Some(format!("backend: {e}"))),
+    };
+    AuditEvent::new(
+        env_name,
+        client_user,
+        &sql,
+        decision,
+        reason,
+        None,
+        started.elapsed(),
+    )
+    .emit();
+    let Err(e) = result else { return Ok(true) };
+    warn!(env = env_name, err = %e, "handshake database not selected");
+    write_packet(stream, seq, &backend_err_packet(&e)).await?;
+    // A lost connection, unlike a server-side refusal, ends the session.
+    if matches!(e, mysql_async::Error::Server(_)) && !hangs_up(&e) {
+        refused();
+        Ok(false)
+    } else {
+        Err(e.into())
+    }
+}
+
+/// The client's view of a backend error: the server's code and SQLSTATE, so
+/// retries on deadlock and lock-wait still work, but never its message.
+fn backend_err_packet(e: &mysql_async::Error) -> Vec<u8> {
+    match e {
+        mysql_async::Error::Server(se) => {
+            let state = se.state.as_bytes().try_into().unwrap_or(b"HY000");
+            // Fixed text, so it leaks nothing about the backend.
+            let msg = match (se.code, state) {
+                (_, b"3D000") => "no database selected",
+                (ER_BAD_DB, _) => "unknown database",
+                _ => "query execution failed",
+            };
+            err_packet(se.code, state, msg)
+        }
+        _ => err_packet(ER_INTERNAL, b"HY000", "query execution failed"),
     }
 }
 
@@ -365,4 +497,21 @@ fn err_packet(code: u16, sqlstate: &[u8; 5], msg: &str) -> Vec<u8> {
     p.extend_from_slice(sqlstate);
     p.extend_from_slice(msg.as_bytes());
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn use_statement_quotes_and_validates() {
+        assert_eq!(use_statement("a`b").as_deref(), Some("USE `a``b`"));
+        assert!(use_statement("").is_none());
+        assert!(use_statement("a\0b").is_none());
+        assert!(use_statement(&"x".repeat(65)).is_none());
+        assert!(
+            use_statement(&"é".repeat(64)).is_some(),
+            "64 characters, not bytes"
+        );
+    }
 }
