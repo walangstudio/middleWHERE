@@ -10,8 +10,9 @@ use mysql_async::{prelude::Queryable, Conn, OptsBuilder, Pool as MyPool};
 
 use mw_core::config::{ClientAuth, Policy};
 use mw_core::token::double_sha1;
+use mw_net::framing::{read_packet, write_packet, SequenceCounter};
 use mw_net::mysql_client::{build_pool, BackendOpts};
-use mw_net::mysql_server::handshake;
+use mw_net::mysql_server::{handshake, testing};
 use mw_net::router::serve_session;
 
 const CLIENT_TOKEN: &str = "test-token-9f7a1d";
@@ -65,6 +66,7 @@ async fn proxy_select_one_through_real_backend() {
                     &pool,
                     &pol,
                     std::time::Duration::ZERO,
+                    None,
                 )
                 .await;
             });
@@ -154,6 +156,7 @@ async fn spawn_proxy(url: &str, max_pool: u32) -> std::net::SocketAddr {
                         allow_admin: false,
                     },
                     std::time::Duration::ZERO,
+                    s.database.as_deref(),
                 )
                 .await;
             });
@@ -307,4 +310,145 @@ async fn backend_lexer_modes_are_neutralized() {
         1,
         "the quoted text must stay one string column"
     );
+}
+
+/// A raw protocol client: handshake (optionally naming a database), then
+/// returns the socket ready for command packets.
+async fn raw_client(addr: std::net::SocketAddr, db: Option<&[u8]>) -> tokio::net::TcpStream {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut seq = SequenceCounter::default();
+    let g = read_packet(&mut s, &mut seq).await.unwrap();
+    let nul = g[1..].iter().position(|&b| b == 0).unwrap();
+    let mut cur = 1 + nul + 1 + 4;
+    let mut scramble = [0u8; 20];
+    scramble[..8].copy_from_slice(&g[cur..cur + 8]);
+    cur += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    scramble[8..].copy_from_slice(&g[cur..cur + 12]);
+    let resp = mw_core::token::native_response(CLIENT_TOKEN.as_bytes(), &scramble);
+    let payload =
+        testing::build_handshake_response(b"stage_w9", &resp, db, b"mysql_native_password");
+    write_packet(&mut s, &mut seq, &payload).await.unwrap();
+    assert_eq!(
+        read_packet(&mut s, &mut seq).await.unwrap()[0],
+        0x00,
+        "auth ok"
+    );
+    s
+}
+
+/// Send one command packet and return the first reply packet.
+async fn command(s: &mut tokio::net::TcpStream, cmd: u8, body: &[u8]) -> Vec<u8> {
+    let mut seq = SequenceCounter::default();
+    let mut p = vec![cmd];
+    p.extend_from_slice(body);
+    write_packet(s, &mut seq, &p).await.unwrap();
+    read_packet(s, &mut seq).await.unwrap()
+}
+
+fn err_code(p: &[u8]) -> u16 {
+    assert_eq!(p[0], 0xFF, "expected ERR, got {p:?}");
+    u16::from_le_bytes([p[1], p[2]])
+}
+
+/// `mysql -D <db>`, `USE <db>` (COM_INIT_DB) and GUI database pickers select
+/// the database on the session's pinned backend connection.
+#[tokio::test]
+async fn database_selection_from_handshake_and_com_init_db() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let addr = spawn_proxy(&url, 2).await;
+    let mut setup = client(addr).await;
+    setup
+        .query_drop("CREATE DATABASE IF NOT EXISTS mw_dbsel")
+        .await
+        .unwrap();
+    setup
+        .query_drop("CREATE TABLE IF NOT EXISTS mw_dbsel.only_here (id INT)")
+        .await
+        .unwrap();
+    setup.disconnect().await.unwrap();
+
+    // Handshake database, through a real driver.
+    let mut c = Conn::new(
+        OptsBuilder::default()
+            .ip_or_hostname(addr.ip().to_string())
+            .tcp_port(addr.port())
+            .user(Some("stage_w9"))
+            .pass(Some(CLIENT_TOKEN))
+            .db_name(Some("mw_dbsel"))
+            .stmt_cache_size(0),
+    )
+    .await
+    .unwrap();
+    let db: Option<String> = c.query_first("SELECT DATABASE()").await.unwrap().unwrap();
+    assert_eq!(db.as_deref(), Some("mw_dbsel"));
+    c.disconnect().await.unwrap();
+
+    // COM_INIT_DB, then an unqualified table only that database has.
+    let mut s = raw_client(addr, None).await;
+    assert_eq!(command(&mut s, 0x02, b"mw_dbsel").await[0], 0x00, "USE ok");
+    let r = command(&mut s, 0x03, b"SELECT COUNT(*) FROM only_here").await;
+    assert_ne!(r[0], 0xFF, "query runs in the selected database");
+
+    // An unknown database is the server's 1049, and the session goes on.
+    let mut s = raw_client(addr, None).await;
+    assert_eq!(
+        err_code(&command(&mut s, 0x02, b"mw_no_such_db").await),
+        1049
+    );
+    // A backtick stays inside the quoted name: unknown database, not a
+    // syntax error or a second statement.
+    assert_eq!(
+        err_code(&command(&mut s, 0x02, b"x`; SELECT 1; `").await),
+        1049
+    );
+    assert_ne!(
+        command(&mut s, 0x0E, b"").await[0],
+        0xFF,
+        "session still up"
+    );
+    // Names MySQL rejects never reach the backend.
+    assert_eq!(err_code(&command(&mut s, 0x02, &[b'a'; 65]).await), 1102);
+}
+
+/// A handshake database that cannot be selected must not let the client's SQL
+/// run against the env's default database instead: every statement gets the
+/// error, none of them runs.
+#[tokio::test]
+async fn unknown_handshake_database_refuses_every_statement() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let addr = spawn_proxy(&url, 2).await;
+    let mut s = raw_client(addr, Some(b"mw_no_such_db")).await;
+    for _ in 0..2 {
+        assert_eq!(err_code(&command(&mut s, 0x03, b"SELECT 1").await), 1049);
+    }
+    // A failed switch keeps it pending: no fall back to the env's default.
+    assert_eq!(
+        err_code(&command(&mut s, 0x02, b"mw_also_missing").await),
+        1049
+    );
+    assert_eq!(err_code(&command(&mut s, 0x03, b"SELECT 1").await), 1049);
+    // The client's own USE replaces it, as a command or as SQL.
+    assert_eq!(command(&mut s, 0x02, b"mysql").await[0], 0x00);
+    assert_ne!(command(&mut s, 0x03, b"SELECT 1").await[0], 0xFF);
+    let mut s = raw_client(addr, Some(b"mw_no_such_db")).await;
+    assert_eq!(command(&mut s, 0x03, b"/* app */ USE mysql").await[0], 0x00);
+    assert_ne!(command(&mut s, 0x03, b"SELECT 1").await[0], 0xFF);
+}
+
+/// Some drivers send CONNECT_WITH_DB with an empty name to mean "none".
+#[tokio::test]
+async fn empty_handshake_database_means_none() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let addr = spawn_proxy(&url, 2).await;
+    let mut s = raw_client(addr, Some(b"")).await;
+    assert_ne!(command(&mut s, 0x03, b"SELECT 1").await[0], 0xFF);
 }

@@ -265,7 +265,7 @@ mod tests {
         // (no elevation), so an admin child can't orphan the keychain master key.
         let sys = Path::new("/srv/mw");
         let per_user = default_user_state_dir();
-        let os = KeystoreChoice::default_os();
+        let os = KeystoreChoice::default_os(&per_user);
         let file = KeystoreChoice::default_file(sys);
         assert!(
             !is_system_service(false, sys, &os),
@@ -375,7 +375,7 @@ mod tests {
         // target, it must not tell the child to use a file keystore (which would
         // orphan the real keychain key).
         let resolved = PathBuf::from("/home/u/.local/state/middlewhere");
-        let ks = KeystoreChoice::default_os();
+        let ks = KeystoreChoice::default_os(&resolved);
         let fwd: Vec<String> = forwarded_args(&opts(), true, &resolved, &ks)
             .iter()
             .map(|s| s.to_string_lossy().into_owned())

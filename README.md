@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.4.2; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.4.3; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.4.2'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.4.3'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -593,7 +593,11 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
 - Config changes from `mwsqlctl` or the standalone wizard apply live over the
   admin channel, no restart. The wizard inside `init` applies its changes with
   one service restart at the end. `--user`/`--offline` edit the sealed config
-  file directly.
+  file directly; restart a running `mwsqld` to pick those up.
+- MySQL clients pick the database as usual: `mysql -D <db>`, `USE <db>`, or a
+  GUI's database picker. A database that cannot be selected fails every
+  statement with the backend's error (`1049` for an unknown database) rather
+  than running it against the env's default.
 - Re-pinning a bastion's host key takes effect without a restart: the daemon
   forgets the cached SSH session, so new connections reconnect under the new
   pin. Sessions already running finish on the old tunnel. If an environment
@@ -606,8 +610,14 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   idle stretches (DBeaver, IDEs) should enable keep-alive or reconnect. A
   session sitting in an open transaction gets the same window counted from its
   last statement, so pings can't keep its locks held.
-- SSH bastions use password auth today. Key auth and auto-reconnect are not
-  wired yet.
+- A dropped bastion link (sleep, VPN flap, NAT timeout, bastion restart)
+  heals without a restart. An SSH keepalive notices a silent drop within about
+  a minute; the next connection redials once, re-checking the host key, and
+  failed dials back off up to 30s. A rejected password is retried after 5
+  minutes, so a shared account is not locked out; an unpinned host key stops
+  redialing until the bastion is changed. An unpinned bastion accepted with
+  `--allow-tofu` stays held to the key it first presented.
+- SSH bastions use password auth today. Key auth is not wired yet.
 
 ## License
 

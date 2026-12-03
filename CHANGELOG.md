@@ -5,6 +5,53 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.4.3] - 2026-12-03
+
+Fixes from a field test of 0.4.2 on Fedora 44 against MySQL 8.0 behind SSH
+bastions.
+
+### Fixed
+
+- **MySQL database selection.** `mysql -D <db>`, `USE <db>` (`COM_INIT_DB`)
+  and GUI database pickers now work. The handshake database was parsed but
+  dropped, and `COM_INIT_DB` was rejected as unsupported. Both now select the
+  database on the session's own backend connection and are audited;
+  `COM_INIT_DB` runs as a `USE` query through the firewall. A database that
+  cannot be selected fails every statement, audited, with the backend's error
+  (`1049 unknown database` for a missing one) instead of running it against
+  the env's default database, until the client picks another one. An empty
+  handshake database, which some drivers send for "none", is ignored.
+- **Bastion sessions recover from a dropped link without a restart.** A dead
+  SSH session used to stay cached until `mwsqld` restarted, so every env
+  behind that bastion kept failing. Now:
+  - A keepalive (15s, 3 misses) notices a silent drop in about a minute.
+  - The next tunneled connection redials once, re-checking the host key, while
+    concurrent connections wait for that single dial.
+  - Failed dials back off from 1s to 30s, and the whole dial, auth included,
+    is bounded at 15s. A rejected password is retried after 5 minutes, so a
+    shared account is not locked out by retries. A host key that is not
+    pinned stops redialing until the bastion is changed.
+  - A backend that refuses or never answers the tunnel channel no longer
+    counts as a dead bastion, so one env's dead backend never redials the
+    shared session.
+  - An unpinned bastion accepted with `--allow-tofu` is held to the key it
+    first presented: a redial to a different key is refused.
+  - A bastion removed or re-pinned never redials under its old config.
+- **`--user` keychain and `mwsql login` lost everything at process exit.**
+  `keyring` was built without platform backends and fell back to an in-memory
+  mock, so `--user init` produced a config nothing could open and `mwsql run`
+  never found the token from `mwsql login`. It now uses the Windows Credential
+  Manager, the macOS Keychain and the Linux Secret Service, and both stores
+  read the secret back and fail with a hint when the keychain did not keep it.
+  `--user` deployments in different state dirs get separate keychain entries.
+- Backend `3D000` reaches the client as "no database selected" and `1049` as
+  "unknown database" instead of the generic "query execution failed".
+- `SELECT ... INTO @v` is denied as "SELECT ... INTO not allowed", not as an
+  OUTFILE. Valid MySQL the firewall does not model (`DO`, `XA`, `GRANT`, ...)
+  is denied as "statement not supported" rather than "did not parse".
+- Commands that edit the sealed config directly (`--user`, `--offline`) say
+  that a running `mwsqld` needs a restart to apply them.
+
 ## [0.4.2] - 2026-12-02
 
 ### Security

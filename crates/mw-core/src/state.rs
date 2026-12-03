@@ -13,7 +13,6 @@ use crate::keyring::{FileStore, MasterKeyStore, OsStore};
 use crate::seal::{seal, unseal, MasterKey, Passphrase};
 
 pub const DEFAULT_SERVICE: &str = "middlewhere";
-pub const DEFAULT_ACCOUNT: &str = "default";
 pub const CONFIG_FILE_NAME: &str = "config.sealed";
 pub const CONFIG_BACKUP_NAME: &str = "config.sealed.bak";
 pub const CONFIG_TMP_NAME: &str = "config.sealed.tmp";
@@ -26,10 +25,14 @@ pub enum KeystoreChoice {
 }
 
 impl KeystoreChoice {
-    pub fn default_os() -> Self {
+    /// The OS keychain entry for the deployment in `state_dir`: one per
+    /// directory, so a second deployment can never overwrite the first one's
+    /// master key, and independent of environment variables that could name
+    /// the default dir differently between runs.
+    pub fn default_os(state_dir: &Path) -> Self {
         Self::Os {
             service: DEFAULT_SERVICE.into(),
-            account: DEFAULT_ACCOUNT.into(),
+            account: format!("dir:{}", keychain_dir_key(state_dir)),
         }
     }
     pub fn default_file(state_dir: &Path) -> Self {
@@ -74,6 +77,43 @@ impl KeystoreChoice {
             Ok(()) | Err(crate::keyring::KeyringError::NotFound) => Ok(()),
             Err(e) => Err(anyhow::Error::new(e).context("delete master key")),
         }
+    }
+}
+
+/// One spelling per directory, whether or not it exists yet (init names the
+/// key before creating the dir): the deepest existing ancestor is
+/// canonicalized (resolving `..` and symlinks) and the missing rest appended,
+/// then case-folded where the default filesystem is case-insensitive.
+fn keychain_dir_key(dir: &Path) -> String {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Lexical `..` first: a missing tail like `x/..` cannot be walked up.
+    let mut base = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                base.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => base.push(c),
+        }
+    }
+    let mut missing = Vec::new();
+    while !base.exists() {
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_owned());
+                base = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut key = std::fs::canonicalize(&base).unwrap_or(base);
+    key.extend(missing.iter().rev());
+    let s = key.display().to_string();
+    if cfg!(any(windows, target_os = "macos")) {
+        s.to_lowercase()
+    } else {
+        s
     }
 }
 
@@ -226,7 +266,7 @@ fn resolve_target(
                 let ks = if legacy.join(FILE_MASTER_KEY_NAME).exists() {
                     KeystoreChoice::default_file(&legacy)
                 } else {
-                    KeystoreChoice::default_os()
+                    KeystoreChoice::default_os(&legacy)
                 };
                 return (legacy, ks);
             }
@@ -249,7 +289,7 @@ fn resolve_target(
         }
     });
     let ks = if user && !file_keystore {
-        KeystoreChoice::default_os()
+        KeystoreChoice::default_os(&dir)
     } else {
         KeystoreChoice::default_file(&dir)
     };
@@ -655,5 +695,18 @@ mod tests {
             },
         );
         assert!(save_config(tmp.path(), &ks, &cfg).is_err());
+    }
+
+    #[test]
+    fn keychain_entry_ignores_how_the_dir_is_spelled() {
+        let base = std::env::temp_dir().join("mw-kc");
+        let a = KeystoreChoice::default_os(&base);
+        let b = KeystoreChoice::default_os(&base.join("x").join("..").join(".").join(""));
+        let (KeystoreChoice::Os { account: a, .. }, KeystoreChoice::Os { account: b, .. }) = (a, b)
+        else {
+            unreachable!()
+        };
+        assert_eq!(a, b);
+        assert!(a.starts_with("dir:"), "{a}");
     }
 }

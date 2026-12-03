@@ -53,7 +53,16 @@ impl ClientTokenStore for OsClientStore {
         let json = serde_json::to_string(cred)?;
         self.entry(env)?
             .set_password(&json)
-            .map_err(|e| anyhow!("keyring set: {e}"))
+            .map_err(|e| anyhow!("keyring set: {e}"))?;
+        // A fresh entry must see it, or the next `mwsql` run will not.
+        let why = match self.entry(env)?.get_password() {
+            Ok(back) if back == json => return Ok(()),
+            Ok(_) => "a different value came back".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(anyhow!(
+            "the OS keyring did not keep the token ({why}); this machine needs a working keychain or Secret Service"
+        ))
     }
     fn load(&self, env: &str) -> Result<StoredCred> {
         let json = self.entry(env)?.get_password().map_err(|e| match e {

@@ -417,6 +417,9 @@ fn main() -> Result<()> {
         }
     }
     let t = Target::new(&state_dir, &ks);
+    // A daemon reads its config once at start, so a direct edit is invisible
+    // to one already running.
+    let mut restart_hint = !use_channel && cmd_is_mutation(&cli.cmd);
 
     match cli.cmd {
         Cmd::Wizard(_) | Cmd::Init(_) | Cmd::Uninstall(_) | Cmd::InstallService(_) => {
@@ -590,6 +593,10 @@ fn main() -> Result<()> {
             // persisted-but-not-live note (online apply failure) is surfaced too.
             mwsqlctl::render_new_env(&name, &out);
             if !no_validate {
+                // Validation may fail after the env is persisted: hint first.
+                if std::mem::take(&mut restart_hint) {
+                    eprintln!("note: restart mwsqld to apply this change if it is running.");
+                }
                 validate_after_add(use_channel, &state_dir, &ks, &name)?;
             }
         }
@@ -719,6 +726,9 @@ fn main() -> Result<()> {
             };
             print_import_report(&report);
         }
+    }
+    if restart_hint {
+        eprintln!("note: restart mwsqld to apply this change if it is running.");
     }
     Ok(())
 }

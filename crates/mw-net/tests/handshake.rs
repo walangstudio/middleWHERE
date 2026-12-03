@@ -98,6 +98,7 @@ async fn happy_path_auth_ok() {
             &pool,
             &Policy::ReadOnly,
             std::time::Duration::ZERO,
+            None,
         )
         .await
         .unwrap();
@@ -282,6 +283,7 @@ async fn idle_session_is_closed_after_timeout() {
             &dead_pool(),
             &Policy::ReadOnly,
             std::time::Duration::from_secs(2),
+            None,
         )
         .await
         .unwrap();
