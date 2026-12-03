@@ -308,6 +308,13 @@ mwsqlctl env add <local> \
 unreachable. The env is still saved, so fix the problem and re-check with
 `mwsqlctl env test <env>`. Pass `--no-validate` to skip the probe.
 
+Change an env later without minting a new token; only the flags you pass
+change. A new port takes effect at once and ends that env's open sessions:
+
+```sh
+mwsqlctl env set <staging-1> --listen-port 7433 --max-pool 4 --idle-timeout-secs 900
+```
+
 Every env starts read-only. Allow writes at creation with
 `--policy read-write`, or flip it later:
 

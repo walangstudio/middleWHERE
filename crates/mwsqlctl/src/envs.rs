@@ -19,6 +19,17 @@ pub fn add(state_dir: &Path, ks: &KeystoreChoice, args: EnvAddArgs<'_>) -> Resul
     with_config(state_dir, ks, |cfg| mw_core::mutate::add_env(cfg, args))
 }
 
+pub fn set(
+    state_dir: &Path,
+    ks: &KeystoreChoice,
+    name: &str,
+    patch: mw_core::mutate::EnvPatch,
+) -> Result<()> {
+    with_config(state_dir, ks, |cfg| {
+        mw_core::mutate::set_env(cfg, name, patch)
+    })
+}
+
 pub fn rm(state_dir: &Path, ks: &KeystoreChoice, name: &str) -> Result<()> {
     with_config(state_dir, ks, |cfg| mw_core::mutate::rm_env(cfg, name))
 }

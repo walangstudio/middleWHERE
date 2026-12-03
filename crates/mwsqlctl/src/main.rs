@@ -241,6 +241,9 @@ enum EnvCmd {
     Rm {
         name: String,
     },
+    /// Change an env's settings, keeping its token. Only the flags given
+    /// change. A new --listen-port ends the env's open client sessions.
+    Set(EnvSetArgs),
     RotateToken {
         name: String,
     },
@@ -255,6 +258,28 @@ enum EnvCmd {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Args)]
+struct EnvSetArgs {
+    name: String,
+    #[arg(long)]
+    listen_port: Option<u16>,
+    #[arg(long)]
+    max_pool: Option<u32>,
+    /// Close a client session idle this long (0 = never).
+    #[arg(long)]
+    idle_timeout_secs: Option<u32>,
+    #[arg(long)]
+    database: Option<String>,
+    #[arg(long)]
+    backend_host: Option<String>,
+    #[arg(long)]
+    backend_port: Option<u16>,
+    #[arg(long)]
+    credential: Option<String>,
+    #[arg(long)]
+    bastion: Option<String>,
 }
 
 #[derive(Args)]
@@ -719,6 +744,31 @@ fn main() -> Result<()> {
                 }
                 validate_after_add(use_channel, &state_dir, &ks, &name)?;
             }
+        }
+        Cmd::Env(EnvCmd::Set(a)) => {
+            let name = a.name;
+            let patch = mw_core::mutate::EnvPatch {
+                listen_port: a.listen_port,
+                max_pool: a.max_pool,
+                idle_timeout_secs: a.idle_timeout_secs,
+                database: a.database,
+                backend_host: a.backend_host,
+                backend_port: a.backend_port,
+                credential: a.credential,
+                bastion: a.bastion,
+            };
+            if use_channel {
+                expect_ok(
+                    &state_dir,
+                    Request::SetEnv {
+                        name: name.clone(),
+                        patch,
+                    },
+                )?;
+            } else {
+                envs::set(&state_dir, &ks, &name, patch)?;
+            }
+            eprintln!("env {name:?} updated; its token is unchanged");
         }
         Cmd::Env(EnvCmd::Rm { name }) => {
             if use_channel {

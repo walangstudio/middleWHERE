@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::config::{Config, EngineKind, HostKeyFingerprint, Policy};
-use crate::mutate::{BastionAuthInput, NewEnvOutput, PolicyTarget};
+use crate::mutate::{BastionAuthInput, EnvPatch, NewEnvOutput, PolicyTarget};
 use crate::secret::SecretStr;
 
 /// Bumped whenever the wire format changes incompatibly. The CLI sends it in
@@ -93,6 +93,10 @@ pub enum Request {
     AddEnv(EnvInputDto),
     RmEnv {
         name: String,
+    },
+    SetEnv {
+        name: String,
+        patch: EnvPatch,
     },
     Grant {
         env: String,

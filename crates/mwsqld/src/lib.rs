@@ -270,6 +270,42 @@ impl Daemon {
         Ok(())
     }
 
+    /// Bind an env's new client port, so `env set` can fail before saving.
+    pub(crate) async fn bind_env_port(&self, name: &str, port: u16) -> Result<TcpListener> {
+        let addr: SocketAddr = format!("{}:{port}", self.listen_host)
+            .parse()
+            .map_err(|e| anyhow!("bad listen addr for env {name}: {e}"))?;
+        TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind {addr} for env {name}"))
+    }
+
+    /// Serve an env on a new listener: build the runtime, then swap the accept
+    /// loop. The old loop is aborted, which ends its open sessions.
+    pub(crate) async fn apply_replace_env(
+        &self,
+        cfg: &Config,
+        env: &Env,
+        name: &str,
+        listener: TcpListener,
+    ) -> Result<()> {
+        let runtime = build_env_runtime(
+            name,
+            env,
+            cfg,
+            &self.listen_host,
+            &self.bastions,
+            self.allow_tofu,
+        )
+        .await?;
+        let handle = spawn_env(Arc::new(runtime), listener, &self.shutdown);
+        if let Some(old) = self.envs.lock().await.insert(name.to_string(), handle) {
+            old.abort.abort();
+        }
+        self.reap_wake.notify_one();
+        Ok(())
+    }
+
     /// Remove an env: drop it from the registry and abort its accept loop,
     /// which drops its `sessions` JoinSet and its forwards.
     pub(crate) async fn apply_rm_env(&self, name: &str) {

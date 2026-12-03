@@ -278,6 +278,89 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
     })
 }
 
+/// Settings `env set` changes; `None` keeps the current value. The token and
+/// the policy are not here: `grant` and `policy` own those (policy has its own
+/// confirmation for writes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EnvPatch {
+    pub listen_port: Option<u16>,
+    pub max_pool: Option<u32>,
+    pub idle_timeout_secs: Option<u32>,
+    pub database: Option<String>,
+    pub backend_host: Option<String>,
+    pub backend_port: Option<u16>,
+    pub credential: Option<String>,
+    pub bastion: Option<String>,
+}
+
+impl EnvPatch {
+    pub fn is_empty(&self) -> bool {
+        self.listen_port.is_none()
+            && self.max_pool.is_none()
+            && self.idle_timeout_secs.is_none()
+            && self.database.is_none()
+            && self.backend_host.is_none()
+            && self.backend_port.is_none()
+            && self.credential.is_none()
+            && self.bastion.is_none()
+    }
+}
+
+/// Change an env's settings in place, keeping its token.
+pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
+    if patch.is_empty() {
+        bail!("nothing to change: pass at least one setting");
+    }
+    if let Some(c) = &patch.credential {
+        if !cfg.credentials.contains_key(c) {
+            bail!("credential {c:?} not found");
+        }
+    }
+    if let Some(b) = &patch.bastion {
+        if !cfg.bastions.contains_key(b) {
+            bail!("bastion {b:?} not found");
+        }
+    }
+    if let Some(p) = patch.listen_port {
+        if cfg
+            .envs
+            .iter()
+            .any(|(n, e)| n != name && e.listen_port == p)
+        {
+            bail!("port {p} is already in use by another env");
+        }
+    }
+    let env = cfg
+        .envs
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("env {name:?} not found"))?;
+    if let Some(p) = patch.listen_port {
+        env.listen_port = p;
+    }
+    if let Some(n) = patch.max_pool {
+        env.pool.max_size = n;
+    }
+    if let Some(s) = patch.idle_timeout_secs {
+        env.pool.idle_timeout_secs = s;
+    }
+    if let Some(d) = patch.database {
+        env.default_database = Some(d);
+    }
+    if let Some(h) = patch.backend_host {
+        env.backend_host = h;
+    }
+    if let Some(p) = patch.backend_port {
+        env.backend_port = p;
+    }
+    if let Some(c) = patch.credential {
+        env.credential = c;
+    }
+    if let Some(b) = patch.bastion {
+        env.bastion = Some(b);
+    }
+    Ok(())
+}
+
 pub fn rm_env(cfg: &mut Config, name: &str) -> Result<()> {
     if cfg.envs.remove(name).is_none() {
         bail!("env {:?} not found", name);
@@ -469,6 +552,66 @@ mod tests {
             max_pool: None,
             engine: EngineKind::MySql,
         }
+    }
+
+    #[test]
+    fn set_env_changes_settings_and_keeps_the_token() {
+        let mut cfg = cfg_with_cred();
+        add_env(&mut cfg, env_args("e", "c")).unwrap();
+        add_env(&mut cfg, env_args("f", "c")).unwrap();
+        let auth = format!("{:?}", cfg.envs["e"].client_auth);
+        let taken = cfg.envs["f"].listen_port;
+
+        let patch = EnvPatch {
+            listen_port: Some(7000),
+            idle_timeout_secs: Some(0),
+            database: Some("app".into()),
+            ..Default::default()
+        };
+        set_env(&mut cfg, "e", patch).unwrap();
+        let e = &cfg.envs["e"];
+        assert_eq!(e.listen_port, 7000);
+        assert_eq!(e.pool.idle_timeout_secs, 0);
+        assert_eq!(e.default_database.as_deref(), Some("app"));
+        assert_eq!(format!("{:?}", e.client_auth), auth, "token unchanged");
+
+        // Its own port is fine; another env's is not.
+        let same = EnvPatch {
+            listen_port: Some(7000),
+            ..Default::default()
+        };
+        assert!(set_env(&mut cfg, "e", same).is_ok());
+        for (patch, why) in [
+            (
+                EnvPatch {
+                    listen_port: Some(taken),
+                    ..Default::default()
+                },
+                "already in use",
+            ),
+            (
+                EnvPatch {
+                    credential: Some("nope".into()),
+                    ..Default::default()
+                },
+                "credential",
+            ),
+            (
+                EnvPatch {
+                    bastion: Some("nope".into()),
+                    ..Default::default()
+                },
+                "bastion",
+            ),
+            (EnvPatch::default(), "nothing to change"),
+        ] {
+            let err = set_env(&mut cfg, "e", patch).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        assert_eq!(
+            cfg.envs["e"].listen_port, 7000,
+            "a refused patch changes nothing"
+        );
     }
 
     #[test]

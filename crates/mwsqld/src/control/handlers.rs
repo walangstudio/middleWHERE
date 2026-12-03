@@ -21,7 +21,7 @@ use mw_core::control::{
 };
 use mw_core::mutate::{
     add_bastion, add_cred, add_env, grant_env, merge_import, rm_bastion, rm_cred, rm_env,
-    rotate_cred, set_fingerprint, set_policy, BastionAddArgs, EnvAddArgs, PolicyTarget,
+    rotate_cred, set_env, set_fingerprint, set_policy, BastionAddArgs, EnvAddArgs, PolicyTarget,
 };
 use mw_core::state::{load_config, with_config};
 
@@ -83,6 +83,7 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
         // ---- env + token lifecycle ----
         Request::AddEnv(dto) => add_env_req(daemon, peer, dto).await,
         Request::RmEnv { name } => rm_env_req(daemon, peer, name).await,
+        Request::SetEnv { name, patch } => set_env_req(daemon, peer, name, patch).await,
         Request::Grant { env } => grant_req(daemon, peer, env).await,
         Request::SetPolicy {
             env,
@@ -341,6 +342,63 @@ async fn add_env_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, dto: EnvInputDto
     }
     admin_event(peer, "add_env", &target, Decision::Allow, None).emit();
     Response::Token(out.into())
+}
+
+/// Change an env's settings and apply them live. A new port is bound BEFORE
+/// anything is saved, so a taken port changes nothing. Then the env's runtime
+/// is rebuilt: in-flight sessions keep the old one, except on a port change,
+/// where the old listener's sessions end with it.
+async fn set_env_req(
+    daemon: &Arc<Daemon>,
+    peer: &PeerIdentity,
+    name: String,
+    patch: mw_core::mutate::EnvPatch,
+) -> Response {
+    let _guard = daemon.config_write.lock().await;
+    let mut cfg = match load_config(&daemon.state_dir, &daemon.ks) {
+        Ok(c) => c,
+        Err(e) => return fail(peer, "set_env", &name, e),
+    };
+    // Validate against a copy first, so the bind below uses the final port.
+    if let Err(e) = set_env(&mut cfg, &name, patch.clone()) {
+        return fail(peer, "set_env", &name, e);
+    }
+    let env = cfg.envs[&name].clone();
+    if let Err(e) = refuse_pg_cleartext(&name, env.engine, &daemon.listen_host) {
+        return fail(peer, "set_env", &name, e);
+    }
+    let live = daemon.has_env(&name).await;
+    let new_listener = match (live, patch.listen_port) {
+        (true, Some(_)) => match daemon.bind_env_port(&name, env.listen_port).await {
+            Ok(l) => Some(l),
+            Err(e) => return fail(peer, "set_env", &name, e),
+        },
+        _ => None,
+    };
+    {
+        let name_for_tx = name.clone();
+        if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, move |c| {
+            set_env(c, &name_for_tx, patch)
+        }) {
+            return fail(peer, "set_env", &name, e);
+        }
+    }
+    if live {
+        let applied = match new_listener {
+            Some(l) => daemon.apply_replace_env(&cfg, &env, &name, l).await,
+            None => daemon.apply_rebuild_backend(&cfg, &env, &name).await,
+        };
+        if let Err(e) = applied {
+            return fail_msg(
+                peer,
+                "set_env",
+                &name,
+                &format!("saved, but not applied live (restart mwsqld): {e:#}"),
+            );
+        }
+    }
+    admin_event(peer, "set_env", &name, Decision::Allow, None).emit();
+    Response::Ok
 }
 
 async fn rm_env_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, name: String) -> Response {
@@ -813,6 +871,60 @@ mod tests {
             matches!(&resp, Response::Token(_)),
             "add_env failed: {resp:?}"
         );
+    }
+
+    /// `env set --listen-port` moves the env live without minting a token, and
+    /// a port that is taken changes nothing: neither the config nor the
+    /// listener.
+    #[tokio::test]
+    async fn set_env_moves_the_port_live_and_keeps_the_token() {
+        let (daemon, _tmp) = empty_daemon().await;
+        add_cred_and_env(&daemon, "c", "e").await;
+        let before = load_config(&daemon.state_dir, &daemon.ks).unwrap();
+        let auth = format!("{:?}", before.envs["e"].client_auth);
+
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::SetEnv {
+                name: "e".into(),
+                patch: mw_core::mutate::EnvPatch {
+                    listen_port: Some(taken_port),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert!(matches!(&resp, Response::Error(_)), "{resp:?}");
+        let cfg = load_config(&daemon.state_dir, &daemon.ks).unwrap();
+        assert_eq!(cfg.envs["e"].listen_port, before.envs["e"].listen_port);
+        drop(taken);
+
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_port = free.local_addr().unwrap().port();
+        drop(free);
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::SetEnv {
+                name: "e".into(),
+                patch: mw_core::mutate::EnvPatch {
+                    listen_port: Some(new_port),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        let cfg = load_config(&daemon.state_dir, &daemon.ks).unwrap();
+        assert_eq!(cfg.envs["e"].listen_port, new_port);
+        assert_eq!(format!("{:?}", cfg.envs["e"].client_auth), auth);
+        tokio::net::TcpStream::connect(("127.0.0.1", new_port))
+            .await
+            .expect("the env serves on its new port");
+        assert_eq!(daemon.env_count().await, 1);
     }
 
     #[tokio::test]
