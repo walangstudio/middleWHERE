@@ -249,8 +249,11 @@ async fn select_one_through_bastion() {
         .unwrap();
 }
 
+/// One env's failure never stops the others: an env behind an unreachable
+/// bastion still binds (its slot redials on the first connection), and an env
+/// whose port is taken is skipped while the rest serve.
 #[tokio::test]
-async fn bind_fails_when_bastion_unreachable() {
+async fn bastion_unreachable_at_start_still_binds_the_env() {
     let tmp = TempDir::new().unwrap();
     let mk = MasterKey::generate();
     let ks = KeystoreChoice::default_file(tmp.path());
@@ -298,6 +301,11 @@ async fn bind_fails_when_bastion_unreachable() {
             engine: mw_core::config::EngineKind::MySql,
         },
     );
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut blocked = envs["e"].clone();
+    blocked.bastion = None;
+    blocked.listen_port = taken.local_addr().unwrap().port();
+    envs.insert("blocked".to_string(), blocked);
     let cfg = Config {
         schema_version: CURRENT_SCHEMA_VERSION,
         bastions,
@@ -315,9 +323,14 @@ async fn bind_fails_when_bastion_unreachable() {
         false,
         ks,
     )
-    .await;
-    assert!(
-        res.is_err(),
-        "expected bind to fail when bastion unreachable"
+    .await
+    .expect("one env's failure must not fail the daemon");
+    assert_eq!(
+        res.env_count().await,
+        1,
+        "only the env with a free port serves"
     );
+    TcpStream::connect(("127.0.0.1", listen_port))
+        .await
+        .expect("the env behind the dead bastion is listening");
 }

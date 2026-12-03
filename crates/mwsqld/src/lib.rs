@@ -131,15 +131,28 @@ impl Daemon {
                 );
                 continue;
             }
-            refuse_pg_cleartext(env_name, env.engine, listen_host)?;
-            let runtime =
-                build_env_runtime(env_name, env, cfg, listen_host, &bastions, allow_tofu).await?;
-            let listener = TcpListener::bind(runtime.listen_addr)
-                .await
-                .with_context(|| format!("bind {} for env {}", runtime.listen_addr, env_name))?;
-            info!(env = env_name, addr = %listener.local_addr()?, "listening");
-            let handle = spawn_env(Arc::new(runtime), listener, &shutdown);
-            envs.lock().await.insert(env_name.clone(), handle);
+            // One env's failure (port taken, bad config) never stops the rest.
+            let bound = async {
+                refuse_pg_cleartext(env_name, env.engine, listen_host)?;
+                let runtime =
+                    build_env_runtime(env_name, env, cfg, listen_host, &bastions, allow_tofu)
+                        .await?;
+                let listener = TcpListener::bind(runtime.listen_addr)
+                    .await
+                    .with_context(|| {
+                        format!("bind {} for env {}", runtime.listen_addr, env_name)
+                    })?;
+                anyhow::Ok((runtime, listener))
+            }
+            .await;
+            match bound {
+                Ok((runtime, listener)) => {
+                    info!(env = env_name, addr = %listener.local_addr()?, "listening");
+                    let handle = spawn_env(Arc::new(runtime), listener, &shutdown);
+                    envs.lock().await.insert(env_name.clone(), handle);
+                }
+                Err(e) => error!(env = env_name, err = %format!("{e:#}"), "env not served"),
+            }
         }
 
         Ok(Self {
@@ -385,17 +398,27 @@ async fn establish_backend(
             .bastions
             .get(bastion_name)
             .ok_or_else(|| anyhow!("env {name} references unknown bastion {bastion_name}"))?;
-        let session = bastions
+        // Dial now to surface a problem early, but never fail the env on it:
+        // the slot redials on the first connection, so an env behind a bastion
+        // that is down still binds and heals when the bastion comes back.
+        let session = match bastions
             .get_or_open(bastion_name, bastion, allow_tofu)
             .await
-            .with_context(|| format!("opening bastion session {bastion_name} for env {name}"))?;
+        {
+            Ok(slot) => slot,
+            Err(e) => {
+                warn!(env = name, bastion = bastion_name, err = %format!("{e:#}"),
+                      "bastion unavailable; serving anyway, it redials on the first connection");
+                bastions.slot(bastion_name, bastion, allow_tofu).await
+            }
+        };
         let fwd = start_local_forward(session, opts.host.clone(), opts.port)
             .await
             .with_context(|| format!("start local forward for env {name}"))?;
         info!(env = name, bastion = bastion_name,
               backend = %format!("{}:{}", opts.host, opts.port),
               local = fwd.local_port,
-              "tunnel established");
+              "tunnel forward ready");
         opts.host = "127.0.0.1".to_string();
         opts.port = fwd.local_port;
         forwards.push(fwd);
@@ -495,6 +518,18 @@ async fn probe_one_env(cfg: &Config, name: &str, allow_tofu: bool) -> EnvProbeRe
     let bastions = BastionRegistry::new();
     let mut forwards: Vec<LocalForward> = Vec::new();
     let result: Result<()> = async {
+        // Dial the bastion first: establish_backend tolerates a dead one, a
+        // probe must report it.
+        if let Some(b) = &env.bastion {
+            let bastion = cfg
+                .bastions
+                .get(b)
+                .ok_or_else(|| anyhow!("env {name} references unknown bastion {b}"))?;
+            bastions
+                .get_or_open(b, bastion, allow_tofu)
+                .await
+                .with_context(|| format!("opening bastion session {b} for env {name}"))?;
+        }
         let (engine, backend) =
             establish_backend(name, env, cfg, &bastions, &mut forwards, allow_tofu).await?;
         engine

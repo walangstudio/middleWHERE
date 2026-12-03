@@ -201,6 +201,29 @@ async fn set_fingerprint_req(
         .filter(|(_, e)| e.bastion.as_deref() == Some(bastion.as_str()))
         .map(|(n, _)| n.clone())
         .collect();
+    // A rebuild no longer dials (an env behind a dead bastion still binds), so
+    // check the new pin here: a re-pin the bastion cannot satisfy stops its
+    // envs and says so, rather than leaving them up and refusing every client.
+    let mut live = Vec::new();
+    for env_name in &affected {
+        if daemon.has_env(env_name).await {
+            live.push(env_name.clone());
+        }
+    }
+    if let (false, Some(b)) = (live.is_empty(), cfg.bastions.get(&bastion)) {
+        if let Err(e) = daemon
+            .bastions
+            .get_or_open(&bastion, b, daemon.allow_tofu)
+            .await
+        {
+            let mut stopped = Vec::new();
+            for env_name in &live {
+                daemon.apply_rm_env(env_name).await;
+                stopped.push(format!("{env_name}: {e:#}"));
+            }
+            return stopped_after_failed_repin(peer, &bastion, &stopped);
+        }
+    }
     // Rebuild every affected env even if one fails: bailing early would leave
     // the rest still pinned to the old key with nothing to retry them.
     let mut stopped = Vec::new();

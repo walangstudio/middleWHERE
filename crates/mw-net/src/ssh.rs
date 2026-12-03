@@ -479,17 +479,23 @@ impl BastionRegistry {
         bastion: &Bastion,
         allow_tofu: bool,
     ) -> Result<Arc<BastionSlot>> {
-        let slot = self
-            .inner
-            .write()
-            .await
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(BastionSlot::new(bastion.clone(), allow_tofu)))
-            .clone();
+        let slot = self.slot(name, bastion, allow_tofu).await;
         match slot.session().await {
             Err(e) if !e.is::<BackingOff>() => Err(e),
             _ => Ok(slot),
         }
+    }
+
+    /// The bastion's slot without dialing: its first tunneled connection
+    /// dials. An env whose bastion is down still serves, and heals when the
+    /// bastion comes back.
+    pub async fn slot(&self, name: &str, bastion: &Bastion, allow_tofu: bool) -> Arc<BastionSlot> {
+        self.inner
+            .write()
+            .await
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(BastionSlot::new(bastion.clone(), allow_tofu)))
+            .clone()
     }
 
     /// Forget the slot for `name` so the next [`Self::get_or_open`] starts a
