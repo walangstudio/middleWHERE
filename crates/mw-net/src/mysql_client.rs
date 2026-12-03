@@ -171,6 +171,15 @@ impl BackendManager {
         Ok(())
     }
 
+    /// Stop the statement running on backend connection `id`, from a second
+    /// login: MySQL has no out-of-band cancel.
+    pub async fn kill_query(&self, id: u32) -> Result<(), BackendError> {
+        let mut side = Conn::new(self.opts.to_opts()).await?;
+        let killed = side.query_drop(format!("KILL QUERY {id}")).await;
+        let _ = side.disconnect().await;
+        Ok(killed?)
+    }
+
     async fn connect(&self) -> Result<Conn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
         pin_session(&mut conn).await?;

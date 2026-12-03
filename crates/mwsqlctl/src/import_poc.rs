@@ -311,7 +311,11 @@ pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportR
                     .and_then(|k| vars.get(&format!("{}_MAX_CONNECTIONS", k.to_uppercase())))
             })
             .and_then(|s| s.parse::<u32>().ok());
-        let mut pool = PoolSettings::default();
+        // The replaced proxy capped every statement at an hour.
+        let mut pool = PoolSettings {
+            query_timeout_secs: 3600,
+            ..PoolSettings::default()
+        };
         if let Some(m) = max_conn {
             pool.max_size = m;
         }

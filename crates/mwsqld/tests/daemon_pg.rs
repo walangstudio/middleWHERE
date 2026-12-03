@@ -398,3 +398,38 @@ async fn pg_ended_session_conn_is_reset_and_reused() {
     assert_eq!(got[4], "on", "standard_conforming_strings not pinned again");
     assert_eq!(described.unwrap(), 1, "describe after DISCARD ALL");
 }
+
+/// A statement past the env's query timeout is cancelled on the backend and
+/// the client gets 57014; the session stays usable.
+#[tokio::test]
+async fn pg_query_timeout_cancels_and_keeps_the_session() {
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let port = pick_free_port().await;
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |e| {
+        e.pool.query_timeout_secs = 1;
+    });
+    let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
+    let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
+        .await
+        .unwrap();
+    let (tx, rx) = broadcast::channel(1);
+    let h = tokio::spawn(std::sync::Arc::new(daemon).run(rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let c = pg_connect(port).await;
+    let started = std::time::Instant::now();
+    let err = c.simple_query("SELECT pg_sleep(5)").await.unwrap_err();
+    let elapsed = started.elapsed();
+    let code = err.as_db_error().map(|d| d.code().code().to_string());
+    let after = c.simple_query("SELECT 1").await.map(|_| ());
+    tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(code.as_deref(), Some("57014"));
+    after.expect("the session survives the timeout");
+}

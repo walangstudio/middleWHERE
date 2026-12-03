@@ -286,6 +286,7 @@ pub struct EnvPatch {
     pub listen_port: Option<u16>,
     pub max_pool: Option<u32>,
     pub idle_timeout_secs: Option<u32>,
+    pub query_timeout_secs: Option<u32>,
     pub database: Option<String>,
     pub backend_host: Option<String>,
     pub backend_port: Option<u16>,
@@ -298,6 +299,7 @@ impl EnvPatch {
         self.listen_port.is_none()
             && self.max_pool.is_none()
             && self.idle_timeout_secs.is_none()
+            && self.query_timeout_secs.is_none()
             && self.database.is_none()
             && self.backend_host.is_none()
             && self.backend_port.is_none()
@@ -342,6 +344,9 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     }
     if let Some(s) = patch.idle_timeout_secs {
         env.pool.idle_timeout_secs = s;
+    }
+    if let Some(s) = patch.query_timeout_secs {
+        env.pool.query_timeout_secs = s;
     }
     if let Some(d) = patch.database {
         env.default_database = Some(d);

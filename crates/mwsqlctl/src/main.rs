@@ -273,6 +273,10 @@ struct EnvSetArgs {
     /// Close a client session idle this long (0 = never).
     #[arg(long)]
     idle_timeout_secs: Option<u32>,
+    /// Cancel a statement still running after this long (0 = never). Each
+    /// MySQL cancel briefly uses one more backend login.
+    #[arg(long)]
+    query_timeout_secs: Option<u32>,
     #[arg(long)]
     database: Option<String>,
     #[arg(long)]
@@ -754,6 +758,7 @@ fn main() -> Result<()> {
                 listen_port: a.listen_port,
                 max_pool: a.max_pool,
                 idle_timeout_secs: a.idle_timeout_secs,
+                query_timeout_secs: a.query_timeout_secs,
                 database: a.database,
                 backend_host: a.backend_host,
                 backend_port: a.backend_port,

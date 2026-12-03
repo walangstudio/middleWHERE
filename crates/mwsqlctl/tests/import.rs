@@ -91,6 +91,7 @@ fn import_maps_poc_faithfully() {
     assert_eq!(loc.listen_port, 6033);
     assert_eq!(db1.listen_port, 6034);
     assert_eq!(db2.listen_port, 6035);
+    assert_eq!(loc.pool.query_timeout_secs, 3600, "the old proxy's cap");
 
     // Auto bastion-by-prefix for STAGE_DB*, explicit direct for LOCAL.
     assert_eq!(db1.bastion.as_deref(), Some("stage"));

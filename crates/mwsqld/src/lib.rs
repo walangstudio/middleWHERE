@@ -45,6 +45,8 @@ pub struct EnvRuntime {
     /// Close this env's backend connections after this much inactivity. Zero
     /// disables idle reaping for the env.
     pub idle_timeout: Duration,
+    /// Cancel a statement after this long. Zero disables it.
+    pub query_timeout: Duration,
     /// SSH tunnels this snapshot's pool dials through, tied to the SNAPSHOT's
     /// lifetime (not the [`EnvHandle`]). A rotate publishes a NEW runtime with
     /// NEW forwards; an in-flight session holding the OLD snapshot keeps the OLD
@@ -494,6 +496,7 @@ async fn build_env_runtime(
         client_auth: env.client_auth.clone(),
         listen_addr,
         idle_timeout: Duration::from_secs(env.pool.idle_timeout_secs as u64),
+        query_timeout: Duration::from_secs(env.pool.query_timeout_secs as u64),
         forwards: Arc::new(forwards),
     })
 }
@@ -711,7 +714,10 @@ async fn handle_one(
                     &session,
                     rt.backend.as_ref(),
                     &rt.policy,
-                    rt.idle_timeout,
+                    mw_net::idle::SessionLimits {
+                        idle: rt.idle_timeout,
+                        query: rt.query_timeout,
+                    },
                 )
                 .await?;
         }
@@ -748,6 +754,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
+            query_timeout: Duration::ZERO,
             forwards: Arc::new(Vec::new()),
         };
         let (tx, rx) = watch::channel(Arc::new(rt));
@@ -784,6 +791,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
+            query_timeout: Duration::ZERO,
             forwards,
         }
     }
@@ -906,6 +914,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout,
+            query_timeout: Duration::ZERO,
             forwards: Arc::new(Vec::new()),
         }
     }

@@ -315,6 +315,19 @@ change. A new port takes effect at once and ends that env's open sessions:
 mwsqlctl env set <staging-1> --listen-port 7433 --max-pool 4 --idle-timeout-secs 900
 ```
 
+`--query-timeout-secs N` cancels any statement still running after N seconds:
+MySQL clients get error 3024, Postgres clients SQLSTATE 57014, and the session
+stays open. MySQL has no out-of-band cancel, so each timeout opens one more
+backend login to send `KILL QUERY`; if the account has a connection cap, keep
+`--max-pool` at least one below it. A statement that still runs 5s after the
+cancel ends the session. Off (0) by default; `import` sets 3600, the old
+proxy's cap.
+
+A session that ends outside a transaction hands its backend connection back
+reset (`COM_RESET_CONNECTION` / the parts of `DISCARD ALL`), so the next
+session skips the connect and login. Idle pooled connections close after
+`--idle-timeout-secs`.
+
 Every env starts read-only. Allow writes at creation with
 `--policy read-write`, or flip it later:
 

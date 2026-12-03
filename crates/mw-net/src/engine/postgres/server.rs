@@ -19,7 +19,7 @@ use super::binary;
 use super::client::{PgManager, PgPool};
 use super::proto::{self, PgProtoError, Startup};
 use crate::engine::EngineError;
-use crate::idle::{next_wait, within_idle};
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
 use crate::session_conn::SessionConn;
 
 type PinnedConn<'a> = SessionConn<'a, PgManager>;
@@ -33,6 +33,7 @@ const SQLSTATE_PROTOCOL_VIOLATION: &str = "08P01";
 const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
 const SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
 const SQLSTATE_INVALID_BINARY_REPRESENTATION: &str = "22P03";
+const SQLSTATE_QUERY_CANCELED: &str = "57014";
 
 pub struct PgSession {
     pub user_seen: String,
@@ -884,8 +885,51 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(false);
         }
     };
-    let ran = run_query(client, sql).await;
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let cancel = client.cancel_token();
+    let ran = with_deadline(
+        run_query(client, sql),
+        backend.query_timeout,
+        &expired,
+        || async move {
+            // A CancelRequest uses no backend session slot.
+            match tokio::time::timeout(CANCEL_GRACE, cancel.cancel_query(tokio_postgres::NoTls))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(env = env_name, err = %e, "pg cancel failed"),
+                Err(_) => warn!(env = env_name, "pg cancel timed out"),
+            }
+        },
+    )
+    .await;
     backend.last_statement = std::time::Instant::now();
+    let timeout_reason = || format!("query timeout after {}s", backend.query_timeout.as_secs());
+    let Some(ran) = ran else {
+        let reason = format!("{}; still running on backend", timeout_reason());
+        warn!(env = env_name, "{reason}");
+        AuditEvent::new(
+            env_name,
+            client_user,
+            sql,
+            AuditDecision::Error,
+            Some(reason),
+            None,
+            started.elapsed(),
+        )
+        .emit();
+        let _ = proto::write_raw(
+            stream,
+            &proto::fatal_response(
+                SQLSTATE_QUERY_CANCELED,
+                "canceling statement due to query timeout",
+            ),
+        )
+        .await;
+        return Err(EngineError::Backend(
+            "query timeout: backend did not stop".into(),
+        ));
+    };
     // COMMIT of a failed transaction is a rollback; say so, as Postgres does.
     // The tag otherwise comes from the SQL text, which would claim "COMMIT".
     let committed_failed =
@@ -1005,6 +1049,8 @@ struct Pinned<'a> {
     txn: TxnState,
     /// When the backend last ran a statement; bounds idle-in-transaction.
     last_statement: std::time::Instant,
+    /// Cancel a statement after this long; zero never does.
+    query_timeout: Duration,
 }
 
 struct Prepared {
@@ -1074,12 +1120,13 @@ pub async fn serve(
     settings: &[(String, String)],
     pool: &PgPool,
     pol: &Policy,
-    idle_timeout: Duration,
+    limits: SessionLimits,
 ) -> Result<(), EngineError> {
     let mut backend = Pinned {
         conn: PinnedConn::new(pool),
         txn: TxnState::default(),
         last_statement: std::time::Instant::now(),
+        query_timeout: limits.query,
     };
     let result = session_loop(
         stream,
@@ -1087,7 +1134,7 @@ pub async fn serve(
         client_user,
         settings,
         pol,
-        idle_timeout,
+        limits.idle,
         &mut backend,
     )
     .await;

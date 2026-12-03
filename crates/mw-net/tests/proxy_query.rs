@@ -65,7 +65,7 @@ async fn proxy_select_one_through_real_backend() {
                     &session.client_username_seen,
                     &pool,
                     &pol,
-                    std::time::Duration::ZERO,
+                    mw_net::idle::SessionLimits::default(),
                     None,
                 )
                 .await;
@@ -122,6 +122,14 @@ async fn proxy_select_one_through_real_backend() {
 
 /// Proxy in front of MYSQL_TEST_URL with a backend pool of `max_pool`.
 async fn spawn_proxy(url: &str, max_pool: u32) -> std::net::SocketAddr {
+    spawn_proxy_with(url, max_pool, mw_net::idle::SessionLimits::default()).await
+}
+
+async fn spawn_proxy_with(
+    url: &str,
+    max_pool: u32,
+    limits: mw_net::idle::SessionLimits,
+) -> std::net::SocketAddr {
     let opts = mysql_async::Opts::from_url(url).expect("valid MYSQL_TEST_URL");
     let pool = build_pool(
         BackendOpts {
@@ -155,7 +163,7 @@ async fn spawn_proxy(url: &str, max_pool: u32) -> std::net::SocketAddr {
                         allow_ddl: true,
                         allow_admin: false,
                     },
-                    std::time::Duration::ZERO,
+                    limits,
                     s.database.as_deref(),
                 )
                 .await;
@@ -348,6 +356,47 @@ async fn ended_session_conn_is_reset_and_reused() {
         .unwrap()
         .unwrap();
     assert_eq!(n, 0, "the uncommitted write was rolled back");
+}
+
+/// A statement past the env's query timeout is killed on the backend and the
+/// client gets 3024; the session stays usable.
+#[tokio::test]
+async fn query_timeout_kills_the_statement_and_keeps_the_session() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let limits = mw_net::idle::SessionLimits {
+        query: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let addr = spawn_proxy_with(&url, 2, limits).await;
+    let mut c = client(addr).await;
+    let started = std::time::Instant::now();
+    let err = c.query_drop("SELECT SLEEP(5)").await.unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 3024),
+        e => panic!("expected 3024, got {e}"),
+    }
+    let v: i64 = c.query_first("SELECT 1").await.unwrap().unwrap();
+    assert_eq!(v, 1, "the session survives the timeout");
+
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    let running: i64 = admin
+        .query_first(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST              WHERE INFO LIKE 'SELECT SLEEP(5)%'",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(running, 0, "the backend still runs the statement");
 }
 
 /// A backend configured with lexer-changing sql_mode flags must still lex like

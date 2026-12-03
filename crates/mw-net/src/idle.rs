@@ -1,11 +1,10 @@
 //! Idle timeouts, for both halves of a backend connection's life.
 //!
 //! A client session pins its backend connection (see `session_conn`) and is
-//! closed by [`within_idle`] when it sends nothing for the idle timeout; that
-//! closes the connection too. Pinned connections never return to the pool.
+//! closed by [`within_idle`] when it sends nothing for the idle timeout.
 //!
-//! The pool itself still holds connections that no client used: the ones the
-//! env probe (`env test`, the wizard's check) opens and drops. The daemon
+//! The pool holds the connections no session is using: reset ones that
+//! finished sessions returned, and the ones the env probe opens. The daemon
 //! sweeps each env's pool and closes those once idle past the timeout.
 //! `Pool::retain` only inspects connections sitting in the pool, so active
 //! proxying is never interrupted.
@@ -18,6 +17,45 @@ use std::time::Duration;
 /// forever; the idle timeout only covers reads.
 // ponytail: fixed bound per frame, make it configurable if slow links need more.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A session's time limits; zero disables each.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionLimits {
+    /// Close the session after this long without a command.
+    pub idle: Duration,
+    /// Cancel a statement on the backend after this long.
+    pub query: Duration,
+}
+
+/// How long a statement may keep running after its cancel was sent.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// Run a backend statement under `limit`. On expiry, set `expired`, run
+/// `cancel`, then keep polling the SAME future for [`CANCEL_GRACE`]: dropping
+/// it mid-exchange would leave the backend connection unusable. `None` means
+/// the statement was still running after that.
+pub async fn with_deadline<F, C>(
+    fut: F,
+    limit: Duration,
+    expired: &std::sync::atomic::AtomicBool,
+    cancel: impl FnOnce() -> C,
+) -> Option<F::Output>
+where
+    F: Future,
+    C: Future<Output = ()>,
+{
+    let mut fut = std::pin::pin!(fut);
+    if limit.is_zero() {
+        return Some(fut.await);
+    }
+    tokio::select! {
+        out = &mut fut => return Some(out),
+        _ = tokio::time::sleep(limit) => {}
+    }
+    expired.store(true, std::sync::atomic::Ordering::Relaxed);
+    cancel().await;
+    tokio::time::timeout(CANCEL_GRACE, fut).await.ok()
+}
 
 /// Run a client write under [`WRITE_TIMEOUT`].
 pub async fn bounded_write<F: Future<Output = std::io::Result<()>>>(
@@ -71,6 +109,36 @@ pub fn next_wait(idle: Duration, in_txn: bool, last_statement: std::time::Instan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The future is polled to completion after the cancel, not dropped.
+    #[tokio::test(start_paused = true)]
+    async fn deadline_cancels_then_keeps_polling() {
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            7
+        };
+        let out = with_deadline(slow, Duration::from_secs(1), &expired, || async {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed)
+        })
+        .await;
+        assert_eq!(out, Some(7));
+        assert!(
+            expired.load(std::sync::atomic::Ordering::Relaxed)
+                && cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        let stuck = std::future::pending::<()>();
+        let out = with_deadline(stuck, Duration::from_secs(1), &expired, || async {}).await;
+        assert!(out.is_none(), "still running after the grace");
+
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        let out = with_deadline(async { 1 }, Duration::ZERO, &expired, || async {}).await;
+        assert_eq!(out, Some(1));
+        assert!(!expired.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
     /// A client that never drains its socket can't hold the session forever.
     #[tokio::test(start_paused = true)]

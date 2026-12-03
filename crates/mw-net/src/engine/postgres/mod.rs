@@ -5,8 +5,6 @@ mod client;
 mod proto;
 mod server;
 
-use std::time::Duration;
-
 use tokio::net::TcpStream;
 
 use mw_core::config::{ClientAuth, EngineKind, Policy};
@@ -103,7 +101,7 @@ impl Engine for PgEngine {
         session: &Session,
         backend: &dyn Backend,
         policy: &Policy,
-        idle_timeout: Duration,
+        limits: crate::idle::SessionLimits,
     ) -> Result<(), EngineError> {
         let be = backend
             .as_any()
@@ -116,7 +114,7 @@ impl Engine for PgEngine {
             &session.settings,
             &be.0,
             policy,
-            idle_timeout,
+            limits,
         )
         .await
     }
