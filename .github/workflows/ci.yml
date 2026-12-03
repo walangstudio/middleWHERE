@@ -85,4 +85,6 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q && sudo apt-get install -yq gnome-keyring dbus
-          dbus-run-session -- sh -c 'printf "" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo test --workspace --locked --target ${{ matrix.target }}'
+          # --daemonize and a non-empty password: otherwise no login keyring is
+          # created and the daemon asks a GUI prompter (verified in a container).
+          dbus-run-session -- sh -c 'eval "$(printf ci | gnome-keyring-daemon --daemonize --unlock --components=secrets)" && cargo test --workspace --locked --target ${{ matrix.target }}'
