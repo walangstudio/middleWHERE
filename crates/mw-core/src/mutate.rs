@@ -78,43 +78,89 @@ pub fn paste_safe<'a>(s: &'a str, placeholder: &'a str) -> &'a str {
     }
 }
 
+impl From<BastionAuthInput> for BastionAuth {
+    fn from(a: BastionAuthInput) -> Self {
+        match a {
+            BastionAuthInput::Password(p) => BastionAuth::Password { password: p },
+            BastionAuthInput::Key { pem, passphrase } => BastionAuth::Key {
+                private_key_pem: pem,
+                passphrase,
+            },
+        }
+    }
+}
+
 pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
     check_name("bastion", args.name)?;
     if cfg.bastions.contains_key(args.name) {
         bail!("bastion {:?} already exists", args.name);
     }
-    let auth = match args.auth {
-        BastionAuthInput::Password(p) => BastionAuth::Password { password: p },
-        BastionAuthInput::Key { pem, passphrase } => BastionAuth::Key {
-            private_key_pem: pem,
-            passphrase,
-        },
-    };
+    check_not_blank("--host", Some(args.host))?;
+    check_not_blank("--ssh-user", Some(args.ssh_user))?;
     cfg.bastions.insert(
         args.name.to_string(),
         Bastion {
             host: args.host.to_string(),
             port: args.port,
             ssh_user: args.ssh_user.to_string(),
-            auth,
+            auth: args.auth.into(),
             pinned_host_keys: args.fingerprints,
         },
     );
     Ok(())
 }
 
-/// Replace a bastion's pinned host keys with a single fingerprint. Used to pin
-/// an unpinned bastion in place, without re-entering its secret.
-pub fn set_fingerprint(
+fn bastion_mut<'a>(cfg: &'a mut Config, name: &str) -> Result<&'a mut Bastion> {
+    cfg.bastions
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("bastion {name:?} not found"))
+}
+
+/// Replace a bastion's pinned host keys, one per host-key algorithm, without
+/// re-entering its secret.
+pub fn set_fingerprints(
     cfg: &mut Config,
     name: &str,
-    fingerprint: HostKeyFingerprint,
+    fingerprints: Vec<HostKeyFingerprint>,
 ) -> Result<()> {
-    let b = cfg
-        .bastions
-        .get_mut(name)
-        .ok_or_else(|| anyhow!("bastion {name:?} not found"))?;
-    b.pinned_host_keys = vec![fingerprint];
+    if fingerprints.is_empty() {
+        bail!("pin at least one host key");
+    }
+    bastion_mut(cfg, name)?.pinned_host_keys = fingerprints;
+    Ok(())
+}
+
+/// Settings `bastion set` changes; `None` keeps the current value. Pins and
+/// the secret have their own commands.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BastionPatch {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub ssh_user: Option<String>,
+}
+
+pub fn set_bastion(cfg: &mut Config, name: &str, patch: BastionPatch) -> Result<()> {
+    if patch.host.is_none() && patch.port.is_none() && patch.ssh_user.is_none() {
+        bail!("nothing to change: pass at least one setting");
+    }
+    check_not_blank("--host", patch.host.as_deref())?;
+    check_not_blank("--ssh-user", patch.ssh_user.as_deref())?;
+    let b = bastion_mut(cfg, name)?;
+    if let Some(h) = patch.host {
+        b.host = h;
+    }
+    if let Some(p) = patch.port {
+        b.port = p;
+    }
+    if let Some(u) = patch.ssh_user {
+        b.ssh_user = u;
+    }
+    Ok(())
+}
+
+/// Replace a bastion's SSH secret (password, or key and passphrase).
+pub fn rotate_bastion(cfg: &mut Config, name: &str, auth: BastionAuthInput) -> Result<()> {
+    bastion_mut(cfg, name)?.auth = auth.into();
     Ok(())
 }
 
@@ -159,6 +205,15 @@ pub fn add_cred(
             backend_password: password,
         },
     );
+    Ok(())
+}
+
+pub fn set_cred_user(cfg: &mut Config, name: &str, backend_user: &str) -> Result<()> {
+    check_not_blank("--db-user", Some(backend_user))?;
+    cfg.credentials
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("credential {name:?} not found"))?
+        .backend_user = backend_user.to_string();
     Ok(())
 }
 
@@ -295,6 +350,10 @@ pub struct EnvPatch {
     pub backend_port: Option<u16>,
     pub credential: Option<String>,
     pub bastion: Option<String>,
+    /// Connect directly, without a bastion.
+    pub clear_bastion: bool,
+    /// No default database: the client picks one.
+    pub clear_database: bool,
 }
 
 impl EnvPatch {
@@ -308,16 +367,19 @@ impl EnvPatch {
             && self.backend_port.is_none()
             && self.credential.is_none()
             && self.bastion.is_none()
+            && !self.clear_bastion
+            && !self.clear_database
     }
 }
 
-/// An empty database or host is stored, then fails much later (a MySQL
-/// connection with an empty default database is never reused).
+/// An empty or padded database, host or user is stored, then fails much
+/// later (a MySQL connection with an empty default database is never reused).
 fn check_not_blank(flag: &str, v: Option<&str>) -> Result<()> {
-    if v.is_some_and(|v| v.trim().is_empty()) {
-        bail!("{flag} cannot be empty");
+    match v {
+        Some(v) if v.trim().is_empty() => bail!("{flag} cannot be empty"),
+        Some(v) if v.trim() != v => bail!("{flag} cannot start or end with whitespace"),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// A pool of 0 would leave every session waiting for a connection.
@@ -338,6 +400,12 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     }
     check_not_blank("--database", patch.database.as_deref())?;
     check_not_blank("--backend-host", patch.backend_host.as_deref())?;
+    if patch.clear_bastion && patch.bastion.is_some() {
+        bail!("pass a bastion or clear it, not both");
+    }
+    if patch.clear_database && patch.database.is_some() {
+        bail!("pass a database or clear it, not both");
+    }
     if let Some(c) = &patch.credential {
         if !cfg.credentials.contains_key(c) {
             bail!("credential {c:?} not found");
@@ -387,6 +455,12 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     }
     if let Some(b) = patch.bastion {
         env.bastion = Some(b);
+    }
+    if patch.clear_bastion {
+        env.bastion = None;
+    }
+    if patch.clear_database {
+        env.default_database = None;
     }
     Ok(())
 }
@@ -448,6 +522,62 @@ fn pick_free_port(cfg: &Config) -> Option<u16> {
 pub enum PolicyTarget {
     ReadOnly,
     ReadWrite,
+    Custom {
+        allow_dml: bool,
+        allow_ddl: bool,
+        allow_admin: bool,
+    },
+}
+
+impl PolicyTarget {
+    /// Any posture that lets clients write needs the caller's confirmation.
+    pub fn allows_writes(self) -> bool {
+        match self {
+            PolicyTarget::ReadOnly => false,
+            PolicyTarget::ReadWrite => true,
+            PolicyTarget::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            } => allow_dml || allow_ddl || allow_admin,
+        }
+    }
+}
+
+impl From<PolicyTarget> for Policy {
+    fn from(t: PolicyTarget) -> Self {
+        match t {
+            PolicyTarget::ReadOnly => Policy::ReadOnly,
+            PolicyTarget::ReadWrite => Policy::ReadWrite,
+            PolicyTarget::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            } => Policy::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            },
+        }
+    }
+}
+
+impl From<&Policy> for PolicyTarget {
+    fn from(p: &Policy) -> Self {
+        match *p {
+            Policy::ReadOnly => PolicyTarget::ReadOnly,
+            Policy::ReadWrite => PolicyTarget::ReadWrite,
+            Policy::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            } => PolicyTarget::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            },
+        }
+    }
 }
 
 pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Result<()> {
@@ -455,10 +585,7 @@ pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Res
         .envs
         .get_mut(env_name)
         .ok_or_else(|| anyhow!("env {:?} not found", env_name))?;
-    env.policy = match target {
-        PolicyTarget::ReadOnly => Policy::ReadOnly,
-        PolicyTarget::ReadWrite => Policy::ReadWrite,
-    };
+    env.policy = target.into();
     Ok(())
 }
 
@@ -660,6 +787,21 @@ mod tests {
                 },
                 "cannot be empty",
             ),
+            (
+                EnvPatch {
+                    backend_host: Some(" db".into()),
+                    ..Default::default()
+                },
+                "whitespace",
+            ),
+            (
+                EnvPatch {
+                    bastion: Some("b".into()),
+                    clear_bastion: true,
+                    ..Default::default()
+                },
+                "not both",
+            ),
         ] {
             let err = set_env(&mut cfg, "e", patch).unwrap_err().to_string();
             assert!(err.contains(why), "{err}");
@@ -668,6 +810,13 @@ mod tests {
             cfg.envs["e"].listen_port, 7000,
             "a refused patch changes nothing"
         );
+        cfg.envs.get_mut("e").unwrap().default_database = Some("d".into());
+        let clear = EnvPatch {
+            clear_database: true,
+            ..Default::default()
+        };
+        set_env(&mut cfg, "e", clear).unwrap();
+        assert_eq!(cfg.envs["e"].default_database, None);
     }
 
     #[test]
@@ -843,16 +992,36 @@ mod tests {
         .to_string()
         .contains("already exists"));
 
-        set_fingerprint(
+        let fp = |b: &str| HostKeyFingerprint {
+            algo: "ssh-ed25519".into(),
+            sha256_b64: b.into(),
+        };
+        set_fingerprints(&mut cfg, "b", vec![fp("AAAA"), fp("BBBB")]).unwrap();
+        assert_eq!(cfg.bastions["b"].pinned_host_keys.len(), 2);
+        assert!(set_fingerprints(&mut cfg, "b", Vec::new()).is_err());
+
+        set_bastion(
             &mut cfg,
             "b",
-            HostKeyFingerprint {
-                algo: "ssh-ed25519".into(),
-                sha256_b64: "AAAA".into(),
+            BastionPatch {
+                host: Some("h2".into()),
+                ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(cfg.bastions["b"].pinned_host_keys.len(), 1);
+        assert_eq!(cfg.bastions["b"].host, "h2");
+        assert_eq!(cfg.bastions["b"].ssh_user, "u", "unset fields kept");
+        assert!(set_bastion(&mut cfg, "b", BastionPatch::default()).is_err());
+        rotate_bastion(
+            &mut cfg,
+            "b",
+            BastionAuthInput::Key {
+                pem: SecretBytes::new(b"k".to_vec()),
+                passphrase: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(cfg.bastions["b"].auth, BastionAuth::Key { .. }));
 
         let mut a = env_args("e", "c");
         a.bastion = Some("b");

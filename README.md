@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-381%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-391%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.5.0; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.0; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.5.0'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.0'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -340,13 +340,30 @@ mwsqlctl policy <env> --read-write --i-know-what-im-doing
 List what is configured. Secrets are never printed:
 
 ```sh
-mwsqlctl env list        # name, backend, engine, policy, bastion, credential, port
+mwsqlctl env list        # every setting: backend, engine, policy, database, bastion,
+                         # credential, port, pool, idle and query timeouts
 mwsqlctl cred list       # name and backend username only
-mwsqlctl bastion list    # name, ssh endpoint, auth kind, number of pinned keys
+mwsqlctl bastion list    # name, ssh endpoint, auth kind, pinned host keys
+```
+
+The output is one tab-separated line per item, the same with or without the
+service.
+
+Change things in place. Each takes effect on the running service at once:
+
+```sh
+mwsqlctl env set <env> --max-pool 32 --query-timeout-secs 60
+mwsqlctl env set <env> --no-bastion        # connect directly; --no-database too
+mwsqlctl bastion set <bastion> --host jump2.example.com --port 2222
+mwsqlctl bastion rotate <bastion>          # new password; --key-file to use a key
+mwsqlctl cred set <credential> --db-user app_ro
+mwsqlctl cred rotate <credential>          # new backend password
+mwsqlctl policy <env> --custom dml --i-know-what-im-doing   # dml, ddl, admin or none
 ```
 
 Remove things. A bastion or credential still referenced by an environment is
-refused, so remove the environment first:
+refused, so remove the environment first. `env rm` asks first; pass `--yes`
+in a script:
 
 ```sh
 mwsqlctl env rm <env>
@@ -392,6 +409,59 @@ next free one, and import prints the ports it used. Import refuses to
 overwrite: a name that already exists is an error, so clear the target first
 or rename.
 
+### Keeping the config in a file
+
+`export` writes the whole config as TOML, and `apply` makes a deployment
+match such a file. The file holds no secret: each password or key names an
+environment variable or a file that `apply` reads, and client tokens are
+never in it.
+
+```sh
+mwsqlctl export -o middlewhere.toml
+```
+
+```toml
+[bastions.jump]
+host = "jump.example.com"
+port = 22
+ssh_user = "tunnel"
+fingerprints = ["ssh-ed25519:AAAA..."]
+password = { env = "MW_BASTION_JUMP_PASSWORD" }   # or key = { file = "/path/to/key" }
+
+[credentials.app]
+db_user = "app"
+password = { file = "/run/secrets/app_db" }         # or { env = "..." }
+
+[envs.staging]
+engine = "postgres"
+backend_host = "db.internal"
+database = "app"
+credential = "app"
+bastion = "jump"
+policy = "read-only"     # "read-write", or { allow_dml = true, allow_ddl = false, allow_admin = false }
+listen_port = 6433
+query_timeout_secs = 60
+```
+
+```sh
+mwsqlctl apply -f middlewhere.toml --dry-run   # show the changes, read no secret
+mwsqlctl apply -f middlewhere.toml             # make them
+mwsqlctl grant staging                         # tokens are handed out separately
+```
+
+`apply` adds what is missing and changes what differs; it never removes
+anything, and it lists what is configured but not in the file. A setting left
+out of an env means its default (`listen_port` left out keeps the current
+port). Secrets are read only for new bastions and credentials, all before the
+first change; change an existing one with `bastion rotate` or `cred rotate`.
+An unset variable is prompted for on a terminal, and stops `apply` without
+one. A password typed into the file is refused. A policy that lets clients
+write needs `--i-know-what-im-doing`, and changing a pinned host key needs
+`--replace-host-keys`. If a change fails midway, fix the cause and run
+`apply` again: it picks up where it stopped.
+
+Hosts and users are still topology. Keep the file private.
+
 ### Scripting credential setup
 
 Interactive prompts are right for humans. For CI, pass `--password-stdin` and
@@ -427,7 +497,11 @@ mwsqlctl grant <staging-1>
 ```
 
 This prints the token once, plus the exact fields for a GUI client and a
-paste-ready connection URL.
+paste-ready connection URL. `grant` asks before the old token dies; pass
+`--yes` in a script. When stderr is not a terminal, as in CI, the banner
+leaves the token out and only stdout carries it. `--token-file <path>` writes
+it to a file instead (owner-only on Linux and macOS), so it reaches no log
+(`env add` and `env rotate-token` take it too).
 
 ### Running queries
 

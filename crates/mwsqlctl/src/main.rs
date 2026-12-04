@@ -8,9 +8,11 @@ use mw_core::control::{CredInputDto, NewEnvOutputDto, Request, Response};
 use mw_core::secret::SecretStr;
 use mw_core::state::{default_state_dir, env_flag, resolve_cli_target};
 
+use mwsqlctl::backend::Backend;
 use mwsqlctl::installer::InstallParams;
 use mwsqlctl::ops::{self, Target};
-use mwsqlctl::{audit_tail, bastion, control_client, cred, envs, init, policy, uninstall, wizard};
+use mwsqlctl::TokenSink;
+use mwsqlctl::{audit_tail, bastion, control_client, cred, envs, init, uninstall, wizard};
 
 #[derive(Parser)]
 #[command(name = "mwsqlctl", version, about = "middleWHERE admin CLI")]
@@ -84,6 +86,13 @@ enum Cmd {
     /// Show what the running mwsqld is serving: each env's listener, backend
     /// connections, bastion state, and last backend error.
     Status,
+    /// Write the config as a TOML file with no secret in it: each password or
+    /// key names a variable to set before `apply`. Tokens are never included.
+    Export(ExportArgs),
+    /// Make the config match a file from `export`: add what is missing and
+    /// change what differs. Never removes anything. Reads each new secret from
+    /// the variable or file the file names.
+    Apply(ApplyArgs),
     /// Configure connections (bastions, credentials, envs) on an
     /// already-installed deployment. Run `init` first. Service mode talks to the
     /// running service over its control channel (no elevation, changes applied
@@ -142,6 +151,52 @@ struct GrantArgs {
     /// boundary the client does itself via `mwsql login`).
     #[arg(long)]
     to: Option<String>,
+    #[command(flatten)]
+    token: TokenArgs,
+    /// Don't ask before the current token stops working.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct TokenArgs {
+    /// Write the new token to this file (owner-only on unix) instead of stdout,
+    /// and keep it out of the banner. For CI, where stdout is the job log.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+}
+
+impl TokenArgs {
+    /// Opened before the token is minted, so a bad path costs nothing.
+    fn sink(&self) -> Result<TokenSink> {
+        match &self.token_file {
+            Some(p) => mwsqlctl::open_token_file(p),
+            None => Ok(TokenSink::Stdout),
+        }
+    }
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    /// Write to this file instead of stdout.
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ApplyArgs {
+    /// The file to apply, as `export` writes it.
+    #[arg(long, short = 'f')]
+    file: PathBuf,
+    /// Show the changes and stop. Reads no secret.
+    #[arg(long)]
+    dry_run: bool,
+    /// Allow a policy that lets clients write.
+    #[arg(long)]
+    i_know_what_im_doing: bool,
+    /// Allow replacing a bastion's pinned host keys.
+    #[arg(long)]
+    replace_host_keys: bool,
 }
 
 #[derive(Args)]
@@ -169,17 +224,38 @@ enum BastionCmd {
     Pin {
         name: String,
         /// `<algo>:<sha256_b64>`, or `SHA256:<b64>` as `ssh-keygen -l` prints it.
-        #[arg(long, required_unless_present = "trust_host_key")]
-        fingerprint: Option<String>,
+        /// Repeat for each key the bastion presents (one per algorithm).
+        #[arg(long = "fingerprint", required_unless_present = "trust_host_key")]
+        fingerprints: Vec<String>,
         /// Fetch the server's current host key and pin it (trust on first use).
         /// Check the printed fingerprint against the server's own.
-        #[arg(long, conflicts_with = "fingerprint")]
+        #[arg(long, conflicts_with = "fingerprints")]
         trust_host_key: bool,
         /// Replace a key that is already pinned. A changed host key means the
         /// server was rebuilt, or someone is intercepting the connection:
         /// confirm the new fingerprint with the server's owner first.
         #[arg(long)]
         replace: bool,
+    },
+    /// Change a bastion's address or SSH user. Its envs reconnect.
+    Set {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        ssh_user: Option<String>,
+    },
+    /// Replace a bastion's password, or switch it to a key with --key-file.
+    Rotate {
+        name: String,
+        /// Read the password (or, with --key-file, the key's passphrase) from
+        /// stdin, one line. Otherwise prompt interactively.
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
     },
     Rm {
         name: String,
@@ -232,6 +308,12 @@ enum CredCmd {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Change the backend user a credential logs in as. Its envs reconnect.
+    Set {
+        name: String,
+        #[arg(long = "db-user")]
+        db_user: String,
+    },
     Rm {
         name: String,
     },
@@ -243,12 +325,20 @@ enum EnvCmd {
     Add(EnvAddArgs),
     Rm {
         name: String,
+        /// Don't ask before the env's clients lose access.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Change an env's settings, keeping its token. Only the flags given
     /// change. A new --listen-port ends the env's open client sessions.
     Set(EnvSetArgs),
     RotateToken {
         name: String,
+        #[command(flatten)]
+        token: TokenArgs,
+        /// Don't ask before the current token stops working.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     List,
     /// Probe an env's live connectivity (bastion + backend connect/auth) and
@@ -279,6 +369,9 @@ struct EnvSetArgs {
     query_timeout_secs: Option<u32>,
     #[arg(long)]
     database: Option<String>,
+    /// Drop the default database: the client picks one.
+    #[arg(long, conflicts_with = "database")]
+    no_database: bool,
     #[arg(long)]
     backend_host: Option<String>,
     #[arg(long)]
@@ -287,6 +380,9 @@ struct EnvSetArgs {
     credential: Option<String>,
     #[arg(long)]
     bastion: Option<String>,
+    /// Connect directly, without a bastion.
+    #[arg(long, conflicts_with = "bastion")]
+    no_bastion: bool,
 }
 
 #[derive(Args)]
@@ -327,6 +423,8 @@ struct EnvAddArgs {
     /// new connection and exits non-zero if it can't reach the backend.
     #[arg(long)]
     no_validate: bool,
+    #[command(flatten)]
+    token: TokenArgs,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -368,6 +466,10 @@ struct PolicyArgs {
     read_only: bool,
     #[arg(long, group = "target")]
     read_write: bool,
+    /// Allow only these statement classes, comma-separated from dml, ddl and
+    /// admin (`none` allows reads only).
+    #[arg(long, group = "target", value_name = "LIST")]
+    custom: Option<String>,
     #[arg(long)]
     i_know_what_im_doing: bool,
 }
@@ -499,6 +601,11 @@ fn main() -> Result<()> {
         );
     }
     let t = Target::new(&state_dir, &ks);
+    let backend = if use_channel {
+        Backend::Channel(&state_dir)
+    } else {
+        Backend::Direct(t)
+    };
     // A daemon reads its config once at start, so a direct edit is invisible
     // to one already running.
     let mut restart_hint = !use_channel && cmd_is_mutation(&cli.cmd);
@@ -534,7 +641,7 @@ fn main() -> Result<()> {
         }
         Cmd::Bastion(BastionCmd::Pin {
             name,
-            fingerprint,
+            fingerprints,
             trust_host_key,
             replace,
         }) => {
@@ -551,13 +658,12 @@ fn main() -> Result<()> {
                     .map(|b| (b.host, b.port, b.pinned_fingerprints))
             }
             .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
-            let fp = match fingerprint {
-                Some(fp) => ops::parse_fingerprint(&fp)?,
-                None => {
-                    debug_assert!(trust_host_key);
-                    trusted_host_key(&host, port)?
-                }
+            let fps = if trust_host_key {
+                vec![trusted_host_key(&host, port)?]
+            } else {
+                ops::parse_fingerprints(&fingerprints)?
             };
+            let fp = &fps[0];
             if pinned > 0 && !replace {
                 bail!(
                     "bastion {name:?} already has a pinned host key. A changed key means \
@@ -569,18 +675,39 @@ fn main() -> Result<()> {
                     name = mw_core::mutate::paste_safe(&name, "<bastion>"),
                 );
             }
-            if use_channel {
-                expect_ok(
-                    &state_dir,
-                    Request::SetFingerprint {
-                        bastion: name.clone(),
-                        fingerprint: fp,
-                    },
-                )?;
-            } else {
-                bastion::set_fingerprint(&state_dir, &ks, &name, fp)?;
-            }
+            backend.set_fingerprints(&name, fps)?;
             eprintln!("bastion {name:?} host key pinned");
+        }
+        Cmd::Bastion(BastionCmd::Set {
+            name,
+            host,
+            port,
+            ssh_user,
+        }) => {
+            let patch = mw_core::mutate::BastionPatch {
+                host,
+                port,
+                ssh_user,
+            };
+            backend.set_bastion(&name, patch)?;
+            eprintln!("bastion {name:?} updated");
+        }
+        Cmd::Bastion(BastionCmd::Rotate {
+            name,
+            password_stdin,
+            key_file,
+        }) => {
+            let input = ops::BastionInput {
+                name: name.clone(),
+                host: String::new(),
+                port: 0,
+                ssh_user: String::new(),
+                key_file,
+                password_stdin,
+                fingerprints: Vec::new(),
+            };
+            backend.rotate_bastion(&name, ops::resolve_bastion_auth(&input)?)?;
+            eprintln!("bastion {name:?} secret replaced");
         }
         Cmd::Bastion(BastionCmd::Rm { name }) => {
             if use_channel {
@@ -590,25 +717,7 @@ fn main() -> Result<()> {
             }
             eprintln!("bastion {:?} removed", name);
         }
-        Cmd::Bastion(BastionCmd::List) => {
-            if use_channel {
-                for row in control_client::rows(&state_dir, &Request::ListBastions)? {
-                    println!("{row}");
-                }
-            } else {
-                for row in bastion::list(&state_dir, &ks)? {
-                    println!(
-                        "{}\t{}:{}\tuser={}\tauth={}\tfingerprints={}",
-                        row.name,
-                        row.host,
-                        row.port,
-                        row.ssh_user,
-                        row.auth_kind,
-                        row.pinned_fingerprints
-                    );
-                }
-            }
-        }
+        Cmd::Bastion(BastionCmd::List) => print_rows(&backend, 0)?,
         Cmd::Cred(CredCmd::Add {
             name,
             db_user,
@@ -647,6 +756,10 @@ fn main() -> Result<()> {
             }
             eprintln!("credential {name:?} rotated");
         }
+        Cmd::Cred(CredCmd::Set { name, db_user }) => {
+            backend.set_cred_user(&name, &db_user)?;
+            eprintln!("credential {name:?} now logs in as {db_user:?}");
+        }
         Cmd::Cred(CredCmd::Rm { name }) => {
             if use_channel {
                 expect_ok(&state_dir, Request::RmCred { name: name.clone() })?;
@@ -655,20 +768,11 @@ fn main() -> Result<()> {
             }
             eprintln!("credential {:?} removed", name);
         }
-        Cmd::Cred(CredCmd::List) => {
-            if use_channel {
-                for row in control_client::rows(&state_dir, &Request::ListCreds)? {
-                    println!("{row}");
-                }
-            } else {
-                for row in cred::list(&state_dir, &ks)? {
-                    println!("{}\tuser={}", row.name, row.backend_user);
-                }
-            }
-        }
+        Cmd::Cred(CredCmd::List) => print_rows(&backend, 1)?,
         Cmd::Env(EnvCmd::Add(a)) => {
             let name = a.name.clone();
             let no_validate = a.no_validate;
+            let sink = a.token.sink()?;
             // `--url` carries the login too, so it creates the credential first
             // and the env then names it. Without it the caller supplied the
             // pieces (and an existing --credential) the long way.
@@ -746,7 +850,7 @@ fn main() -> Result<()> {
             // The token is one-time — always print it, even if validation then
             // fails (the env is kept; the operator fixes and re-tests). A
             // persisted-but-not-live note (online apply failure) is surfaced too.
-            mwsqlctl::render_new_env(&name, &out, true);
+            mwsqlctl::render_new_env(&name, &out, sink)?;
             if !no_validate {
                 // Validation may fail after the env is persisted: hint first.
                 if std::mem::take(&mut restart_hint) {
@@ -767,21 +871,17 @@ fn main() -> Result<()> {
                 backend_port: a.backend_port,
                 credential: a.credential,
                 bastion: a.bastion,
+                clear_bastion: a.no_bastion,
+                clear_database: a.no_database,
             };
-            if use_channel {
-                expect_ok(
-                    &state_dir,
-                    Request::SetEnv {
-                        name: name.clone(),
-                        patch,
-                    },
-                )?;
-            } else {
-                envs::set(&state_dir, &ks, &name, patch)?;
-            }
+            backend.set_env(&name, patch)?;
             eprintln!("env {name:?} updated; its token is unchanged");
         }
-        Cmd::Env(EnvCmd::Rm { name }) => {
+        Cmd::Env(EnvCmd::Rm { name, yes }) => {
+            confirm(
+                yes,
+                &format!("Remove env {name:?}? Its clients lose access"),
+            )?;
             if use_channel {
                 expect_ok(&state_dir, Request::RmEnv { name: name.clone() })?;
             } else {
@@ -789,7 +889,12 @@ fn main() -> Result<()> {
             }
             eprintln!("env {:?} removed", name);
         }
-        Cmd::Env(EnvCmd::RotateToken { name }) => {
+        Cmd::Env(EnvCmd::RotateToken { name, token, yes }) => {
+            confirm(
+                yes,
+                &format!("Rotate env {name:?}'s token? The current one stops working"),
+            )?;
+            let sink = token.sink()?;
             // rotate-token IS grant; take the full DTO from both paths so the
             // daemon's persisted-but-not-live note reaches the operator.
             let out: NewEnvOutputDto = if use_channel {
@@ -797,30 +902,10 @@ fn main() -> Result<()> {
             } else {
                 ops::grant(t, &name)?.into()
             };
-            eprintln!("env {:?} token rotated. New token (save now):", name);
-            println!("{}", out.token.expose());
-            mwsqlctl::render_token_note(&out.note);
+            eprintln!("env {:?} token rotated.", name);
+            mwsqlctl::render_new_env(&name, &out, sink)?;
         }
-        Cmd::Env(EnvCmd::List) => {
-            if use_channel {
-                for row in control_client::rows(&state_dir, &Request::ListEnvs)? {
-                    println!("{row}");
-                }
-            } else {
-                for row in envs::list(&state_dir, &ks)? {
-                    println!(
-                        "{}\t{}\tengine={}\tbastion={}\tcred={}\tpolicy={}\tport={}",
-                        row.name,
-                        row.backend,
-                        row.engine,
-                        row.bastion.as_deref().unwrap_or("-"),
-                        row.credential,
-                        row.policy,
-                        row.listen_port
-                    );
-                }
-            }
-        }
+        Cmd::Env(EnvCmd::List) => print_rows(&backend, 2)?,
         Cmd::Env(EnvCmd::Test { name, all }) => {
             let target = match (&name, all) {
                 (Some(_), false) => name.as_deref(),
@@ -851,20 +936,16 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Policy(p) => {
-            let target = control_client::policy_target(p.read_only, p.read_write)?;
-            if use_channel {
-                expect_ok(
-                    &state_dir,
-                    Request::SetPolicy {
-                        env: p.env.clone(),
-                        target,
-                        confirm_unsafe: p.i_know_what_im_doing,
-                    },
-                )?;
-            } else {
-                policy::set(&state_dir, &ks, &p.env, target, p.i_know_what_im_doing)?;
-            }
-            eprintln!("env {:?} policy updated", p.env);
+            let target = match &p.custom {
+                Some(list) => control_client::custom_policy(list)?,
+                None => control_client::policy_target(p.read_only, p.read_write)?,
+            };
+            backend.set_policy(&p.env, target, p.i_know_what_im_doing)?;
+            eprintln!(
+                "env {:?} policy is now {}",
+                p.env,
+                mw_core::manifest::policy_text(target)
+            );
         }
         // Live state exists only in the service. A per-user daemon's control
         // channel is not reachable this way (the client would find the
@@ -878,12 +959,48 @@ fn main() -> Result<()> {
                      own log."
                 );
             }
-            if !control_client::is_reachable(&state_dir) {
-                bail!("the middleWHERE service is not running; status shows a running service");
-            }
-            for row in control_client::rows(&state_dir, &Request::Status)? {
+            let rows = match control_client::call(
+                control_client::CONTROL_SERVICE_NAME,
+                &state_dir,
+                &Request::Status,
+            ) {
+                Ok(Response::Rows(rows)) => rows,
+                Ok(other) => bail!("unexpected response from the service: {other:?}"),
+                Err(control_client::CallError::Unreachable(_)) => {
+                    bail!("the middleWHERE service is not running; status shows a running service")
+                }
+                Err(control_client::CallError::Failed(e)) => return Err(e),
+            };
+            for row in rows {
                 println!("{row}");
             }
+        }
+        Cmd::Export(a) => {
+            let text = mwsqlctl::apply::export_toml(&backend)?;
+            match &a.output {
+                Some(path) => {
+                    std::fs::write(path, text)
+                        .map_err(|e| anyhow!("write {}: {e}", path.display()))?;
+                    eprintln!("wrote {}", path.display());
+                }
+                None => print!("{text}"),
+            }
+        }
+        Cmd::Apply(a) => {
+            let text = std::fs::read_to_string(&a.file)
+                .map_err(|e| anyhow!("read {}: {e}", a.file.display()))?;
+            let desired = mwsqlctl::apply::parse(&text)
+                .map_err(|e| anyhow!("{}: {e:#}", a.file.display()))?;
+            let changed = mwsqlctl::apply::apply(
+                &backend,
+                &desired,
+                mwsqlctl::apply::ApplyOpts {
+                    dry_run: a.dry_run,
+                    confirm_writes: a.i_know_what_im_doing,
+                    replace_host_keys: a.replace_host_keys,
+                },
+            )?;
+            restart_hint &= changed;
         }
         Cmd::AuditTail(a) => {
             let lines = if use_channel {
@@ -899,6 +1016,14 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Grant(g) => {
+            confirm(
+                g.yes,
+                &format!(
+                    "Rotate env {:?}'s token? The current one stops working for everyone using it",
+                    g.env
+                ),
+            )?;
+            let sink = g.token.sink()?;
             let out: NewEnvOutputDto = if use_channel {
                 expect_token(&state_dir, Request::Grant { env: g.env.clone() })?
             } else {
@@ -913,7 +1038,7 @@ fn main() -> Result<()> {
                 eprintln!("env {:?} token rotated; any prior token is now dead", g.env);
             }
             eprintln!("Deliver the token below to that identity over a secure channel.");
-            mwsqlctl::render_new_env(&g.env, &out, true);
+            mwsqlctl::render_new_env(&g.env, &out, sink)?;
         }
         Cmd::Import(i) => {
             let report = if use_channel {
@@ -956,6 +1081,7 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Env(EnvCmd::Test { .. })
         | Cmd::AuditTail(_)
         | Cmd::Status
+        | Cmd::Export(_)
         | Cmd::Wizard(_)
         | Cmd::Init(_)
         | Cmd::Uninstall(_)
@@ -966,7 +1092,33 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Policy(_)
         | Cmd::Grant(_)
         | Cmd::Import(_) => true,
+        Cmd::Apply(a) => !a.dry_run,
     }
+}
+
+/// Print one of the bastion (0), credential (1) or env (2) listings.
+fn print_rows(backend: &Backend, which: usize) -> Result<()> {
+    let lists = backend.list_rows()?;
+    for row in &lists[which] {
+        println!("{row}");
+    }
+    Ok(())
+}
+
+/// Ask before a change that cuts off clients, unless `--yes`. With no
+/// terminal to ask on, refuse: a script must say `--yes`.
+fn confirm(yes: bool, question: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("{question}. Pass --yes to confirm (no terminal to ask on).");
+    }
+    if !ops::read_yes_no(&format!("{question} [y/N]: "))? {
+        bail!("cancelled");
+    }
+    Ok(())
 }
 
 /// Send a request that must return [`Response::Ok`], surfacing any other reply

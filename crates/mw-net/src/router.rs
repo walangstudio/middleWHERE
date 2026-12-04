@@ -104,7 +104,9 @@ where
                 // Checked again: the pool may have been retired while the
                 // reset ran. Nothing awaits between this check and the return.
                 Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
-                    backend.conn.return_to_pool()
+                    backend.conn.return_to_pool(|| {
+                        manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+                    })
                 }
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => debug!(env = env_name, err = %e, "backend conn not reusable"),
@@ -322,7 +324,8 @@ where
             status_flags(&on_success),
             &expired,
             // A write that returns rows has run: its result is relayed whole.
-            policy::is_query(sql, &policy::MYSQL_PROFILE),
+            // Only asked when a timeout can cut the statement (a second parse).
+            !query_timeout.is_zero() && policy::is_query(sql, &policy::MYSQL_PROFILE),
         ),
         *query_timeout,
         &expired,

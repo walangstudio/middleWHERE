@@ -52,10 +52,15 @@ impl<'a, M: Manager> SessionConn<'a, M> {
 
     /// Hand the connection to the next session. Only for one the engine has
     /// fully reset: until this runs, dropping the session closes it. A
-    /// retired connection is closed instead.
-    pub fn return_to_pool(mut self) {
+    /// retired connection is closed instead. `pool_retired` is asked once the
+    /// connection is back: a pool retired meanwhile (on another thread) drops
+    /// its idle connections, this one included.
+    pub fn return_to_pool(mut self, pool_retired: impl Fn() -> bool) {
         if !self.retired {
             drop(self.conn.take());
+            if pool_retired() {
+                self.pool.retain(|_, _| false);
+            }
         }
     }
 }
@@ -103,12 +108,18 @@ mod tests {
         let mut b = SessionConn::new(&pool);
         assert_eq!(*b.get().await.unwrap(), 1);
         assert_eq!(pool.status().size, 1);
-        b.return_to_pool();
+        b.return_to_pool(|| false);
         let mut c = SessionConn::new(&pool);
         assert_eq!(*c.get().await.unwrap(), 1, "a returned conn is reused");
         c.retire();
-        c.return_to_pool();
+        c.return_to_pool(|| false);
         let mut d = SessionConn::new(&pool);
         assert_eq!(*d.get().await.unwrap(), 2, "a retired conn is closed");
+        d.return_to_pool(|| true);
+        assert_eq!(
+            pool.status().size,
+            0,
+            "a pool retired meanwhile keeps nothing"
+        );
     }
 }

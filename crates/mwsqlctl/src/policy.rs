@@ -21,8 +21,8 @@ pub fn set(
     target: PolicyTarget,
     confirm_unsafe: bool,
 ) -> Result<()> {
-    if target == PolicyTarget::ReadWrite && !confirm_unsafe {
-        bail!("ReadWrite requires --i-know-what-im-doing");
+    if target.allows_writes() && !confirm_unsafe {
+        bail!("a policy that allows writes requires --i-know-what-im-doing");
     }
     with_config(state_dir, ks, |cfg| {
         mw_core::mutate::set_policy(cfg, env_name, target)

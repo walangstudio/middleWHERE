@@ -382,8 +382,9 @@ impl Daemon {
 
 /// Postgres uses cleartext-password auth; the token would cross the wire in
 /// clear on a non-loopback bind. Refuse unless explicitly overridden. Checked at
-/// startup and before a live add persists, so a live add can't create an env
-/// the next restart would refuse to serve.
+/// startup, before a live add or `env set` persists (so neither can save an env
+/// the next restart would refuse to serve), and by every path that brings an
+/// env up ([`Daemon::apply_add_env`]).
 pub(crate) fn refuse_pg_cleartext(
     env_name: &str,
     engine: EngineKind,

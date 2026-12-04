@@ -1205,7 +1205,9 @@ pub async fn serve(
                 // Checked again: the pool may have been retired while the
                 // reset ran. Nothing awaits between this check and the return.
                 Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
-                    backend.conn.return_to_pool()
+                    backend.conn.return_to_pool(|| {
+                        manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+                    })
                 }
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => info!(env = env_name, err = %e, "pg backend conn not reusable"),
@@ -1388,7 +1390,10 @@ async fn session_loop(
                         reason,
                         lost,
                     }) => {
-                        backend.reusable = false;
+                        // A pool error checked nothing out: nothing to retire.
+                        if backend.conn.current().is_some() {
+                            backend.reusable = false;
+                        }
                         // A failed prepare aborts an open transaction too.
                         backend
                             .txn
