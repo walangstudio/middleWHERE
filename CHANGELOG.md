@@ -5,11 +5,42 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-04
 
-Easier credential setup.
+Easier credential setup, faster sessions, query timeouts, and the rest of the
+field feedback on 0.4.2.
+
+Upgrade note: the admin control protocol is now v2. Run the same version of
+`mwsqlctl` and `mwsqld`, and restart the service after upgrading.
 
 ### Added
+
+- **Backend connections are reused.** A client session that ends outside a
+  transaction hands its backend connection back reset (MySQL
+  `COM_RESET_CONNECTION`, Postgres the parts of `DISCARD ALL`), with the
+  firewall's session settings pinned again and the env's database selected.
+  The next session skips the connect and login, which dominated short
+  sessions through a bastion. Nothing carries over: temp tables, locks,
+  session variables, `USE` and transactions are cleared, and a connection
+  left in a transaction, after an error, after a timeout or after a failed
+  prepare is closed instead.
+- **Per-env query timeout.** `env set <env> --query-timeout-secs N` cancels a
+  statement still running after N seconds: MySQL clients get error 3024,
+  Postgres clients SQLSTATE 57014, and the session stays open. MySQL cancels
+  with `KILL QUERY` over one extra backend login. A statement that has already
+  finished keeps its real result. Off by default; `import` sets 3600.
+- **`mwsqlctl env set`** changes an env's port, pool, timeouts, database,
+  backend, credential or bastion without minting a new token. A new port is
+  bound before anything is saved; moving it ends that env's open sessions.
+  It also brings up an env the daemon could not serve at start.
+- **`mwsqlctl status`** shows what the running service serves: each env's
+  listener, backend connections, bastion state (up, down and when it next
+  dials, or refused) and the last backend connect error.
+- **`mwsql -D/--database`**, like the `mysql` client.
+- **`import --port-base`** runs the imported envs beside the proxy they
+  replace. A port an existing env already uses moves to the next free one,
+  and import prints the ports it used.
+- **Several host-key pins per bastion:** repeat `--fingerprint`.
 
 - **The wizard takes a connection URL.** Each environment can be entered by
   pasting the URL a provider or `docker-compose` file gives you, or field by
@@ -32,6 +63,16 @@ Easier credential setup.
   key, `--password-stdin` reads the passphrase. The key and passphrase are
   checked when the bastion is added, so a wrong passphrase or a `.pub` file
   fails then, not at first connect.
+
+### Changed
+
+- One env's failure no longer stops the daemon: an env behind a bastion that
+  is down still binds and connects once the bastion is back, and an env whose
+  port is taken is skipped while the rest serve. A bastion presenting an
+  unpinned host key still keeps its envs offline. Pinning the right key or
+  rotating the password brings stopped envs back without a restart.
+- The wizard's "trust this host key?" prompt defaults to no.
+- A second `mwsqld` no longer takes over a running one's control socket.
 
 ### Fixed
 

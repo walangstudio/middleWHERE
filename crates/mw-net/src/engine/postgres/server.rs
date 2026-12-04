@@ -803,6 +803,7 @@ async fn backend_describe(
             })
         })
         .collect();
+    let manager = conn.manager();
     // No connection to lose yet: recoverable, as in exec.
     let client = conn.get().await.map_err(|e| BackendFailure {
         state: None,
@@ -816,7 +817,7 @@ async fn backend_describe(
         client.prepare_typed(sql, &types),
         query_timeout,
         &expired,
-        || cancel_backend(cancel),
+        || cancel_backend(manager, cancel),
     )
     .await
     .ok_or_else(|| BackendFailure {
@@ -827,30 +828,37 @@ async fn backend_describe(
         ),
         lost: Some(SQLSTATE_QUERY_CANCELED),
     })?;
-    let stmt = prepared.map_err(|e| {
-        let (state, reason) = backend_error(&e);
-        BackendFailure {
-            state: state.map(str::to_string),
-            reason,
-            // Prepare runs nothing: safe to reconnect and retry.
-            lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
-        }
-    })?;
-    let params = stmt.params().iter().map(|t| t.oid() as i32).collect();
-    let cols = stmt
-        .columns()
-        .iter()
-        .map(|c| (c.name().to_string(), c.type_().oid() as i32))
-        .collect();
-    Ok((params, cols))
+    let described = prepared
+        .map_err(|e| {
+            let (state, reason) = backend_error(&e);
+            BackendFailure {
+                state: state.map(str::to_string),
+                reason,
+                // Prepare runs nothing: safe to reconnect and retry.
+                lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
+            }
+        })
+        .map(|stmt| {
+            let params = stmt.params().iter().map(|t| t.oid() as i32).collect();
+            let cols = stmt
+                .columns()
+                .iter()
+                .map(|c| (c.name().to_string(), c.type_().oid() as i32))
+                .collect();
+            (params, cols)
+        });
+    // A cancel was sent: even if the prepare won the race, the cancel may
+    // still land on a later statement, so no other session gets this one.
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        conn.retire();
+    }
+    described
 }
 
-/// Send a CancelRequest for the statement running on `token`'s connection.
-/// It uses no backend session slot. Postgres processes it asynchronously: one
-/// arriving after the statement finished is ignored, though one racing the
-/// next statement could cancel that one instead.
-async fn cancel_backend(token: tokio_postgres::CancelToken) {
-    match tokio::time::timeout(CANCEL_GRACE, token.cancel_query(tokio_postgres::NoTls)).await {
+/// Cancel the statement running on `token`'s connection; see
+/// [`PgManager::cancel`].
+async fn cancel_backend(manager: &PgManager, token: tokio_postgres::CancelToken) {
+    match tokio::time::timeout(CANCEL_GRACE, manager.cancel(&token)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => warn!(err = %e, "pg cancel failed"),
         Err(_) => warn!("pg cancel timed out"),
@@ -894,6 +902,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
         return Ok(false);
     }
+    let manager = backend.conn.manager();
     let client = match backend.conn.get().await {
         Ok(c) => c,
         Err(e) => {
@@ -922,7 +931,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         run_query(client, sql),
         backend.query_timeout,
         &expired,
-        || cancel_backend(cancel),
+        || cancel_backend(manager, cancel),
     )
     .await;
     backend.last_statement = std::time::Instant::now();
@@ -1182,6 +1191,7 @@ pub async fn serve(
     }
     let manager = backend.conn.manager();
     if result.is_ok()
+        && backend.reusable
         && !backend.txn.in_txn
         && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -1192,7 +1202,12 @@ pub async fn serve(
             )
             .await
             {
-                Ok(Ok(())) => backend.conn.return_to_pool(),
+                // Checked again: the pool may have been retired while the
+                // reset ran. Nothing awaits between this check and the return.
+                Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
+                    backend.conn.return_to_pool()
+                }
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => info!(env = env_name, err = %e, "pg backend conn not reusable"),
                 Err(_) => info!(env = env_name, "pg backend conn reset timed out"),
             }

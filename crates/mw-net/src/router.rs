@@ -95,12 +95,18 @@ where
     }
     let manager = backend.conn.manager();
     if result.is_ok()
+        && backend.reusable
         && !backend.txn.in_txn
         && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
     {
         if let Some(conn) = backend.conn.current() {
             match tokio::time::timeout(RESET_TIMEOUT, manager.reset_for_reuse(conn)).await {
-                Ok(Ok(())) => backend.conn.return_to_pool(),
+                // Checked again: the pool may have been retired while the
+                // reset ran. Nothing awaits between this check and the return.
+                Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
+                    backend.conn.return_to_pool()
+                }
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => debug!(env = env_name, err = %e, "backend conn not reusable"),
                 Err(_) => debug!(env = env_name, "backend conn reset timed out"),
             }

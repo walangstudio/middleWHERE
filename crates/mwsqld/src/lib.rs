@@ -252,6 +252,8 @@ impl Daemon {
     /// Add an env to the live daemon: build its pool + forwards, bind its
     /// listener (a port conflict fails HERE), and start serving it.
     pub(crate) async fn apply_add_env(&self, cfg: &Config, env: &Env, name: &str) -> Result<()> {
+        // Every path that brings an env up passes the same guard as start.
+        refuse_pg_cleartext(name, env.engine, &self.listen_host)?;
         let runtime = build_env_runtime(
             name,
             env,

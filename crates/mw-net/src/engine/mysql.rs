@@ -57,6 +57,9 @@ impl Backend for MySqlBackend {
             .manager()
             .retired
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // The ones idle in it now would hold their logins until the reaper,
+        // which no longer sees this pool.
+        self.0.retain(|_, _| false);
     }
 }
 

@@ -562,8 +562,9 @@ fn main() -> Result<()> {
                 bail!(
                     "bastion {name:?} already has a pinned host key. A changed key means \
                      the server was rebuilt, or someone is intercepting the connection. \
-                     Confirm SHA256:{fp} with the server's owner, then pin exactly that                      key (not whatever answers next time):
-  mwsqlctl bastion pin {name}                      --fingerprint SHA256:{fp} --replace",
+                     Confirm SHA256:{fp} with the server's owner, then pin exactly that \
+                     key (not whatever answers next time):\n  mwsqlctl bastion pin {name} \
+                     --fingerprint SHA256:{fp} --replace",
                     fp = fp.sha256_b64,
                     name = mw_core::mutate::paste_safe(&name, "<bastion>"),
                 );
@@ -872,8 +873,13 @@ fn main() -> Result<()> {
         Cmd::Status => {
             if !use_channel {
                 bail!(
-                    "status reads the running service; it is not available with                      --user, --state-dir or --offline. A per-user daemon logs its                      state to its own output."
+                    "status reads the running service, so it does not work with --user, \
+                     --state-dir or --offline. A per-user daemon reports its state in its \
+                     own log."
                 );
+            }
+            if !control_client::is_reachable(&state_dir) {
+                bail!("the middleWHERE service is not running; status shows a running service");
             }
             for row in control_client::rows(&state_dir, &Request::Status)? {
                 println!("{row}");

@@ -129,11 +129,19 @@ fn bind_listener(path: &Path) -> Result<UnixListener> {
         Ok(md) if md.file_type().is_socket() => {
             // A socket that answers belongs to a running daemon: taking it
             // over would leave that one unreachable.
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                bail!(
+            // Only a refused connect proves the socket is stale; any other
+            // error (permissions, say) leaves the owner unknown.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Ok(_) => bail!(
                     "another mwsqld is serving {}; stop it first",
                     path.display()
-                );
+                ),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("control socket {} may be in use", path.display())
+                    })
+                }
             }
             std::fs::remove_file(path)
                 .with_context(|| format!("unlink stale control socket {}", path.display()))?;

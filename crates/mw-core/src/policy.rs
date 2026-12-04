@@ -321,8 +321,14 @@ pub fn is_use(sql: &str, profile: &PolicyProfile) -> bool {
 /// Whether `sql` is only queries (SELECT, WITH, ...): no statement that
 /// writes, even one that also returns rows (MariaDB `INSERT ... RETURNING`).
 pub fn is_query(sql: &str, profile: &PolicyProfile) -> bool {
-    Parser::parse_sql(profile.dialect, sql)
-        .is_ok_and(|s| !s.is_empty() && s.iter().all(|s| matches!(s, Statement::Query(_))))
+    Parser::parse_sql(profile.dialect, sql).is_ok_and(|s| {
+        !s.is_empty()
+            && s.iter().all(|s| match s {
+                // `WITH ... INSERT/UPDATE` parses as a query too.
+                Statement::Query(q) => !matches!(*q.body, SetExpr::Insert(_) | SetExpr::Update(_)),
+                _ => false,
+            })
+    })
 }
 
 pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision {
@@ -1053,6 +1059,7 @@ use db",
         }
         for sql in [
             "INSERT INTO t (x) VALUES (1) RETURNING id",
+            "WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x",
             "SELECT 1; DELETE FROM t",
             "SHOW TABLES",
             "",

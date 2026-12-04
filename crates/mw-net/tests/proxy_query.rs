@@ -391,7 +391,7 @@ async fn query_timeout_kills_the_statement_and_keeps_the_session() {
         .unwrap();
     let running: i64 = admin
         .query_first(
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST              WHERE INFO LIKE 'SELECT SLEEP(5)%'",
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP(5)%'",
         )
         .await
         .unwrap()

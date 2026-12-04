@@ -14,6 +14,8 @@ use crate::engine::BackendOpts;
 pub enum PgBackendError {
     #[error("postgres backend: {0}")]
     Pg(#[from] tokio_postgres::Error),
+    #[error("postgres backend not reusable: {0}")]
+    NotReusable(&'static str),
 }
 
 pub struct PgManager {
@@ -103,7 +105,40 @@ impl PgManager {
                  SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES",
             )
             .await?;
+        // A function the client may call can PREPARE through SQL (say, a
+        // helper with dynamic SQL), and the statement keeps the client's
+        // literals. DEALLOCATE ALL would also drop the driver's own type
+        // lookups, so such a connection is closed instead.
+        let rows = client
+            .simple_query("SELECT 1 FROM pg_prepared_statements WHERE from_sql LIMIT 1")
+            .await?;
+        if rows
+            .iter()
+            .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_)))
+        {
+            return Err(PgBackendError::NotReusable(
+                "a statement was prepared through SQL",
+            ));
+        }
         pin_session(client).await?;
+        Ok(())
+    }
+
+    /// Cancel the statement running on `token`'s connection and wait until
+    /// the server has acted on it: it closes the cancel connection after
+    /// signalling the backend. tokio-postgres's own cancel returns once the
+    /// request is sent, and one still in flight could cancel a later
+    /// statement instead. It uses no backend session slot.
+    pub async fn cancel(&self, token: &tokio_postgres::CancelToken) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut s =
+            tokio::net::TcpStream::connect((self.opts.host.as_str(), self.opts.port)).await?;
+        token
+            .cancel_query_raw(&mut s, NoTls)
+            .await
+            .map_err(std::io::Error::other)?;
+        let mut eof = [0u8; 1];
+        let _ = s.read(&mut eof).await;
         Ok(())
     }
 }

@@ -231,6 +231,8 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
     if cfg.envs.contains_key(args.name) {
         bail!("env {:?} already exists", args.name);
     }
+    check_not_blank("--backend-host", Some(args.backend_host))?;
+    check_not_blank("--database", args.default_database)?;
     if !cfg.credentials.contains_key(args.credential) {
         bail!("credential {:?} not found", args.credential);
     }
@@ -309,6 +311,15 @@ impl EnvPatch {
     }
 }
 
+/// An empty database or host is stored, then fails much later (a MySQL
+/// connection with an empty default database is never reused).
+fn check_not_blank(flag: &str, v: Option<&str>) -> Result<()> {
+    if v.is_some_and(|v| v.trim().is_empty()) {
+        bail!("{flag} cannot be empty");
+    }
+    Ok(())
+}
+
 /// A pool of 0 would leave every session waiting for a connection.
 fn check_max_pool(n: u32) -> Result<()> {
     if n == 0 {
@@ -325,14 +336,8 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     if let Some(n) = patch.max_pool {
         check_max_pool(n)?;
     }
-    for (flag, v) in [
-        ("--database", &patch.database),
-        ("--backend-host", &patch.backend_host),
-    ] {
-        if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
-            bail!("{flag} cannot be empty");
-        }
-    }
+    check_not_blank("--database", patch.database.as_deref())?;
+    check_not_blank("--backend-host", patch.backend_host.as_deref())?;
     if let Some(c) = &patch.credential {
         if !cfg.credentials.contains_key(c) {
             bail!("credential {c:?} not found");

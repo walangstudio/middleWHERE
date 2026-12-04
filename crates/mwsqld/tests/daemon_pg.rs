@@ -495,3 +495,58 @@ async fn pg_conn_after_a_failed_prepare_is_not_reused() {
         "the connection was reused after a failed prepare"
     );
 }
+
+/// A callable function can PREPARE through SQL, keeping the client's
+/// literals in pg_prepared_statements; that connection is closed, not reused.
+#[tokio::test]
+async fn pg_conn_with_a_sql_prepared_statement_is_not_reused() {
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    let (admin, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    admin
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION mw_prep(t text) RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN EXECUTE format('PREPARE mw_p AS SELECT %L', t); RETURN 1; END $$",
+        )
+        .await
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let port = pick_free_port().await;
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |e| {
+        e.pool.max_size = 1;
+    });
+    let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
+    let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
+        .await
+        .unwrap();
+    let (tx, rx) = broadcast::channel(1);
+    let h = tokio::spawn(std::sync::Arc::new(daemon).run(rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let a = pg_connect(port).await;
+    let a_pid = pg_one(&a, "SELECT pg_backend_pid()").await;
+    let called = pg_one(&a, "SELECT mw_prep('a secret')").await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let b = pg_connect(port).await;
+    let b_pid = pg_one(&b, "SELECT pg_backend_pid()").await;
+    let leaked = pg_one(
+        &b,
+        "SELECT count(*) FROM pg_prepared_statements WHERE from_sql",
+    )
+    .await;
+    tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+
+    assert_eq!(called, "1");
+    assert_ne!(a_pid, b_pid, "the connection was reused");
+    assert_eq!(leaked, "0", "the next session sees the prepared statement");
+}
