@@ -81,6 +81,9 @@ enum Cmd {
     Grant(GrantArgs),
     /// Import an existing `.env` + `secrets/` deployment into the sealed config.
     Import(ImportArgs),
+    /// Show what the running mwsqld is serving: each env's listener, backend
+    /// connections, bastion state, and last backend error.
+    Status,
     /// Configure connections (bastions, credentials, envs) on an
     /// already-installed deployment. Run `init` first. Service mode talks to the
     /// running service over its control channel (no elevation, changes applied
@@ -126,6 +129,9 @@ struct ImportArgs {
     /// Path to a directory containing `.env` and `secrets/`.
     #[arg(long)]
     from_dir: PathBuf,
+    /// First client port; imported envs take consecutive ports from here.
+    #[arg(long, default_value_t = mwsqlctl::import_poc::DEFAULT_PORT_BASE)]
+    port_base: u16,
 }
 
 #[derive(Args)]
@@ -159,7 +165,25 @@ struct InstallServiceArgs {
 #[derive(Subcommand)]
 enum BastionCmd {
     Add(BastionAddArgs),
-    Rm { name: String },
+    /// Pin a bastion's host key: one you give, or fetched from the server.
+    Pin {
+        name: String,
+        /// `<algo>:<sha256_b64>`, or `SHA256:<b64>` as `ssh-keygen -l` prints it.
+        #[arg(long, required_unless_present = "trust_host_key")]
+        fingerprint: Option<String>,
+        /// Fetch the server's current host key and pin it (trust on first use).
+        /// Check the printed fingerprint against the server's own.
+        #[arg(long, conflicts_with = "fingerprint")]
+        trust_host_key: bool,
+        /// Replace a key that is already pinned. A changed host key means the
+        /// server was rebuilt, or someone is intercepting the connection:
+        /// confirm the new fingerprint with the server's owner first.
+        #[arg(long)]
+        replace: bool,
+    },
+    Rm {
+        name: String,
+    },
     List,
 }
 
@@ -172,16 +196,23 @@ struct BastionAddArgs {
     port: u16,
     #[arg(long)]
     ssh_user: String,
-    /// Read password from stdin (one line). Otherwise prompt interactively.
-    #[arg(long, group = "auth")]
+    /// Read the password (or, with --key-file, the key's passphrase) from
+    /// stdin, one line. Otherwise prompt interactively.
+    #[arg(long)]
     password_stdin: bool,
-    /// Read PEM-encoded private key from this path.
-    #[arg(long, group = "auth")]
+    /// Authenticate with this private key (OpenSSH or PEM) instead of a
+    /// password.
+    #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Pinned host-key fingerprint in the form `<algo>:<sha256_b64>` (e.g.
-    /// `ssh-ed25519:AAAA...`). One pin per bastion.
+    /// Pinned host-key fingerprint: `<algo>:<sha256_b64>`, or `SHA256:<b64>` as
+    /// `ssh-keygen -l` prints it. Repeat for each key the bastion presents
+    /// (one per host-key algorithm).
     #[arg(long = "fingerprint")]
     fingerprints: Vec<String>,
+    /// Fetch the server's current host key and pin it (trust on first use).
+    /// Check the printed fingerprint against the server's own.
+    #[arg(long, conflicts_with = "fingerprints")]
+    trust_host_key: bool,
 }
 
 #[derive(Subcommand)]
@@ -213,6 +244,9 @@ enum EnvCmd {
     Rm {
         name: String,
     },
+    /// Change an env's settings, keeping its token. Only the flags given
+    /// change. A new --listen-port ends the env's open client sessions.
+    Set(EnvSetArgs),
     RotateToken {
         name: String,
     },
@@ -227,6 +261,32 @@ enum EnvCmd {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Args)]
+struct EnvSetArgs {
+    name: String,
+    #[arg(long)]
+    listen_port: Option<u16>,
+    #[arg(long)]
+    max_pool: Option<u32>,
+    /// Close a client session idle this long (0 = never).
+    #[arg(long)]
+    idle_timeout_secs: Option<u32>,
+    /// Cancel a statement still running after this long (0 = never). Each
+    /// MySQL cancel briefly uses one more backend login.
+    #[arg(long)]
+    query_timeout_secs: Option<u32>,
+    #[arg(long)]
+    database: Option<String>,
+    #[arg(long)]
+    backend_host: Option<String>,
+    #[arg(long)]
+    backend_port: Option<u16>,
+    #[arg(long)]
+    credential: Option<String>,
+    #[arg(long)]
+    bastion: Option<String>,
 }
 
 #[derive(Args)]
@@ -416,6 +476,28 @@ fn main() -> Result<()> {
             );
         }
     }
+    // A direct command against a dir with no config yet: say what to do, not
+    // the raw "file not found" from reading it. (`import` creates one;
+    // `audit-tail` reads only the audit log, which outlives an uninstall.)
+    if !use_channel
+        && !matches!(cli.cmd, Cmd::Import(_) | Cmd::AuditTail(_))
+        && !ops::is_initialized(&state_dir)
+    {
+        let mut flags = String::new();
+        if user {
+            flags.push_str(" --user");
+        }
+        if let Some(dir) = &cli.state_dir {
+            flags.push_str(&format!(" --state-dir \"{}\"", dir.display()));
+        }
+        if cli.file_keystore {
+            flags.push_str(" --file-keystore");
+        }
+        bail!(
+            "no middleWHERE config in {} yet. Run `mwsqlctl{flags} init` first.",
+            state_dir.display()
+        );
+    }
     let t = Target::new(&state_dir, &ks);
     // A daemon reads its config once at start, so a direct edit is invisible
     // to one already running.
@@ -425,8 +507,12 @@ fn main() -> Result<()> {
         Cmd::Wizard(_) | Cmd::Init(_) | Cmd::Uninstall(_) | Cmd::InstallService(_) => {
             unreachable!("handled above")
         }
-        Cmd::Bastion(BastionCmd::Add(a)) => {
+        Cmd::Bastion(BastionCmd::Add(mut a)) => {
             let name = a.name.clone();
+            if a.trust_host_key {
+                let fp = trusted_host_key(&a.host, a.port)?;
+                a.fingerprints = vec![format!("{}:{}", fp.algo, fp.sha256_b64)];
+            }
             let input = ops::BastionInput {
                 name: a.name,
                 host: a.host,
@@ -445,6 +531,56 @@ fn main() -> Result<()> {
                 ops::add_bastion(t, input)?;
             }
             eprintln!("bastion {name:?} added");
+        }
+        Cmd::Bastion(BastionCmd::Pin {
+            name,
+            fingerprint,
+            trust_host_key,
+            replace,
+        }) => {
+            let (host, port, pinned) = if use_channel {
+                control_client::rows(&state_dir, &Request::ListBastions)?
+                    .iter()
+                    .filter_map(|r| control_client::parse_bastion_row(r))
+                    .find(|i| i.name == name)
+                    .map(|i| (i.host, i.port, i.pinned))
+            } else {
+                bastion::list(&state_dir, &ks)?
+                    .into_iter()
+                    .find(|b| b.name == name)
+                    .map(|b| (b.host, b.port, b.pinned_fingerprints))
+            }
+            .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
+            let fp = match fingerprint {
+                Some(fp) => ops::parse_fingerprint(&fp)?,
+                None => {
+                    debug_assert!(trust_host_key);
+                    trusted_host_key(&host, port)?
+                }
+            };
+            if pinned > 0 && !replace {
+                bail!(
+                    "bastion {name:?} already has a pinned host key. A changed key means \
+                     the server was rebuilt, or someone is intercepting the connection. \
+                     Confirm SHA256:{fp} with the server's owner, then pin exactly that \
+                     key (not whatever answers next time):\n  mwsqlctl bastion pin {name} \
+                     --fingerprint SHA256:{fp} --replace",
+                    fp = fp.sha256_b64,
+                    name = mw_core::mutate::paste_safe(&name, "<bastion>"),
+                );
+            }
+            if use_channel {
+                expect_ok(
+                    &state_dir,
+                    Request::SetFingerprint {
+                        bastion: name.clone(),
+                        fingerprint: fp,
+                    },
+                )?;
+            } else {
+                bastion::set_fingerprint(&state_dir, &ks, &name, fp)?;
+            }
+            eprintln!("bastion {name:?} host key pinned");
         }
         Cmd::Bastion(BastionCmd::Rm { name }) => {
             if use_channel {
@@ -538,6 +674,8 @@ fn main() -> Result<()> {
             // pieces (and an existing --credential) the long way.
             let (backend_host, backend_port, engine, database, credential) = match &a.url {
                 Some(raw) => {
+                    // Before the credential named after it is created.
+                    mw_core::mutate::check_name("env", &name)?;
                     let p = ops::parse_connection_url(raw)?;
                     let cred_name = name.clone();
                     add_credential_for_url(
@@ -581,17 +719,34 @@ fn main() -> Result<()> {
                 listen_port: a.listen_port,
                 max_pool: a.max_pool,
             };
-            let out: NewEnvOutputDto = if use_channel {
+            let added: anyhow::Result<NewEnvOutputDto> = if use_channel {
                 let dto = control_client::env_dto(&input);
-                expect_token(&state_dir, Request::AddEnv(dto))?
+                expect_token(&state_dir, Request::AddEnv(dto))
             } else {
-                ops::add_env(t, input)?.into()
+                ops::add_env(t, input).map(Into::into)
+            };
+            let out = match added {
+                Ok(out) => out,
+                Err(e) => {
+                    // All or nothing: don't leave the login made for this env.
+                    if a.url.is_some() {
+                        let rm = if use_channel {
+                            expect_ok(&state_dir, Request::RmCred { name: name.clone() })
+                        } else {
+                            cred::rm(&state_dir, &ks, &name)
+                        };
+                        if let Err(rm) = rm {
+                            eprintln!("warning: could not remove credential {name:?}: {rm:#}");
+                        }
+                    }
+                    return Err(e);
+                }
             };
             eprintln!("env {name:?} added.");
             // The token is one-time — always print it, even if validation then
             // fails (the env is kept; the operator fixes and re-tests). A
             // persisted-but-not-live note (online apply failure) is surfaced too.
-            mwsqlctl::render_new_env(&name, &out);
+            mwsqlctl::render_new_env(&name, &out, true);
             if !no_validate {
                 // Validation may fail after the env is persisted: hint first.
                 if std::mem::take(&mut restart_hint) {
@@ -599,6 +754,32 @@ fn main() -> Result<()> {
                 }
                 validate_after_add(use_channel, &state_dir, &ks, &name)?;
             }
+        }
+        Cmd::Env(EnvCmd::Set(a)) => {
+            let name = a.name;
+            let patch = mw_core::mutate::EnvPatch {
+                listen_port: a.listen_port,
+                max_pool: a.max_pool,
+                idle_timeout_secs: a.idle_timeout_secs,
+                query_timeout_secs: a.query_timeout_secs,
+                database: a.database,
+                backend_host: a.backend_host,
+                backend_port: a.backend_port,
+                credential: a.credential,
+                bastion: a.bastion,
+            };
+            if use_channel {
+                expect_ok(
+                    &state_dir,
+                    Request::SetEnv {
+                        name: name.clone(),
+                        patch,
+                    },
+                )?;
+            } else {
+                envs::set(&state_dir, &ks, &name, patch)?;
+            }
+            eprintln!("env {name:?} updated; its token is unchanged");
         }
         Cmd::Env(EnvCmd::Rm { name }) => {
             if use_channel {
@@ -685,6 +866,25 @@ fn main() -> Result<()> {
             }
             eprintln!("env {:?} policy updated", p.env);
         }
+        // Live state exists only in the service. A per-user daemon's control
+        // channel is not reachable this way (the client would find the
+        // service's socket or pipe instead), so say so rather than answer for
+        // a different daemon.
+        Cmd::Status => {
+            if !use_channel {
+                bail!(
+                    "status reads the running service, so it does not work with --user, \
+                     --state-dir or --offline. A per-user daemon reports its state in its \
+                     own log."
+                );
+            }
+            if !control_client::is_reachable(&state_dir) {
+                bail!("the middleWHERE service is not running; status shows a running service");
+            }
+            for row in control_client::rows(&state_dir, &Request::Status)? {
+                println!("{row}");
+            }
+        }
         Cmd::AuditTail(a) => {
             let lines = if use_channel {
                 match control_client::checked_call(&state_dir, &Request::AuditTail { n: a.n })? {
@@ -713,16 +913,25 @@ fn main() -> Result<()> {
                 eprintln!("env {:?} token rotated; any prior token is now dead", g.env);
             }
             eprintln!("Deliver the token below to that identity over a secure channel.");
-            mwsqlctl::render_new_env(&g.env, &out);
+            mwsqlctl::render_new_env(&g.env, &out, true);
         }
         Cmd::Import(i) => {
             let report = if use_channel {
                 // Parse the legacy source locally; the daemon merges the fragment.
-                let (fragment, report) = mwsqlctl::import_poc::build_from_dir(&i.from_dir)?;
-                expect_ok(&state_dir, Request::Import(Box::new(fragment)))?;
+                let (fragment, mut report) =
+                    mwsqlctl::import_poc::build_from_dir(&i.from_dir, i.port_base)?;
+                // One "name<TAB>port" row per env: the ports it really got.
+                let rows = control_client::rows(&state_dir, &Request::Import(Box::new(fragment)))?;
+                report.envs = rows
+                    .iter()
+                    .filter_map(|r| {
+                        let (n, p) = r.split_once('\t')?;
+                        Some((n.to_string(), p.parse().ok()?))
+                    })
+                    .collect();
                 report
             } else {
-                mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir)?
+                mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir, i.port_base)?
             };
             print_import_report(&report);
         }
@@ -746,6 +955,7 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Env(EnvCmd::List)
         | Cmd::Env(EnvCmd::Test { .. })
         | Cmd::AuditTail(_)
+        | Cmd::Status
         | Cmd::Wizard(_)
         | Cmd::Init(_)
         | Cmd::Uninstall(_)
@@ -774,6 +984,17 @@ fn expect_token(state_dir: &Path, req: Request) -> Result<NewEnvOutputDto> {
         Response::Token(dto) => Ok(dto),
         other => bail!("unexpected response from the service: {other:?}"),
     }
+}
+
+/// Fetch a server's host key for `--trust-host-key`, showing it so the operator
+/// can compare it with the server's own.
+fn trusted_host_key(host: &str, port: u16) -> anyhow::Result<mw_core::config::HostKeyFingerprint> {
+    let fp = ops::fetch_host_key(host, port)?;
+    eprintln!(
+        "{host}:{port} host key: {} SHA256:{} (compare it with the server's own)",
+        fp.algo, fp.sha256_b64
+    );
+    Ok(fp)
 }
 
 /// Store the login carried by `env add --url` as a credential named after the

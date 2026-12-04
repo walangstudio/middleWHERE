@@ -5,8 +5,6 @@ mod client;
 mod proto;
 mod server;
 
-use std::time::Duration;
-
 use tokio::net::TcpStream;
 
 use mw_core::config::{ClientAuth, EngineKind, Policy};
@@ -40,6 +38,26 @@ impl Backend for PgBackend {
             .retain(|_, m| crate::idle::should_retain(m.last_used(), idle_timeout))
             .removed
             .len()
+    }
+
+    fn status(&self) -> crate::engine::PoolStatus {
+        let s = self.0.status();
+        crate::engine::PoolStatus {
+            max: s.max_size,
+            open: s.size,
+            idle: s.available,
+            last_error: self.0.manager().last_error.get(),
+        }
+    }
+
+    fn retire(&self) {
+        self.0
+            .manager()
+            .retired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // The ones idle in it now would hold their logins until the reaper,
+        // which no longer sees this pool.
+        self.0.retain(|_, _| false);
     }
 }
 
@@ -83,7 +101,7 @@ impl Engine for PgEngine {
         let _client =
             be.0.get()
                 .await
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                .map_err(|e| EngineError::Backend(crate::engine::root_cause(&e)))?;
         Ok(())
     }
 
@@ -93,7 +111,7 @@ impl Engine for PgEngine {
         session: &Session,
         backend: &dyn Backend,
         policy: &Policy,
-        idle_timeout: Duration,
+        limits: crate::idle::SessionLimits,
     ) -> Result<(), EngineError> {
         let be = backend
             .as_any()
@@ -106,7 +124,7 @@ impl Engine for PgEngine {
             &session.settings,
             &be.0,
             policy,
-            idle_timeout,
+            limits,
         )
         .await
     }

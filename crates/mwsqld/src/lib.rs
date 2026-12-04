@@ -45,6 +45,8 @@ pub struct EnvRuntime {
     /// Close this env's backend connections after this much inactivity. Zero
     /// disables idle reaping for the env.
     pub idle_timeout: Duration,
+    /// Cancel a statement after this long. Zero disables it.
+    pub query_timeout: Duration,
     /// SSH tunnels this snapshot's pool dials through, tied to the SNAPSHOT's
     /// lifetime (not the [`EnvHandle`]). A rotate publishes a NEW runtime with
     /// NEW forwards; an in-flight session holding the OLD snapshot keeps the OLD
@@ -131,15 +133,28 @@ impl Daemon {
                 );
                 continue;
             }
-            refuse_pg_cleartext(env_name, env.engine, listen_host)?;
-            let runtime =
-                build_env_runtime(env_name, env, cfg, listen_host, &bastions, allow_tofu).await?;
-            let listener = TcpListener::bind(runtime.listen_addr)
-                .await
-                .with_context(|| format!("bind {} for env {}", runtime.listen_addr, env_name))?;
-            info!(env = env_name, addr = %listener.local_addr()?, "listening");
-            let handle = spawn_env(Arc::new(runtime), listener, &shutdown);
-            envs.lock().await.insert(env_name.clone(), handle);
+            // One env's failure (port taken, bad config) never stops the rest.
+            let bound = async {
+                refuse_pg_cleartext(env_name, env.engine, listen_host)?;
+                let runtime =
+                    build_env_runtime(env_name, env, cfg, listen_host, &bastions, allow_tofu)
+                        .await?;
+                let listener = TcpListener::bind(runtime.listen_addr)
+                    .await
+                    .with_context(|| {
+                        format!("bind {} for env {}", runtime.listen_addr, env_name)
+                    })?;
+                anyhow::Ok((runtime, listener))
+            }
+            .await;
+            match bound {
+                Ok((runtime, listener)) => {
+                    info!(env = env_name, addr = %runtime.listen_addr, "listening");
+                    let handle = spawn_env(Arc::new(runtime), listener, &shutdown);
+                    envs.lock().await.insert(env_name.clone(), handle);
+                }
+                Err(e) => error!(env = env_name, err = %format!("{e:#}"), "env not served"),
+            }
         }
 
         Ok(Self {
@@ -237,6 +252,8 @@ impl Daemon {
     /// Add an env to the live daemon: build its pool + forwards, bind its
     /// listener (a port conflict fails HERE), and start serving it.
     pub(crate) async fn apply_add_env(&self, cfg: &Config, env: &Env, name: &str) -> Result<()> {
+        // Every path that brings an env up passes the same guard as start.
+        refuse_pg_cleartext(name, env.engine, &self.listen_host)?;
         let runtime = build_env_runtime(
             name,
             env,
@@ -253,6 +270,42 @@ impl Daemon {
         self.envs.lock().await.insert(name.to_string(), handle);
         // Retune the reaper now, so this env's (possibly short) idle window takes
         // effect immediately rather than after a sleep sized for the old cadence.
+        self.reap_wake.notify_one();
+        Ok(())
+    }
+
+    /// Bind an env's new client port, so `env set` can fail before saving.
+    pub(crate) async fn bind_env_port(&self, name: &str, port: u16) -> Result<TcpListener> {
+        let addr: SocketAddr = format!("{}:{port}", self.listen_host)
+            .parse()
+            .map_err(|e| anyhow!("bad listen addr for env {name}: {e}"))?;
+        TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind {addr} for env {name}"))
+    }
+
+    /// Serve an env on a new listener: build the runtime, then swap the accept
+    /// loop. The old loop is aborted, which ends its open sessions.
+    pub(crate) async fn apply_replace_env(
+        &self,
+        cfg: &Config,
+        env: &Env,
+        name: &str,
+        listener: TcpListener,
+    ) -> Result<()> {
+        let runtime = build_env_runtime(
+            name,
+            env,
+            cfg,
+            &self.listen_host,
+            &self.bastions,
+            self.allow_tofu,
+        )
+        .await?;
+        let handle = spawn_env(Arc::new(runtime), listener, &self.shutdown);
+        if let Some(old) = self.envs.lock().await.insert(name.to_string(), handle) {
+            old.abort.abort();
+        }
         self.reap_wake.notify_one();
         Ok(())
     }
@@ -306,7 +359,10 @@ impl Daemon {
         let handle = guard
             .get(name)
             .ok_or_else(|| anyhow!("no such env {name}"))?;
-        handle.current.send_replace(Arc::new(runtime));
+        let old = handle.current.send_replace(Arc::new(runtime));
+        old.backend.retire();
+        // The new settings may carry a new idle window.
+        self.reap_wake.notify_one();
         Ok(())
     }
 
@@ -385,17 +441,29 @@ async fn establish_backend(
             .bastions
             .get(bastion_name)
             .ok_or_else(|| anyhow!("env {name} references unknown bastion {bastion_name}"))?;
-        let session = bastions
+        // Dial now to surface a problem early. A bastion that is down does not
+        // fail the env: the slot redials on the first connection, so the env
+        // binds and heals when the bastion comes back. An unpinned host key
+        // does: it would refuse every client until the operator re-pins.
+        let session = match bastions
             .get_or_open(bastion_name, bastion, allow_tofu)
             .await
-            .with_context(|| format!("opening bastion session {bastion_name} for env {name}"))?;
+        {
+            Ok(slot) => slot,
+            Err(e) if mw_net::ssh::is_host_key_rejection(&e) => return Err(e),
+            Err(e) => {
+                warn!(env = name, bastion = bastion_name, err = %format!("{e:#}"),
+                      "bastion unavailable; serving anyway, it redials on the first connection");
+                bastions.slot(bastion_name, bastion, allow_tofu).await
+            }
+        };
         let fwd = start_local_forward(session, opts.host.clone(), opts.port)
             .await
             .with_context(|| format!("start local forward for env {name}"))?;
         info!(env = name, bastion = bastion_name,
               backend = %format!("{}:{}", opts.host, opts.port),
               local = fwd.local_port,
-              "tunnel established");
+              "tunnel forward ready");
         opts.host = "127.0.0.1".to_string();
         opts.port = fwd.local_port;
         forwards.push(fwd);
@@ -435,6 +503,7 @@ async fn build_env_runtime(
         client_auth: env.client_auth.clone(),
         listen_addr,
         idle_timeout: Duration::from_secs(env.pool.idle_timeout_secs as u64),
+        query_timeout: Duration::from_secs(env.pool.query_timeout_secs as u64),
         forwards: Arc::new(forwards),
     })
 }
@@ -495,6 +564,18 @@ async fn probe_one_env(cfg: &Config, name: &str, allow_tofu: bool) -> EnvProbeRe
     let bastions = BastionRegistry::new();
     let mut forwards: Vec<LocalForward> = Vec::new();
     let result: Result<()> = async {
+        // Dial the bastion first: establish_backend tolerates a dead one, a
+        // probe must report it.
+        if let Some(b) = &env.bastion {
+            let bastion = cfg
+                .bastions
+                .get(b)
+                .ok_or_else(|| anyhow!("env {name} references unknown bastion {b}"))?;
+            bastions
+                .get_or_open(b, bastion, allow_tofu)
+                .await
+                .with_context(|| format!("opening bastion session {b} for env {name}"))?;
+        }
         let (engine, backend) =
             establish_backend(name, env, cfg, &bastions, &mut forwards, allow_tofu).await?;
         engine
@@ -640,7 +721,10 @@ async fn handle_one(
                     &session,
                     rt.backend.as_ref(),
                     &rt.policy,
-                    rt.idle_timeout,
+                    mw_net::idle::SessionLimits {
+                        idle: rt.idle_timeout,
+                        query: rt.query_timeout,
+                    },
                 )
                 .await?;
         }
@@ -677,6 +761,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
+            query_timeout: Duration::ZERO,
             forwards: Arc::new(Vec::new()),
         };
         let (tx, rx) = watch::channel(Arc::new(rt));
@@ -713,6 +798,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
+            query_timeout: Duration::ZERO,
             forwards,
         }
     }
@@ -835,6 +921,7 @@ mod tests {
             },
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout,
+            query_timeout: Duration::ZERO,
             forwards: Arc::new(Vec::new()),
         }
     }

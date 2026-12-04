@@ -75,9 +75,17 @@ fn run_inner(opts: InitOpts) -> Result<()> {
     if !service {
         // Per-user: seed config only. Manual configuration from here.
         seed_if_needed(t, &state_dir)?;
+        // Repeat any non-default location, or the next commands look elsewhere.
+        let mut flags = String::from("--user");
+        if let Some(dir) = &opts.state_dir {
+            flags.push_str(&format!(" --state-dir \"{}\"", dir.display()));
+        }
+        if opts.file_keystore {
+            flags.push_str(" --file-keystore");
+        }
         println!("\nConfigure connections with:");
-        println!("  mwsqlctl --user wizard      # guided");
-        println!("  mwsqld   --user run         # then run it");
+        println!("  mwsqlctl {flags} wizard      # guided");
+        println!("  mwsqld   {flags} run         # then run it");
         return Ok(());
     }
 

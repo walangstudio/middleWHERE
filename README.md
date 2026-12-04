@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-346%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-381%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.4.3; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.5.0; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.4.3'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.5.0'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -114,9 +114,15 @@ talks to the running daemon and applies each change live, no restart:
 mwsqlctl wizard
 ```
 
+For each environment you can paste the connection URL your database provider
+gave you, or enter the fields one by one; either way the wizard stores the
+login for you, so there is no separate credential step. For a jump host it
+fetches the SSH host key and shows its fingerprint for you to confirm.
+
 After you add an environment the wizard validates it: it opens the bastion
-tunnel and logs in to the real database. If that fails it tells you why and
-offers to keep, edit, or discard the entry. Re-check any time:
+tunnel and logs in to the real database. If that fails it shows the server's
+reason (say, `password authentication failed`) and offers to re-enter the
+password, edit the details, keep the entry, or discard it. Re-check any time:
 
 ```sh
 mwsqlctl env test <env>      # or --all
@@ -218,25 +224,31 @@ in Docker. Values in `<angle brackets>` are yours; everything else is
 literal. Commands are shown flagless (live, against the running service);
 add `--user` for a per-user deployment.
 
-**Bastions.** Add the jump hosts. Pinning the host key (`--fingerprint`)
-makes a swapped jump host fail closed. One pin per bastion. Run without a
-password flag and you are prompted with echo off, so nothing secret reaches
-shell history or the process table:
+**Bastions.** Add the jump hosts. Pinning the host key makes a swapped jump
+host fail closed; a bastion with no pin is refused. Repeat `--fingerprint` to
+pin each key the bastion presents (one per host-key algorithm).
+`--trust-host-key` fetches the key and pins it, printing the fingerprint so
+you can compare it with the server's own (`ssh-keygen -lf
+/etc/ssh/ssh_host_ed25519_key.pub` there). Or pass it yourself with
+`--fingerprint`, in the `SHA256:<b64>` form `ssh-keygen -l` prints. Run
+without a password flag and you are prompted with echo off, so nothing secret
+reaches shell history or the process table:
 
 ```sh
 mwsqlctl bastion add <staging-bastion> --host <jump.staging.example> --ssh-user <tunnel-user> \
-  --fingerprint ssh-ed25519:<sha256-b64>
+  --trust-host-key
 # bastion password: (typed, hidden)
 
 mwsqlctl bastion add <prod-bastion> --host <jump.prod.example> --ssh-user <prod-tunnel-user> \
-  --fingerprint ssh-ed25519:<sha256-b64>
+  --key-file ~/.ssh/<prod-tunnel-key> --fingerprint SHA256:<b64>
+# key has a passphrase? [y/N]
 ```
 
-For CI, `--password-stdin` reads the secret from stdin instead; see
+`--key-file` takes an OpenSSH or PEM private key. To pin a bastion added
+without one: `mwsqlctl bastion pin <name> --trust-host-key` (or
+`--fingerprint`). For CI, `--password-stdin` reads the password, or with
+`--key-file` the key's passphrase, from stdin; see
 [Scripting credential setup](#scripting-credential-setup).
-
-SSH key auth (`--key-file`) is accepted and stored but not functional yet;
-the CLI warns when you use it. Use password bastions for now.
 
 **Credentials.** A credential is a backend database user plus its password.
 The two staging environments will share this one:
@@ -296,6 +308,26 @@ mwsqlctl env add <local> \
 unreachable. The env is still saved, so fix the problem and re-check with
 `mwsqlctl env test <env>`. Pass `--no-validate` to skip the probe.
 
+Change an env later without minting a new token; only the flags you pass
+change. A new port takes effect at once and ends that env's open sessions:
+
+```sh
+mwsqlctl env set <staging-1> --listen-port 7433 --max-pool 4 --idle-timeout-secs 900
+```
+
+`--query-timeout-secs N` cancels any statement still running after N seconds:
+MySQL clients get error 3024, Postgres clients SQLSTATE 57014, and the session
+stays open. MySQL has no out-of-band cancel, so each timeout opens one more
+backend login to send `KILL QUERY`; if the account has a connection cap, keep
+`--max-pool` at least one below it. A statement that still runs 5s after the
+cancel ends the session. Off (0) by default; `import` sets 3600, the old
+proxy's cap.
+
+A session that ends outside a transaction hands its backend connection back
+reset (`COM_RESET_CONNECTION` / the parts of `DISCARD ALL`), so the next
+session skips the connect and login. Idle pooled connections close after
+`--idle-timeout-secs`.
+
 Every env starts read-only. Allow writes at creation with
 `--policy read-write`, or flip it later:
 
@@ -322,6 +354,16 @@ mwsqlctl cred rm <credential>
 mwsqlctl bastion rm <bastion>
 ```
 
+See what the running daemon is serving: one line per env with its listener,
+backend connections in use, its bastion's state (up, down and when it next
+dials, or refused), and the last backend connect error:
+
+```sh
+mwsqlctl status
+```
+
+`status` asks the running service; it does not work with `--user`.
+
 Read the audit log. Every query decision and every admin action is one JSON
 line; this prints the tail:
 
@@ -343,8 +385,12 @@ instead of re-entering everything:
 mwsqlctl import --from-dir /path/to/deployment
 ```
 
-Import refuses to overwrite: a name or listen port that already exists is an
-error, so clear the target first or rename.
+Imported envs take client ports from 6033 up, the same as the proxy they
+replace. To run both side by side during a migration, start elsewhere with
+`--port-base 7033`. A port already taken by an existing env moves to the
+next free one, and import prints the ports it used. Import refuses to
+overwrite: a name that already exists is an error, so clear the target first
+or rename.
 
 ### Scripting credential setup
 
@@ -418,6 +464,7 @@ Or the MySQL wrapper, which remembers the token:
 ```sh
 mwsql login <staging-1> --port <6433>
 mwsql <staging-1> -e "SELECT count(*) FROM <table>"
+mwsql <staging-1> -D <other-db> -e "SHOW TABLES"
 mwsql logout <staging-1>          # forget the stored token
 ```
 
@@ -585,8 +632,9 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   connecting in the clear.
 - Each client connection gets its own backend connection for its whole
   session, so `USE`, `SET`, transactions and temp tables behave as they would
-  on a direct connection, and nothing carries over to another client. The
-  backend connection is closed when the client disconnects. `max_pool`
+  on a direct connection, and nothing carries over to another client. When
+  the client disconnects outside a transaction, the backend connection is
+  reset and kept for the next session; otherwise it is closed. `max_pool`
   (default 16) caps concurrent client sessions per environment.
 - Read-only is the default and is enforced for every client, whatever the
   backend account can do.
@@ -617,7 +665,7 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   minutes, so a shared account is not locked out; an unpinned host key stops
   redialing until the bastion is changed. An unpinned bastion accepted with
   `--allow-tofu` stays held to the key it first presented.
-- SSH bastions use password auth today. Key auth is not wired yet.
+- SSH bastions take a password or a private key.
 
 ## License
 

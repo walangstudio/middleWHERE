@@ -38,7 +38,7 @@ fn bastion_lifecycle() {
             port: 22,
             ssh_user: "tunnel",
             auth: bastion::BastionAuthInput::Password(SecretStr::new("hunter2")),
-            fingerprint: None,
+            fingerprints: Vec::new(),
         },
     )
     .unwrap();
@@ -66,7 +66,7 @@ fn bastion_lifecycle() {
             port: 22,
             ssh_user: "x",
             auth: bastion::BastionAuthInput::Password(SecretStr::new("p")),
-            fingerprint: None,
+            fingerprints: Vec::new(),
         },
     )
     .unwrap_err();
@@ -93,7 +93,7 @@ fn bastion_key_auth_round_trip() {
                 pem: SecretBytes::new(pem.to_vec()),
                 passphrase: Some(SecretStr::new("kpw")),
             },
-            fingerprint: None,
+            fingerprints: Vec::new(),
         },
     )
     .unwrap();
@@ -182,7 +182,7 @@ fn bastion_rm_rejected_when_env_references_it() {
             port: 22,
             ssh_user: "x",
             auth: bastion::BastionAuthInput::Password(SecretStr::new("p")),
-            fingerprint: None,
+            fingerprints: Vec::new(),
         },
     )
     .unwrap();

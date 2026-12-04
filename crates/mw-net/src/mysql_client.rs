@@ -51,6 +51,9 @@ pub struct BackendManager {
     /// The server's `innodb_rollback_on_timeout` (global, read-only), seen at
     /// connect. When on, a lock wait timeout rolls back the whole transaction.
     pub rollback_on_timeout: std::sync::atomic::AtomicBool,
+    pub last_error: crate::engine::LastError,
+    /// Set when the env's pool is replaced; see [`crate::engine::Backend::retire`].
+    pub retired: std::sync::atomic::AtomicBool,
 }
 
 impl BackendManager {
@@ -58,6 +61,8 @@ impl BackendManager {
         Self {
             opts,
             rollback_on_timeout: Default::default(),
+            last_error: Default::default(),
+            retired: Default::default(),
         }
     }
 }
@@ -127,6 +132,58 @@ impl Manager for BackendManager {
     type Error = BackendError;
 
     async fn create(&self) -> Result<Conn, BackendError> {
+        let conn = self.connect().await;
+        if let Err(e) = &conn {
+            self.last_error.record(e);
+        }
+        conn
+    }
+
+    async fn recycle(&self, conn: &mut Conn, _: &Metrics) -> RecycleResult<BackendError> {
+        conn.query_drop("SELECT 1")
+            .await
+            .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
+    }
+}
+
+impl BackendManager {
+    /// Make a session's connection fit for the next session: reset it, pin
+    /// the lexer settings again (the reset restores the server's), and select
+    /// the env's database (the reset keeps the session's). With no default
+    /// database, a connection the session moved to one is refused.
+    pub async fn reset_for_reuse(&self, conn: &mut Conn) -> Result<(), BackendError> {
+        if !conn.reset().await? {
+            return Err(BackendError::Setup(
+                "server has no COM_RESET_CONNECTION".into(),
+            ));
+        }
+        pin_session(conn).await?;
+        match &self.opts.database {
+            Some(db) => {
+                let sql = crate::router::use_statement(db)
+                    .ok_or_else(|| BackendError::Setup(format!("bad database {db:?}")))?;
+                conn.query_drop(sql).await?;
+            }
+            None => {
+                let db: Option<Option<String>> = conn.query_first("SELECT DATABASE()").await?;
+                if db.flatten().is_some() {
+                    return Err(BackendError::Setup("session selected a database".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop the statement running on backend connection `id`, from a second
+    /// login: MySQL has no out-of-band cancel.
+    pub async fn kill_query(&self, id: u32) -> Result<(), BackendError> {
+        let mut side = Conn::new(self.opts.to_opts()).await?;
+        let killed = side.query_drop(format!("KILL QUERY {id}")).await;
+        let _ = side.disconnect().await;
+        Ok(killed?)
+    }
+
+    async fn connect(&self) -> Result<Conn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
         pin_session(&mut conn).await?;
         // Option<String>: query_first panics on a value it can't convert, and
@@ -147,12 +204,6 @@ impl Manager for BackendManager {
             Err(e) => return Err(e.into()),
         }
         Ok(conn)
-    }
-
-    async fn recycle(&self, conn: &mut Conn, _: &Metrics) -> RecycleResult<BackendError> {
-        conn.query_drop("SELECT 1")
-            .await
-            .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
     }
 }
 

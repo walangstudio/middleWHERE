@@ -40,10 +40,46 @@ pub struct BastionAddArgs<'a> {
     pub port: u16,
     pub ssh_user: &'a str,
     pub auth: BastionAuthInput,
-    pub fingerprint: Option<HostKeyFingerprint>,
+    pub fingerprints: Vec<HostKeyFingerprint>,
+}
+
+/// Names show up in commands the CLI prints for pasting (`mwsql login <env>`,
+/// `bastion pin <name>`), so they stay shell-safe: letters, digits, `-`, `_`,
+/// `.`, starting with a letter or digit.
+pub fn check_name(kind: &str, name: &str) -> Result<()> {
+    if !is_valid_name(name) {
+        bail!(
+            "{kind} name {name:?} must be letters, digits, '-', '_' or '.', start with a letter or digit, and be at most 64 characters"
+        );
+    }
+    Ok(())
+}
+
+fn is_valid_name(name: &str) -> bool {
+    name.len() <= 64 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && plain_word(name)
+}
+
+/// Letters, digits, `-`, `_` and `.` only: one word to any shell.
+fn plain_word(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+/// `s` if it can go into a command printed for pasting as one plain word
+/// (letters, digits, `-`, `_`, `.`, not starting with `-`), else
+/// `placeholder`. Names added before the naming rule, and database names,
+/// may not.
+pub fn paste_safe<'a>(s: &'a str, placeholder: &'a str) -> &'a str {
+    let safe = !s.is_empty() && !s.starts_with('-') && plain_word(s);
+    if safe {
+        s
+    } else {
+        placeholder
+    }
 }
 
 pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
+    check_name("bastion", args.name)?;
     if cfg.bastions.contains_key(args.name) {
         bail!("bastion {:?} already exists", args.name);
     }
@@ -61,7 +97,7 @@ pub fn add_bastion(cfg: &mut Config, args: BastionAddArgs<'_>) -> Result<()> {
             port: args.port,
             ssh_user: args.ssh_user.to_string(),
             auth,
-            pinned_host_keys: args.fingerprint.into_iter().collect(),
+            pinned_host_keys: args.fingerprints,
         },
     );
     Ok(())
@@ -112,6 +148,7 @@ pub fn add_cred(
     backend_user: &str,
     password: SecretStr,
 ) -> Result<()> {
+    check_name("credential", name)?;
     if cfg.credentials.contains_key(name) {
         bail!("credential {:?} already exists", name);
     }
@@ -190,9 +227,12 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
                supported engines: mysql, postgres"
         );
     }
+    check_name("env", args.name)?;
     if cfg.envs.contains_key(args.name) {
         bail!("env {:?} already exists", args.name);
     }
+    check_not_blank("--backend-host", Some(args.backend_host))?;
+    check_not_blank("--database", args.default_database)?;
     if !cfg.credentials.contains_key(args.credential) {
         bail!("credential {:?} not found", args.credential);
     }
@@ -212,6 +252,7 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
     };
     let mut pool = PoolSettings::default();
     if let Some(n) = args.max_pool {
+        check_max_pool(n)?;
         pool.max_size = n;
     }
 
@@ -238,6 +279,116 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
         engine: args.engine,
         database: args.default_database.map(|s| s.to_string()),
     })
+}
+
+/// Settings `env set` changes; `None` keeps the current value. The token and
+/// the policy are not here: `grant` and `policy` own those (policy has its own
+/// confirmation for writes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EnvPatch {
+    pub listen_port: Option<u16>,
+    pub max_pool: Option<u32>,
+    pub idle_timeout_secs: Option<u32>,
+    pub query_timeout_secs: Option<u32>,
+    pub database: Option<String>,
+    pub backend_host: Option<String>,
+    pub backend_port: Option<u16>,
+    pub credential: Option<String>,
+    pub bastion: Option<String>,
+}
+
+impl EnvPatch {
+    pub fn is_empty(&self) -> bool {
+        self.listen_port.is_none()
+            && self.max_pool.is_none()
+            && self.idle_timeout_secs.is_none()
+            && self.query_timeout_secs.is_none()
+            && self.database.is_none()
+            && self.backend_host.is_none()
+            && self.backend_port.is_none()
+            && self.credential.is_none()
+            && self.bastion.is_none()
+    }
+}
+
+/// An empty database or host is stored, then fails much later (a MySQL
+/// connection with an empty default database is never reused).
+fn check_not_blank(flag: &str, v: Option<&str>) -> Result<()> {
+    if v.is_some_and(|v| v.trim().is_empty()) {
+        bail!("{flag} cannot be empty");
+    }
+    Ok(())
+}
+
+/// A pool of 0 would leave every session waiting for a connection.
+fn check_max_pool(n: u32) -> Result<()> {
+    if n == 0 {
+        bail!("--max-pool must be at least 1");
+    }
+    Ok(())
+}
+
+/// Change an env's settings in place, keeping its token.
+pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
+    if patch.is_empty() {
+        bail!("nothing to change: pass at least one setting");
+    }
+    if let Some(n) = patch.max_pool {
+        check_max_pool(n)?;
+    }
+    check_not_blank("--database", patch.database.as_deref())?;
+    check_not_blank("--backend-host", patch.backend_host.as_deref())?;
+    if let Some(c) = &patch.credential {
+        if !cfg.credentials.contains_key(c) {
+            bail!("credential {c:?} not found");
+        }
+    }
+    if let Some(b) = &patch.bastion {
+        if !cfg.bastions.contains_key(b) {
+            bail!("bastion {b:?} not found");
+        }
+    }
+    if let Some(p) = patch.listen_port {
+        if cfg
+            .envs
+            .iter()
+            .any(|(n, e)| n != name && e.listen_port == p)
+        {
+            bail!("port {p} is already in use by another env");
+        }
+    }
+    let env = cfg
+        .envs
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("env {name:?} not found"))?;
+    if let Some(p) = patch.listen_port {
+        env.listen_port = p;
+    }
+    if let Some(n) = patch.max_pool {
+        env.pool.max_size = n;
+    }
+    if let Some(s) = patch.idle_timeout_secs {
+        env.pool.idle_timeout_secs = s;
+    }
+    if let Some(s) = patch.query_timeout_secs {
+        env.pool.query_timeout_secs = s;
+    }
+    if let Some(d) = patch.database {
+        env.default_database = Some(d);
+    }
+    if let Some(h) = patch.backend_host {
+        env.backend_host = h;
+    }
+    if let Some(p) = patch.backend_port {
+        env.backend_port = p;
+    }
+    if let Some(c) = patch.credential {
+        env.credential = c;
+    }
+    if let Some(b) = patch.bastion {
+        env.bastion = Some(b);
+    }
+    Ok(())
 }
 
 pub fn rm_env(cfg: &mut Config, name: &str) -> Result<()> {
@@ -315,46 +466,108 @@ pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Res
 // import merge
 // ---------------------------------------------------------------------------
 
-/// Merge a parsed import `fragment` into `existing`. Refuses if any imported
-/// name already exists or any listen port collides — the source directory is
-/// parsed by the (unprivileged) caller; only this validated merge touches the
-/// live config.
-pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
+/// Merge a parsed import `fragment` into `existing`; returns each imported
+/// env's listen port. Refuses if any imported name already exists; an env
+/// whose port is taken moves to the next free one above it. The source
+/// directory is parsed by the (unprivileged) caller; only this validated
+/// merge touches the live config.
+pub fn merge_import(existing: &mut Config, mut fragment: Config) -> Result<Vec<(String, u16)>> {
     for n in fragment.bastions.keys() {
+        check_name("bastion", n)?;
         if existing.bastions.contains_key(n) {
             bail!("bastion {n:?} already exists in target config");
         }
     }
     for n in fragment.credentials.keys() {
+        check_name("credential", n)?;
         if existing.credentials.contains_key(n) {
             bail!("credential {n:?} already exists in target config");
         }
     }
     for n in fragment.envs.keys() {
+        check_name("env", n)?;
         if existing.envs.contains_key(n) {
             bail!("env {n:?} already exists in target config");
         }
     }
-    let used: std::collections::HashSet<u16> =
+    let mut used: std::collections::HashSet<u16> =
         existing.envs.values().map(|e| e.listen_port).collect();
-    for e in fragment.envs.values() {
-        if used.contains(&e.listen_port) {
-            bail!(
-                "listen port {} collides with an existing env; clear the target first",
-                e.listen_port
-            );
+    let mut order: Vec<&mut Env> = fragment.envs.values_mut().collect();
+    order.sort_by_key(|e| e.listen_port);
+    for e in order {
+        let mut p = e.listen_port;
+        while used.contains(&p) {
+            p = p.checked_add(1).ok_or_else(|| {
+                anyhow!(
+                    "no free listen port above {}; import with a lower --port-base",
+                    e.listen_port
+                )
+            })?;
         }
+        e.listen_port = p;
+        used.insert(p);
     }
-
+    let ports = fragment
+        .envs
+        .iter()
+        .map(|(n, e)| (n.clone(), e.listen_port))
+        .collect();
     existing.bastions.extend(fragment.bastions);
     existing.credentials.extend(fragment.credentials);
     existing.envs.extend(fragment.envs);
-    Ok(())
+    Ok(ports)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_safe_keeps_plain_words_only() {
+        for ok in ["jump", "_analytics", "prod-db.1"] {
+            assert_eq!(paste_safe(ok, "<x>"), ok);
+        }
+        for bad in ["", "-x", "a b", "$(id)", "a;b", "a'b"] {
+            assert_eq!(paste_safe(bad, "<x>"), "<x>", "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_unsafe_names() {
+        let mut existing = Config::default();
+        let mut fragment = Config::default();
+        fragment.credentials.insert(
+            "$(id)".into(),
+            Credential {
+                backend_user: "u".into(),
+                backend_password: SecretStr::new("p"),
+            },
+        );
+        let err = merge_import(&mut existing, fragment)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credential name"), "{err}");
+    }
+
+    #[test]
+    fn names_stay_shell_safe() {
+        for ok in ["jump", "prod-db.1", "a_b", "X9"] {
+            assert!(check_name("env", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "--fingerprint",
+            ".hidden",
+            "a b",
+            "$(id)",
+            "a\"b",
+            "a;b",
+            &"x".repeat(65),
+        ] {
+            assert!(check_name("env", bad).is_err(), "{bad}");
+        }
+    }
 
     fn cfg_with_cred() -> Config {
         let mut cfg = Config::default();
@@ -381,6 +594,80 @@ mod tests {
             max_pool: None,
             engine: EngineKind::MySql,
         }
+    }
+
+    #[test]
+    fn set_env_changes_settings_and_keeps_the_token() {
+        let mut cfg = cfg_with_cred();
+        add_env(&mut cfg, env_args("e", "c")).unwrap();
+        add_env(&mut cfg, env_args("f", "c")).unwrap();
+        let auth = format!("{:?}", cfg.envs["e"].client_auth);
+        let taken = cfg.envs["f"].listen_port;
+
+        let patch = EnvPatch {
+            listen_port: Some(7000),
+            idle_timeout_secs: Some(0),
+            database: Some("app".into()),
+            ..Default::default()
+        };
+        set_env(&mut cfg, "e", patch).unwrap();
+        let e = &cfg.envs["e"];
+        assert_eq!(e.listen_port, 7000);
+        assert_eq!(e.pool.idle_timeout_secs, 0);
+        assert_eq!(e.default_database.as_deref(), Some("app"));
+        assert_eq!(format!("{:?}", e.client_auth), auth, "token unchanged");
+
+        // Its own port is fine; another env's is not.
+        let same = EnvPatch {
+            listen_port: Some(7000),
+            ..Default::default()
+        };
+        assert!(set_env(&mut cfg, "e", same).is_ok());
+        for (patch, why) in [
+            (
+                EnvPatch {
+                    listen_port: Some(taken),
+                    ..Default::default()
+                },
+                "already in use",
+            ),
+            (
+                EnvPatch {
+                    credential: Some("nope".into()),
+                    ..Default::default()
+                },
+                "credential",
+            ),
+            (
+                EnvPatch {
+                    bastion: Some("nope".into()),
+                    ..Default::default()
+                },
+                "bastion",
+            ),
+            (EnvPatch::default(), "nothing to change"),
+            (
+                EnvPatch {
+                    max_pool: Some(0),
+                    ..Default::default()
+                },
+                "at least 1",
+            ),
+            (
+                EnvPatch {
+                    database: Some(String::new()),
+                    ..Default::default()
+                },
+                "cannot be empty",
+            ),
+        ] {
+            let err = set_env(&mut cfg, "e", patch).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        assert_eq!(
+            cfg.envs["e"].listen_port, 7000,
+            "a refused patch changes nothing"
+        );
     }
 
     #[test]
@@ -537,7 +824,7 @@ mod tests {
                 port: 22,
                 ssh_user: "u",
                 auth: BastionAuthInput::Password(SecretStr::new("pw")),
-                fingerprint: None,
+                fingerprints: Vec::new(),
             },
         )
         .unwrap();
@@ -549,7 +836,7 @@ mod tests {
                 port: 22,
                 ssh_user: "u",
                 auth: BastionAuthInput::Password(SecretStr::new("pw")),
-                fingerprint: None,
+                fingerprints: Vec::new(),
             },
         )
         .unwrap_err()
@@ -614,19 +901,24 @@ mod tests {
             .to_string()
             .contains("already exists"));
 
-        // Port collision with distinct names.
+        // A taken port moves to the next free one, and so does the env
+        // after it that wanted that one.
+        let taken = existing.envs.values().next().unwrap().listen_port;
         let mut frag2 = Config::default();
         add_cred(&mut frag2, "c2", "u", SecretStr::new("p")).unwrap();
-        add_env(&mut frag2, {
-            let mut a = env_args("e2", "c2");
-            a.listen_port = Some(6033);
-            a
-        })
-        .unwrap();
-        assert!(merge_import(&mut existing, frag2)
-            .unwrap_err()
-            .to_string()
-            .contains("collides"));
+        for (name, port) in [("e2", taken), ("e3", taken + 1)] {
+            add_env(&mut frag2, {
+                let mut a = env_args(name, "c2");
+                a.listen_port = Some(port);
+                a
+            })
+            .unwrap();
+        }
+        let ports = merge_import(&mut existing, frag2).unwrap();
+        assert_eq!(
+            ports,
+            vec![("e2".to_string(), taken + 1), ("e3".to_string(), taken + 2)]
+        );
     }
 
     #[test]

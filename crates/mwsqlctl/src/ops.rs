@@ -57,22 +57,17 @@ pub struct BastionInput {
     pub fingerprints: Vec<String>,
 }
 
-/// Only one pinned key per bastion is wired end to end today: the mutation and
-/// the control DTO both carry a single fingerprint. Accepting several and
-/// keeping `.first()` would silently drop the rest, and the drop only surfaces
-/// much later as a hard connection refusal when the unpinned host answers.
-pub fn single_fingerprint(fingerprints: &[String]) -> Result<Option<HostKeyFingerprint>> {
-    if fingerprints.len() > 1 {
-        bail!(
-            "only one --fingerprint is supported per bastion (got {}); \
-             pin the key the bastion presents today",
-            fingerprints.len()
-        );
+/// Parse every `--fingerprint`, dropping repeats of the same key. A bastion
+/// presents one key per algorithm, so several pins are normal.
+pub fn parse_fingerprints(fingerprints: &[String]) -> Result<Vec<HostKeyFingerprint>> {
+    let mut out: Vec<HostKeyFingerprint> = Vec::new();
+    for s in fingerprints {
+        let fp = parse_fingerprint(s)?;
+        if !out.iter().any(|p| p.sha256_b64 == fp.sha256_b64) {
+            out.push(fp);
+        }
     }
-    fingerprints
-        .first()
-        .map(|s| parse_fingerprint(s))
-        .transpose()
+    Ok(out)
 }
 
 /// Resolve a bastion's auth secret in-process: read the PEM key file (prompting
@@ -81,21 +76,17 @@ pub fn single_fingerprint(fingerprints: &[String]) -> Result<Option<HostKeyFinge
 /// identically before the secret is sealed / sent.
 pub fn resolve_bastion_auth(input: &BastionInput) -> Result<bastion::BastionAuthInput> {
     if let Some(path) = &input.key_file {
-        // The key is validated, sealed, and stored, but the daemon cannot USE
-        // it yet (mw-net's BastionSession only speaks password auth until
-        // Phase 7b). Storing silently would strand the operator at first
-        // connect with no hint of why.
-        eprintln!(
-            "warning: SSH key auth is stored but NOT functional yet - every \
-             connection through this bastion will fail until key auth ships; \
-             use password auth for a working tunnel"
-        );
         let pem = std::fs::read(path).with_context(|| format!("read key {}", path.display()))?;
-        let passphrase = if read_yes_no("key has a passphrase? [y/N]: ")? {
+        // With a key, --password-stdin carries its passphrase.
+        let passphrase = if input.password_stdin {
+            Some(SecretStr::new(read_secret("key passphrase: ", true)?))
+        } else if read_yes_no("key has a passphrase? [y/N]: ")? {
             Some(SecretStr::new(read_secret("key passphrase: ", false)?))
         } else {
             None
         };
+        // Catch a wrong passphrase or a non-key file now, not at first connect.
+        check_key(path, passphrase.as_ref())?;
         Ok(bastion::BastionAuthInput::Key {
             pem: SecretBytes::new(pem),
             passphrase,
@@ -108,7 +99,7 @@ pub fn resolve_bastion_auth(input: &BastionInput) -> Result<bastion::BastionAuth
 
 pub fn add_bastion(t: Target, input: BastionInput) -> Result<()> {
     let auth = resolve_bastion_auth(&input)?;
-    let fingerprint = single_fingerprint(&input.fingerprints)?;
+    let fingerprints = parse_fingerprints(&input.fingerprints)?;
     bastion::add(
         t.state_dir,
         t.ks,
@@ -118,7 +109,7 @@ pub fn add_bastion(t: Target, input: BastionInput) -> Result<()> {
             port: input.port,
             ssh_user: &input.ssh_user,
             auth,
-            fingerprint,
+            fingerprints,
         },
     )
 }
@@ -231,6 +222,7 @@ fn percent_decode(s: &str) -> String {
 
 /// Non-secret inputs for adding an env. `backend_port` defaults to the engine's
 /// conventional port when `None`.
+#[derive(Clone)]
 pub struct EnvInput {
     pub name: String,
     pub backend_host: String,
@@ -355,14 +347,113 @@ pub fn read_yes_no(prompt: &str) -> Result<bool> {
     ))
 }
 
+/// A host-key pin, as `mwsqld hostkey` prints it (`<algo>:<sha256_b64>`) or
+/// as `ssh-keygen -l` does: `SHA256:<b64>`, or that whole line
+/// (`256 SHA256:<b64> host (ED25519)`). The hash must be a SHA-256.
 pub fn parse_fingerprint(s: &str) -> Result<HostKeyFingerprint> {
-    let (algo, b64) = s
-        .split_once(':')
-        .ok_or_else(|| anyhow!("fingerprint must be <algo>:<sha256_b64>"))?;
+    use base64::Engine;
+    const FORMAT: &str =
+        "fingerprint must be <algo>:<sha256_b64>, or SHA256:<b64> as `ssh-keygen -l` prints it";
+    // One key per pin: a pasted multi-line `ssh-keygen -lf` takes the first.
+    let s = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let token = s
+        .split_whitespace()
+        .find(|t| t.contains(':'))
+        .ok_or_else(|| anyhow!(FORMAT))?;
+    let (algo, b64) = token.split_once(':').ok_or_else(|| anyhow!(FORMAT))?;
+    let b64 = b64.trim_end_matches('=');
+    let digest = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(b64)
+        .map_err(|_| anyhow!(FORMAT))?;
+    if digest.len() != 32 {
+        bail!("{FORMAT} (this is not a SHA-256 hash)");
+    }
+    // `ssh-keygen -l` names the key type last, in parentheses. It's only a
+    // label: the daemon matches on the hash.
+    let algo = if algo.eq_ignore_ascii_case("sha256") {
+        s.rsplit_once('(')
+            .and_then(|(_, t)| t.trim().strip_suffix(')'))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "sha256".to_string())
+    } else {
+        algo.to_string()
+    };
     Ok(HostKeyFingerprint {
-        algo: algo.to_string(),
+        algo,
         sha256_b64: b64.to_string(),
     })
+}
+
+/// Check that a private key reads with this passphrase, through the daemon
+/// binary's `check-key` (which links the SSH stack). The passphrase goes over
+/// stdin, never argv. Without the daemon binary the check is skipped.
+pub fn check_key(path: &Path, passphrase: Option<&SecretStr>) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let daemon = default_daemon_path()?;
+    if !daemon.exists() {
+        eprintln!(
+            "warning: {} not found; the key is not checked",
+            daemon.display()
+        );
+        return Ok(());
+    }
+    let mut child = Command::new(&daemon)
+        .args(["check-key", "--"])
+        .arg(path)
+        // Plain stderr: the version check below matches clap's wording.
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run {} check-key", daemon.display()))?;
+    // A daemon that exits early closes the pipe, so a write error is judged
+    // only after it exits: its status and stderr say why.
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| writeln!(stdin, "{}", passphrase.map(SecretStr::expose).unwrap_or("")));
+    let out = child.wait_with_output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && err.contains("unrecognized subcommand 'check-key'") {
+        bail!(
+            "{} is older than this mwsqlctl and can't check keys; update it to the same version",
+            daemon.display()
+        );
+    }
+    if let Some(Err(e)) = written {
+        if out.status.success() {
+            // The daemon passed a key it may never have got the passphrase for.
+            return Err(anyhow!(e).context("send the key passphrase to the check"));
+        }
+    }
+    if !out.status.success() {
+        bail!(
+            "{}: {}",
+            path.display(),
+            err.trim().trim_start_matches("Error: ")
+        );
+    }
+    Ok(())
+}
+
+/// Ask an SSH server for its host key without logging in (trust on first
+/// use), through the daemon binary's `hostkey` subcommand.
+pub fn fetch_host_key(host: &str, port: u16) -> Result<HostKeyFingerprint> {
+    let daemon = default_daemon_path()?;
+    let out = std::process::Command::new(&daemon)
+        .args(["hostkey", "--port", &port.to_string(), "--", host])
+        .output()
+        .with_context(|| format!("run {} hostkey", daemon.display()))?;
+    if !out.status.success() {
+        bail!(
+            "could not read the host key of {host}:{port}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_fingerprint(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 #[cfg(test)]
@@ -371,6 +462,10 @@ mod tests {
     use mw_core::secret::SecretStr;
     use mw_core::state::KeystoreChoice;
     use tempfile::TempDir;
+
+    /// Real SHA-256 host-key hashes (github.com's ed25519 key, and another).
+    const GH: &str = "+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+    const OTHER: &str = "nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8";
 
     fn target_dir() -> (TempDir, KeystoreChoice) {
         let tmp = TempDir::new().unwrap();
@@ -465,24 +560,18 @@ mod tests {
         }
     }
 
-    /// Silently keeping only the first pin is the dangerous outcome: the drop
-    /// surfaces later as an unexplained connection refusal.
     #[test]
-    fn single_fingerprint_rejects_a_second_pin() {
-        assert!(single_fingerprint(&[]).unwrap().is_none());
-
-        let one = ["ssh-ed25519:AAAA".to_string()];
-        assert_eq!(
-            single_fingerprint(&one).unwrap().unwrap().sha256_b64,
-            "AAAA"
-        );
-
-        let two = [
-            "ssh-ed25519:AAAA".to_string(),
-            "ssh-ed25519:BBBB".to_string(),
+    fn every_fingerprint_is_kept_once() {
+        assert!(parse_fingerprints(&[]).unwrap().is_empty());
+        let pins = [
+            format!("ssh-ed25519:{GH}"),
+            format!("ecdsa-sha2-nistp256:{OTHER}"),
+            format!("SHA256:{GH}"),
         ];
-        let err = single_fingerprint(&two).unwrap_err().to_string();
-        assert!(err.contains("only one --fingerprint"), "{err}");
+        let fps = parse_fingerprints(&pins).unwrap();
+        let hashes: Vec<_> = fps.iter().map(|f| f.sha256_b64.as_str()).collect();
+        assert_eq!(hashes, [GH, OTHER]);
+        assert!(parse_fingerprints(&["nonsense".into()]).is_err());
     }
 
     #[test]
@@ -503,9 +592,16 @@ mod tests {
         // Drive ops::add_bastion via a key file: no stdin read, and a
         // non-terminal stdin makes the passphrase prompt return false.
         let key = tmp.path().join("id_ed25519");
+        // A real (test-only) key: adding a bastion now checks that it reads.
         std::fs::write(
             &key,
-            b"-----BEGIN OPENSSH PRIVATE KEY-----\nDUMMY\n-----END OPENSSH PRIVATE KEY-----\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+             b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+             QyNTUxOQAAACBjYB3+5hdIxwZUQWix9vH/LSQ2C+nvZaftFvADx4FEMgAAAJDWMN3Q1jDd\n\
+             0AAAAAtzc2gtZWQyNTUxOQAAACBjYB3+5hdIxwZUQWix9vH/LSQ2C+nvZaftFvADx4FEMg\n\
+             AAAEBc1+jlhd4Rab8V08LKYQ66QNsuuZIn9lArqKEKd08EUGNgHf7mF0jHBlRBaLH28f8t\n\
+             JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=\n\
+             -----END OPENSSH PRIVATE KEY-----\n",
         )
         .unwrap();
         add_bastion(
@@ -574,10 +670,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_fingerprint_splits_on_first_colon() {
-        let fp = parse_fingerprint("ssh-ed25519:AAAAbase64==").unwrap();
-        assert_eq!(fp.algo, "ssh-ed25519");
-        assert_eq!(fp.sha256_b64, "AAAAbase64==");
-        assert!(parse_fingerprint("nocolon").is_err());
+    fn parse_fingerprint_accepts_our_and_ssh_keygen_forms() {
+        let fp = parse_fingerprint(&format!("ssh-ed25519:{GH}")).unwrap();
+        assert_eq!(
+            (fp.algo.as_str(), fp.sha256_b64.as_str()),
+            ("ssh-ed25519", GH)
+        );
+        // ssh-keygen -l output, padded or not, bare or the whole line.
+        let fp = parse_fingerprint(&format!("SHA256:{GH}=")).unwrap();
+        assert_eq!(fp.sha256_b64, GH);
+        let fp = parse_fingerprint(&format!("256 SHA256:{GH} github.com (ED25519)")).unwrap();
+        assert_eq!((fp.algo.as_str(), fp.sha256_b64.as_str()), ("ed25519", GH));
+        for bad in [
+            "nocolon",
+            "ssh-ed25519:AAAA",
+            "MD5:16:27:ac:a5",
+            "SHA256:not base64!",
+        ] {
+            assert!(parse_fingerprint(bad).is_err(), "{bad}");
+        }
     }
 }

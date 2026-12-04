@@ -47,7 +47,8 @@ struct LoginArgs {
 #[derive(Args)]
 struct RunArgs {
     env: String,
-    #[arg(long)]
+    /// Database to use, as with `mysql -D`.
+    #[arg(short = 'D', long = "database", visible_alias = "db")]
     db: Option<String>,
     /// SQL to execute. If omitted, read one statement from stdin.
     #[arg(short = 'e', long)]
@@ -164,6 +165,18 @@ mod tests {
                 assert_eq!(a.execute.as_deref(), Some("SELECT 1"));
             }
             _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn database_takes_the_mysql_spellings() {
+        for flag in ["-D", "--database", "--db"] {
+            let cli = Cli::try_parse_from(["mwsql", "run", "stage1", flag, "app"])
+                .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let Cmd::Run(a) = cli.cmd else {
+                panic!("expected Run")
+            };
+            assert_eq!(a.db.as_deref(), Some("app"), "{flag}");
         }
     }
 }

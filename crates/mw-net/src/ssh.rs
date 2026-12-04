@@ -9,9 +9,9 @@
 //! and `copy_bidirectional`-s bytes. The pool's `BackendOpts` is rewritten to
 //! point at `127.0.0.1:<local_port>` so mysql_async is none the wiser.
 //!
-//! Host keys are pinned in the sealed config. With an empty pin list the
-//! handler logs a TOFU warning and accepts — Phase 7b will add capture into
-//! mwsqlctl so first-connect can be turned into a permanent pin.
+//! Host keys are pinned in the sealed config; an unpinned bastion is refused
+//! unless the daemon runs with `--allow-tofu`. [`fetch_host_key`] reads a
+//! server's key without logging in, so `mwsqlctl` can show it and pin it.
 //!
 //! Each bastion has one [`BastionSlot`]. A keepalive detects a silent drop
 //! (sleep, VPN flap, NAT timeout) in about a minute. When the next tunneled
@@ -85,15 +85,56 @@ impl client::Handler for ClientHandler {
                  first-use (insecure).");
             return Ok(false);
         }
+        // The hash covers the whole key blob, algorithm name included, so it
+        // alone identifies the key; `algo` is a label (a pin pasted from
+        // `ssh-keygen -l` may not name it). Padding varies by tool.
         let ok = self
             .pinned
             .iter()
-            .any(|p| p.algo == algo && p.sha256_b64 == b64);
+            .any(|p| p.sha256_b64.trim_end_matches('=') == b64);
         if !ok {
             warn!(algo = %algo, sha256 = %b64,
                 "host key did NOT match any pinned fingerprint — refusing");
         }
         Ok(ok)
+    }
+}
+
+fn read_private_key(pem: &str, passphrase: Option<&str>) -> Result<russh::keys::PrivateKey> {
+    russh::keys::decode_secret_key(pem, passphrase).map_err(|e| match (&e, passphrase) {
+        (russh::keys::Error::KeyIsEncrypted, None) => {
+            anyhow!("the private key is encrypted: give its passphrase")
+        }
+        _ => anyhow!(
+            "not a usable private key, or the passphrase is wrong ({e}). Use an OpenSSH or PEM private key, not the .pub file"
+        ),
+    })
+}
+
+/// Check that a private key reads with this passphrase, without connecting.
+pub fn check_private_key(pem: &str, passphrase: Option<&str>) -> Result<()> {
+    read_private_key(pem, passphrase).map(|_| ())
+}
+
+/// The SSH server's host key fingerprint, read during key exchange without
+/// authenticating, so an operator can check it and pin it (trust on first
+/// use). The connection is refused right after the key is seen.
+pub async fn fetch_host_key(host: &str, port: u16) -> Result<HostKeyFingerprint> {
+    let captured = Arc::new(RwLock::new(None));
+    let handler = ClientHandler {
+        pinned: Vec::new(),
+        allow_tofu: false,
+        captured: captured.clone(),
+    };
+    let connect = client::connect(Arc::new(client::Config::default()), (host, port), handler);
+    // Refusing the key ends the handshake with an error; that is expected.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), connect).await;
+    let seen = captured.read().await.clone();
+    match (seen, outcome) {
+        (Some(fp), _) => Ok(fp),
+        (None, Err(_)) => Err(anyhow!("no SSH answer from {host}:{port} within 15s")),
+        (None, Ok(Err(e))) => Err(anyhow!(e).context(format!("ssh connect {host}:{port}"))),
+        (None, Ok(Ok(_))) => Err(anyhow!("{host}:{port} sent no host key")),
     }
 }
 
@@ -147,8 +188,22 @@ impl BastionSession {
                         .authenticate_password(b.ssh_user.clone(), password.expose())
                         .await?
                 }
-                BastionAuth::Key { .. } => {
-                    return Err(anyhow!("ssh key auth not yet wired (Phase 7b)"))
+                BastionAuth::Key {
+                    private_key_pem,
+                    passphrase,
+                } => {
+                    let pem = std::str::from_utf8(private_key_pem.expose())
+                        .context("the bastion private key is not PEM/OpenSSH text")?;
+                    let key = read_private_key(pem, passphrase.as_ref().map(|p| p.expose()))?;
+                    // RSA keys sign with the strongest hash the server
+                    // accepts; other key types ignore it.
+                    let hash = handle.best_supported_rsa_hash().await?.flatten();
+                    handle
+                        .authenticate_publickey(
+                            b.ssh_user.clone(),
+                            russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                        )
+                        .await?
                 }
             };
             if !authed.success() {
@@ -223,6 +278,12 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+/// Whether a dial failed because the bastion's host key is not pinned. Unlike
+/// a bastion that is down, that does not heal by itself: the env stops.
+pub fn is_host_key_rejection(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>().is_some_and(|r| r.latch)
+}
+
 /// No dial: the slot is waiting out a backoff after a failed one.
 #[derive(Debug)]
 struct BackingOff;
@@ -259,6 +320,8 @@ struct SlotState {
     /// Set after a latching [`Rejected`] dial: no redial until the bastion
     /// changes.
     rejected: Option<String>,
+    /// Why the last dial failed, for status; cleared by a successful one.
+    last_error: Option<String>,
 }
 
 impl BastionSlot {
@@ -269,6 +332,33 @@ impl BastionSlot {
             retired: AtomicBool::new(false),
             dials: AtomicUsize::new(0),
             state: RwLock::new(SlotState::default()),
+        }
+    }
+
+    /// One line for `mwsqlctl status`. Never waits: a slot locked by a dial
+    /// in progress reports "dialing".
+    pub fn status(&self) -> String {
+        if self.retired.load(Ordering::Acquire) {
+            return "retired (configuration changed)".into();
+        }
+        let Ok(st) = self.state.try_read() else {
+            return "dialing".into();
+        };
+        let dials = self.dials();
+        if let Some(why) = &st.rejected {
+            return format!("refused: {why}; not retrying until the bastion is changed");
+        }
+        if st.session.as_ref().is_some_and(|s| !s.is_closed()) {
+            return format!("up (dials: {dials})");
+        }
+        let why = st.last_error.as_deref().unwrap_or("no error recorded");
+        match st.not_before {
+            Some(t) if t > Instant::now() => format!(
+                "down, next dial in {}s: {why}",
+                (t - Instant::now()).as_secs().max(1)
+            ),
+            _ if dials == 0 => "not dialed yet".into(),
+            _ => format!("down, dials on the next connection: {why}"),
         }
     }
 
@@ -305,7 +395,10 @@ impl BastionSlot {
             ));
         }
         if let Some(why) = &st.rejected {
-            return Err(anyhow!("{why}; not retrying until the bastion is changed"));
+            return Err(anyhow!(Rejected {
+                msg: format!("{why}; not retrying until the bastion is changed"),
+                latch: true,
+            }));
         }
         if let Some(t) = st.not_before {
             let now = Instant::now();
@@ -334,12 +427,14 @@ impl BastionSlot {
                 }
                 st.not_before = None;
                 st.delay = Duration::ZERO;
+                st.last_error = None;
                 let s = Arc::new(s);
                 st.session = Some(s.clone());
                 Ok(s)
             }
             Err(e) => {
                 st.session = None;
+                st.last_error = Some(format!("{e:#}"));
                 match e.downcast_ref::<Rejected>() {
                     Some(r) if r.latch => st.rejected = Some(r.msg.clone()),
                     Some(_) => st.not_before = Some(Instant::now() + AUTH_RETRY),
@@ -424,17 +519,28 @@ impl BastionRegistry {
         bastion: &Bastion,
         allow_tofu: bool,
     ) -> Result<Arc<BastionSlot>> {
-        let slot = self
-            .inner
-            .write()
-            .await
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(BastionSlot::new(bastion.clone(), allow_tofu)))
-            .clone();
+        let slot = self.slot(name, bastion, allow_tofu).await;
         match slot.session().await {
             Err(e) if !e.is::<BackingOff>() => Err(e),
             _ => Ok(slot),
         }
+    }
+
+    /// The status line of `name`'s slot, if one exists.
+    pub async fn status(&self, name: &str) -> Option<String> {
+        self.inner.read().await.get(name).map(|s| s.status())
+    }
+
+    /// The bastion's slot without dialing: its first tunneled connection
+    /// dials. An env whose bastion is down still serves, and heals when the
+    /// bastion comes back.
+    pub async fn slot(&self, name: &str, bastion: &Bastion, allow_tofu: bool) -> Arc<BastionSlot> {
+        self.inner
+            .write()
+            .await
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(BastionSlot::new(bastion.clone(), allow_tofu)))
+            .clone()
     }
 
     /// Forget the slot for `name` so the next [`Self::get_or_open`] starts a

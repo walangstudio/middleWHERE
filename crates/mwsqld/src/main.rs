@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use mwsqld::{env_flag, init as init_state, load_config, resolve_cli_target, Daemon};
@@ -75,6 +75,18 @@ enum Cmd {
         #[arg(long)]
         allow_tofu: bool,
     },
+    /// Print an SSH server's host-key fingerprint as `<algo>:<sha256_b64>`,
+    /// without logging in, so it can be checked and pinned. `mwsqlctl` shells
+    /// out to this for trust-on-first-use.
+    Hostkey {
+        host: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+    },
+    /// Check that an SSH private key reads, with the passphrase given on the
+    /// first line of stdin (empty for none). `mwsqlctl` runs this when a
+    /// bastion is added, so a bad key fails then, not at first connect.
+    CheckKey { path: PathBuf },
     /// Internal: launched by the Windows Service Control Manager. Not for
     /// interactive use.
     #[cfg(windows)]
@@ -155,6 +167,19 @@ fn main() -> Result<()> {
                     let _ = tx.send(());
                 });
                 std::sync::Arc::new(daemon).run(rx).await
+            }
+            Cmd::CheckKey { path } => {
+                let pem = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                let mut pass = String::new();
+                std::io::stdin().read_line(&mut pass)?;
+                let pass = pass.trim_end_matches(['\r', '\n']);
+                mw_net::ssh::check_private_key(&pem, (!pass.is_empty()).then_some(pass))
+            }
+            Cmd::Hostkey { host, port } => {
+                let fp = mw_net::ssh::fetch_host_key(&host, port).await?;
+                println!("{}:{}", fp.algo, fp.sha256_b64);
+                Ok(())
             }
             Cmd::Test {
                 env,

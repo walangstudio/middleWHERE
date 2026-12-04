@@ -14,15 +14,24 @@ use crate::engine::BackendOpts;
 pub enum PgBackendError {
     #[error("postgres backend: {0}")]
     Pg(#[from] tokio_postgres::Error),
+    #[error("postgres backend not reusable: {0}")]
+    NotReusable(&'static str),
 }
 
 pub struct PgManager {
     opts: BackendOpts,
+    pub last_error: crate::engine::LastError,
+    /// Set when the env's pool is replaced; see [`crate::engine::Backend::retire`].
+    pub retired: std::sync::atomic::AtomicBool,
 }
 
 impl PgManager {
     pub fn new(opts: BackendOpts) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            last_error: Default::default(),
+            retired: Default::default(),
+        }
     }
 
     fn config(&self) -> tokio_postgres::Config {
@@ -43,6 +52,24 @@ impl Manager for PgManager {
     type Error = PgBackendError;
 
     async fn create(&self) -> Result<Client, PgBackendError> {
+        let client = self.connect().await;
+        if let Err(e) = &client {
+            self.last_error.record(e);
+        }
+        client
+    }
+
+    async fn recycle(&self, client: &mut Client, _: &Metrics) -> RecycleResult<PgBackendError> {
+        client
+            .simple_query("SELECT 1")
+            .await
+            .map(|_| ())
+            .map_err(|e| RecycleError::Backend(PgBackendError::Pg(e)))
+    }
+}
+
+impl PgManager {
+    async fn connect(&self) -> Result<Client, PgBackendError> {
         let (client, conn) = self.config().connect(NoTls).await?;
         // The connection object owns the socket; it must be polled for the
         // client to make progress. Drop = disconnect, which is what we want
@@ -58,19 +85,68 @@ impl Manager for PgManager {
         // client_encoding to UTF8 at startup.)
         // DateStyle too: the greeting advertises ISO, and binary results are
         // encoded from ISO text. Clients may still SET it for their session.
-        client
-            .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
-            .await?;
+        pin_session(&client).await?;
         Ok(client)
     }
 
-    async fn recycle(&self, client: &mut Client, _: &Metrics) -> RecycleResult<PgBackendError> {
+    /// Make a session's connection fit for the next session (outside a
+    /// transaction only): DISCARD ALL without its DEALLOCATE ALL, which would
+    /// also drop tokio-postgres's cached type-lookup statements and fail the
+    /// next describe of a custom type. Clients cannot PREPARE (the firewall
+    /// denies it); the proxy's own statements are closed when dropped. Then
+    /// pin the lexer settings again: RESET ALL restored the server's.
+    pub async fn reset_for_reuse(&self, client: &Client) -> Result<(), PgBackendError> {
+        // Its own round trip, first: a transaction the proxy failed to track
+        // must not reach the next session.
+        client.batch_execute("ROLLBACK").await?;
         client
-            .simple_query("SELECT 1")
-            .await
-            .map(|_| ())
-            .map_err(|e| RecycleError::Backend(PgBackendError::Pg(e)))
+            .batch_execute(
+                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+                 SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES",
+            )
+            .await?;
+        // A function the client may call can PREPARE through SQL (say, a
+        // helper with dynamic SQL), and the statement keeps the client's
+        // literals. DEALLOCATE ALL would also drop the driver's own type
+        // lookups, so such a connection is closed instead.
+        let rows = client
+            .simple_query("SELECT 1 FROM pg_prepared_statements WHERE from_sql LIMIT 1")
+            .await?;
+        if rows
+            .iter()
+            .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_)))
+        {
+            return Err(PgBackendError::NotReusable(
+                "a statement was prepared through SQL",
+            ));
+        }
+        pin_session(client).await?;
+        Ok(())
     }
+
+    /// Cancel the statement running on `token`'s connection and wait until
+    /// the server has acted on it: it closes the cancel connection after
+    /// signalling the backend. tokio-postgres's own cancel returns once the
+    /// request is sent, and one still in flight could cancel a later
+    /// statement instead. It uses no backend session slot.
+    pub async fn cancel(&self, token: &tokio_postgres::CancelToken) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut s =
+            tokio::net::TcpStream::connect((self.opts.host.as_str(), self.opts.port)).await?;
+        token
+            .cancel_query_raw(&mut s, NoTls)
+            .await
+            .map_err(std::io::Error::other)?;
+        let mut eof = [0u8; 1];
+        let _ = s.read(&mut eof).await;
+        Ok(())
+    }
+}
+
+async fn pin_session(client: &Client) -> Result<(), tokio_postgres::Error> {
+    client
+        .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
+        .await
 }
 
 pub type PgPool = Pool<PgManager>;

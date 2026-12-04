@@ -97,7 +97,7 @@ async fn happy_path_auth_ok() {
             &session.client_username_seen,
             &pool,
             &Policy::ReadOnly,
-            std::time::Duration::ZERO,
+            mw_net::idle::SessionLimits::default(),
             None,
         )
         .await
@@ -282,7 +282,10 @@ async fn idle_session_is_closed_after_timeout() {
             &session.client_username_seen,
             &dead_pool(),
             &Policy::ReadOnly,
-            std::time::Duration::from_secs(2),
+            mw_net::idle::SessionLimits {
+                idle: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
             None,
         )
         .await

@@ -42,6 +42,7 @@ pub fn print_token_block(
     token: &str,
     engine: EngineKind,
     database: Option<&str>,
+    token_to_stdout: bool,
 ) {
     let bar = "=".repeat(70);
     eprintln!("\n{bar}");
@@ -49,7 +50,17 @@ pub fn print_token_block(
     eprintln!("{bar}");
     eprintln!("  env:     {env}");
     eprintln!("  token:   {token}");
-    eprintln!("  connect: mwsql login {env} --port {port}");
+    // `mwsql` wraps the MySQL client; Postgres users have psql.
+    let cmd_env = mw_core::mutate::paste_safe(env, "<env>");
+    match engine {
+        EngineKind::Postgres => eprintln!(
+            "  connect: psql -h 127.0.0.1 -p {port} -U {cmd_env}{}   (password: the token)",
+            database
+                .map(|d| format!(" -d {}", mw_core::mutate::paste_safe(d, "<database>")))
+                .unwrap_or_default()
+        ),
+        _ => eprintln!("  connect: mwsql login {cmd_env} --port {port}"),
+    }
     eprintln!();
     eprintln!("  DBeaver / any SQL client — enter these fields:");
     eprintln!("    Host:      127.0.0.1");
@@ -67,7 +78,11 @@ pub fn print_token_block(
         eprintln!("    {uri}");
     }
     eprintln!("{bar}\n");
-    println!("{token}");
+    // The bare token on stdout is for scripts (`TOKEN=$(mwsqlctl env add ...)`);
+    // interactively it just repeats the block.
+    if token_to_stdout {
+        println!("{token}");
+    }
 }
 
 /// Render a freshly minted env token from a control-channel [`NewEnvOutputDto`]:
@@ -75,13 +90,14 @@ pub fn print_token_block(
 /// persisted-but-not-live WARNING when present. The single render point for
 /// `env add`, `grant`, and the wizard, so every path surfaces the note the same
 /// way.
-pub fn render_new_env(env: &str, out: &mw_core::control::NewEnvOutputDto) {
+pub fn render_new_env(env: &str, out: &mw_core::control::NewEnvOutputDto, token_to_stdout: bool) {
     print_token_block(
         env,
         out.listen_port,
         out.token.expose(),
         out.engine,
         out.database.as_deref(),
+        token_to_stdout,
     );
     render_token_note(&out.note);
 }

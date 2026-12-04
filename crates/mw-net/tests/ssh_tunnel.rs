@@ -541,3 +541,19 @@ async fn blackholed_backend_does_not_redial_the_bastion() {
     assert!(slot.open_channel("10.255.255.1", 3306).await.is_err());
     assert_eq!(slot.dials(), 1, "the healthy session is kept");
 }
+
+/// A bastion presents one key per algorithm, so any pinned key is accepted.
+#[tokio::test]
+async fn any_of_several_pins_is_accepted() {
+    let sshd = sshd_with_key(TEST_HOST_KEY).await;
+    let pins = vec![
+        fingerprint_of(OTHER_HOST_KEY),
+        fingerprint_of(TEST_HOST_KEY),
+    ];
+    let bastion = build_bastion(sshd, pins).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, false)
+        .await
+        .expect("the second pin matches");
+    assert_eq!(slot.dials(), 1);
+}

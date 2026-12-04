@@ -65,7 +65,7 @@ async fn proxy_select_one_through_real_backend() {
                     &session.client_username_seen,
                     &pool,
                     &pol,
-                    std::time::Duration::ZERO,
+                    mw_net::idle::SessionLimits::default(),
                     None,
                 )
                 .await;
@@ -122,6 +122,14 @@ async fn proxy_select_one_through_real_backend() {
 
 /// Proxy in front of MYSQL_TEST_URL with a backend pool of `max_pool`.
 async fn spawn_proxy(url: &str, max_pool: u32) -> std::net::SocketAddr {
+    spawn_proxy_with(url, max_pool, mw_net::idle::SessionLimits::default()).await
+}
+
+async fn spawn_proxy_with(
+    url: &str,
+    max_pool: u32,
+    limits: mw_net::idle::SessionLimits,
+) -> std::net::SocketAddr {
     let opts = mysql_async::Opts::from_url(url).expect("valid MYSQL_TEST_URL");
     let pool = build_pool(
         BackendOpts {
@@ -155,7 +163,7 @@ async fn spawn_proxy(url: &str, max_pool: u32) -> std::net::SocketAddr {
                         allow_ddl: true,
                         allow_admin: false,
                     },
-                    std::time::Duration::ZERO,
+                    limits,
                     s.database.as_deref(),
                 )
                 .await;
@@ -252,6 +260,211 @@ async fn session_state_is_pinned_and_never_leaks_to_the_next_client() {
     }
 }
 
+/// The backend connection of a session that ended cleanly is reset and reused:
+/// the next session gets the same connection (no new login) and none of the
+/// previous session's state. One that ended inside a transaction is closed,
+/// so its uncommitted write is rolled back, never inherited.
+#[tokio::test]
+async fn ended_session_conn_is_reset_and_reused() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    admin
+        .query_drop(
+            "CREATE DATABASE IF NOT EXISTS mw_other; \
+             CREATE TABLE IF NOT EXISTS mw_reuse (id INT AUTO_INCREMENT PRIMARY KEY, x INT); \
+             DELETE FROM mw_reuse",
+        )
+        .await
+        .unwrap();
+    let default_db: String = admin
+        .query_first("SELECT DATABASE()")
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = spawn_proxy(&url, 1).await;
+
+    let mut a = client(addr).await;
+    let a_id: u32 = a
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    for sql in [
+        "CREATE TEMPORARY TABLE mw_tmp (x INT)",
+        "SELECT GET_LOCK('mw_lock', 0)",
+        "SET time_zone = '+05:00'",
+        "INSERT INTO mw_reuse (x) VALUES (1)",
+        "USE mw_other",
+        "SET autocommit = 0",
+    ] {
+        a.query_drop(sql).await.unwrap();
+    }
+    a.disconnect().await.unwrap();
+
+    let mut b = client(addr).await;
+    let row: mysql_async::Row = b
+        .query_first(
+            "SELECT CONNECTION_ID(), IS_USED_LOCK('mw_lock'), @@session.time_zone, \
+             LAST_INSERT_ID(), DATABASE(), @@autocommit",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, lock, tz, last_id, db, autocommit): (
+        u32,
+        Option<i64>,
+        String,
+        u64,
+        Option<String>,
+        i64,
+    ) = mysql_async::from_row(row);
+    assert_eq!(id, a_id, "the next session reuses the connection");
+    assert_eq!(lock, None, "named lock leaked");
+    assert_ne!(tz, "+05:00", "time_zone leaked");
+    assert_eq!(last_id, 0, "LAST_INSERT_ID leaked");
+    assert_eq!(db.as_deref(), Some(default_db.as_str()), "USE leaked");
+    assert_eq!(autocommit, 1, "autocommit=0 leaked");
+    assert!(
+        b.query_drop("SELECT * FROM mw_tmp").await.is_err(),
+        "temporary table leaked"
+    );
+
+    // Ending inside a transaction closes the connection instead.
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("INSERT INTO mw_reuse (x) VALUES (2)")
+        .await
+        .unwrap();
+    b.disconnect().await.unwrap();
+    let mut c = client(addr).await;
+    let c_id: u32 = c
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        c_id, a_id,
+        "a connection left in a transaction is not reused"
+    );
+    let n: i64 = admin
+        .query_first("SELECT COUNT(*) FROM mw_reuse WHERE x = 2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "the uncommitted write was rolled back");
+}
+
+/// A statement past the env's query timeout is killed on the backend and the
+/// client gets 3024; the session stays usable.
+#[tokio::test]
+async fn query_timeout_kills_the_statement_and_keeps_the_session() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let limits = mw_net::idle::SessionLimits {
+        query: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let addr = spawn_proxy_with(&url, 2, limits).await;
+    let mut c = client(addr).await;
+    let started = std::time::Instant::now();
+    let err = c.query_drop("SELECT SLEEP(5)").await.unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 3024),
+        e => panic!("expected 3024, got {e}"),
+    }
+    let v: i64 = c.query_first("SELECT 1").await.unwrap().unwrap();
+    assert_eq!(v, 1, "the session survives the timeout");
+
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    let running: i64 = admin
+        .query_first(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP(5)%'",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(running, 0, "the backend still runs the statement");
+
+    // Cut mid result set: the client gets one ERR in place of the rest, and
+    // the next answer belongs to the next query.
+    let err = c
+        .query_drop(
+            "SELECT SLEEP(0.6) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 \
+             UNION ALL SELECT 4) t",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref se) if se.code == 3024),
+        "{err}"
+    );
+    let v: i64 = c.query_first("SELECT 42").await.unwrap().unwrap();
+    assert_eq!(v, 42, "the stream is still in step");
+
+    // Inside a transaction: the statement fails, the transaction stays open
+    // (its earlier write is still undone by ROLLBACK) and the session goes on.
+    c.query_drop("CREATE TEMPORARY TABLE mw_to (x INT) ENGINE=InnoDB")
+        .await
+        .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO mw_to VALUES (1)").await.unwrap();
+    let err = c.query_drop("SELECT SLEEP(5)").await.unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref se) if se.code == 3024),
+        "{err}"
+    );
+    c.query_drop("ROLLBACK").await.unwrap();
+    let n: i64 = c
+        .query_first("SELECT COUNT(*) FROM mw_to")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "the transaction was still open and rolled back");
+}
+
+/// A connection that had a KILL QUERY sent is never handed to another
+/// session: the kill could still land on its next statement.
+#[tokio::test]
+async fn conn_with_a_kill_sent_is_not_reused() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let limits = mw_net::idle::SessionLimits {
+        query: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let addr = spawn_proxy_with(&url, 1, limits).await;
+    let mut a = client(addr).await;
+    let a_id: u32 = a
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(a.query_drop("SELECT SLEEP(5)").await.is_err());
+    a.disconnect().await.unwrap();
+    let mut b = client(addr).await;
+    let b_id: u32 = b
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(a_id, b_id, "the killed session's connection was reused");
+}
+
 /// A backend configured with lexer-changing sql_mode flags must still lex like
 /// the firewall: the proxy strips them on every backend connection. Under
 /// ANSI_QUOTES, `"a\"` would be an identifier and the rest of the line code.
@@ -287,16 +500,31 @@ async fn backend_lexer_modes_are_neutralized() {
                 .stmt_cache_size(0),
         )
         .await?;
+        let first: Option<u32> = c.query_first("SELECT CONNECTION_ID()").await?;
+        c.disconnect().await?;
+        // A reused connection is reset, which restores the server's sql_mode;
+        // the proxy must pin it again.
+        let mut c = Conn::new(
+            OptsBuilder::default()
+                .ip_or_hostname(addr.ip().to_string())
+                .tcp_port(addr.port())
+                .user(Some("stage_w9"))
+                .pass(Some(CLIENT_TOKEN))
+                .stmt_cache_size(0),
+        )
+        .await?;
+        let again: Option<u32> = c.query_first("SELECT CONNECTION_ID()").await?;
         let mode: Option<String> = c.query_first("SELECT @@SESSION.sql_mode").await?;
         let one: Vec<mysql_async::Row> = c.query(r#"SELECT "a\" , 2 -- ""#).await?;
-        Ok::<_, mysql_async::Error>((mode, one))
+        Ok::<_, mysql_async::Error>((mode, one, first == again))
     }
     .await;
     admin
         .query_drop(format!("SET GLOBAL sql_mode = '{saved}'"))
         .await
         .unwrap();
-    let (mode, one) = observed.unwrap();
+    let (mode, one, reused) = observed.unwrap();
+    assert!(reused, "the second session reuses the reset connection");
     let mode = mode.unwrap();
     for bad in ["ANSI_QUOTES", "NO_BACKSLASH_ESCAPES"] {
         assert!(!mode.contains(bad), "{bad} survived: {mode}");

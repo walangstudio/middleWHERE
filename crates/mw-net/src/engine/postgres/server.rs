@@ -19,7 +19,7 @@ use super::binary;
 use super::client::{PgManager, PgPool};
 use super::proto::{self, PgProtoError, Startup};
 use crate::engine::EngineError;
-use crate::idle::{next_wait, within_idle};
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
 use crate::session_conn::SessionConn;
 
 type PinnedConn<'a> = SessionConn<'a, PgManager>;
@@ -33,6 +33,7 @@ const SQLSTATE_PROTOCOL_VIOLATION: &str = "08P01";
 const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
 const SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
 const SQLSTATE_INVALID_BINARY_REPRESENTATION: &str = "22P03";
+const SQLSTATE_QUERY_CANCELED: &str = "57014";
 
 pub struct PgSession {
     pub user_seen: String,
@@ -785,6 +786,7 @@ async fn backend_describe(
     conn: &mut PinnedConn<'_>,
     sql: &str,
     param_oids: &[u32],
+    query_timeout: Duration,
 ) -> Result<(Vec<i32>, Vec<(String, i32)>), BackendFailure> {
     // The client's declared types, as the backend should see them; 0 and
     // non-builtin OIDs go through as-is.
@@ -801,28 +803,66 @@ async fn backend_describe(
             })
         })
         .collect();
+    let manager = conn.manager();
     // No connection to lose yet: recoverable, as in exec.
     let client = conn.get().await.map_err(|e| BackendFailure {
         state: None,
         reason: format!("pool: {e}"),
         lost: None,
     })?;
-    let stmt = client.prepare_typed(sql, &types).await.map_err(|e| {
-        let (state, reason) = backend_error(&e);
-        BackendFailure {
-            state: state.map(str::to_string),
-            reason,
-            // Prepare runs nothing: safe to reconnect and retry.
-            lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
-        }
+    // Under the query timeout too: a prepare can wait on a lock.
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let cancel = client.cancel_token();
+    let prepared = with_deadline(
+        client.prepare_typed(sql, &types),
+        query_timeout,
+        &expired,
+        || cancel_backend(manager, cancel),
+    )
+    .await
+    .ok_or_else(|| BackendFailure {
+        state: Some(SQLSTATE_QUERY_CANCELED.into()),
+        reason: format!(
+            "query timeout after {}s; still running on backend",
+            query_timeout.as_secs()
+        ),
+        lost: Some(SQLSTATE_QUERY_CANCELED),
     })?;
-    let params = stmt.params().iter().map(|t| t.oid() as i32).collect();
-    let cols = stmt
-        .columns()
-        .iter()
-        .map(|c| (c.name().to_string(), c.type_().oid() as i32))
-        .collect();
-    Ok((params, cols))
+    let described = prepared
+        .map_err(|e| {
+            let (state, reason) = backend_error(&e);
+            BackendFailure {
+                state: state.map(str::to_string),
+                reason,
+                // Prepare runs nothing: safe to reconnect and retry.
+                lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
+            }
+        })
+        .map(|stmt| {
+            let params = stmt.params().iter().map(|t| t.oid() as i32).collect();
+            let cols = stmt
+                .columns()
+                .iter()
+                .map(|c| (c.name().to_string(), c.type_().oid() as i32))
+                .collect();
+            (params, cols)
+        });
+    // A cancel was sent: even if the prepare won the race, the cancel may
+    // still land on a later statement, so no other session gets this one.
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        conn.retire();
+    }
+    described
+}
+
+/// Cancel the statement running on `token`'s connection; see
+/// [`PgManager::cancel`].
+async fn cancel_backend(manager: &PgManager, token: tokio_postgres::CancelToken) {
+    match tokio::time::timeout(CANCEL_GRACE, manager.cancel(&token)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(err = %e, "pg cancel failed"),
+        Err(_) => warn!("pg cancel timed out"),
+    }
 }
 
 /// Firewall + execute, writing the protocol result frames (no ReadyForQuery,
@@ -862,6 +902,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
         return Ok(false);
     }
+    let manager = backend.conn.manager();
     let client = match backend.conn.get().await {
         Ok(c) => c,
         Err(e) => {
@@ -884,8 +925,45 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(false);
         }
     };
-    let ran = run_query(client, sql).await;
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let cancel = client.cancel_token();
+    let ran = with_deadline(
+        run_query(client, sql),
+        backend.query_timeout,
+        &expired,
+        || cancel_backend(manager, cancel),
+    )
+    .await;
     backend.last_statement = std::time::Instant::now();
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        backend.reusable = false;
+    }
+    let timeout_reason = || format!("query timeout after {}s", backend.query_timeout.as_secs());
+    let Some(ran) = ran else {
+        let reason = format!("{}; still running on backend", timeout_reason());
+        warn!(env = env_name, "{reason}");
+        AuditEvent::new(
+            env_name,
+            client_user,
+            sql,
+            AuditDecision::Error,
+            Some(reason),
+            None,
+            started.elapsed(),
+        )
+        .emit();
+        let _ = proto::write_raw(
+            stream,
+            &proto::fatal_response(
+                SQLSTATE_QUERY_CANCELED,
+                "canceling statement due to query timeout",
+            ),
+        )
+        .await;
+        return Err(EngineError::Backend(
+            "query timeout: backend did not stop".into(),
+        ));
+    };
     // COMMIT of a failed transaction is a rollback; say so, as Postgres does.
     // The tag otherwise comes from the SQL text, which would claim "COMMIT".
     let committed_failed =
@@ -927,7 +1005,13 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(e) => {
             warn!(env = env_name, err = %e, "pg backend query error");
-            let (state, reason) = backend_error(&e);
+            let (state, mut reason) = backend_error(&e);
+            // A statement that finished despite the deadline keeps its real
+            // outcome (its full result was received); one that failed after
+            // it is audited as the timeout it most likely was.
+            if expired.load(std::sync::atomic::Ordering::Relaxed) {
+                reason = format!("{} ({reason})", timeout_reason());
+            }
             AuditEvent::new(
                 env_name,
                 client_user,
@@ -1005,6 +1089,13 @@ struct Pinned<'a> {
     txn: TxnState,
     /// When the backend last ran a statement; bounds idle-in-transaction.
     last_statement: std::time::Instant,
+    /// Cancel a statement after this long; zero never does.
+    query_timeout: Duration,
+    /// Cleared when the next session must not get this connection: a cancel
+    /// was sent (Postgres may apply it to a later statement), or a prepare
+    /// failed (tokio-postgres then leaves its named statement on the server,
+    /// where `pg_prepared_statements` would show the next client its SQL).
+    reusable: bool,
 }
 
 struct Prepared {
@@ -1074,13 +1165,66 @@ pub async fn serve(
     settings: &[(String, String)],
     pool: &PgPool,
     pol: &Policy,
-    idle_timeout: Duration,
+    limits: SessionLimits,
 ) -> Result<(), EngineError> {
     let mut backend = Pinned {
         conn: PinnedConn::new(pool),
         txn: TxnState::default(),
         last_statement: std::time::Instant::now(),
+        query_timeout: limits.query,
+        reusable: true,
     };
+    let result = session_loop(
+        stream,
+        env_name,
+        client_user,
+        settings,
+        pol,
+        limits.idle,
+        &mut backend,
+    )
+    .await;
+    // An error may have left the connection mid-exchange, and a transaction
+    // the client never ended must not carry over. Both close it.
+    if !backend.reusable {
+        backend.conn.retire();
+    }
+    let manager = backend.conn.manager();
+    if result.is_ok()
+        && backend.reusable
+        && !backend.txn.in_txn
+        && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(client) = backend.conn.current() {
+            match tokio::time::timeout(
+                crate::router::RESET_TIMEOUT,
+                manager.reset_for_reuse(client),
+            )
+            .await
+            {
+                // Checked again: the pool may have been retired while the
+                // reset ran. Nothing awaits between this check and the return.
+                Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
+                    backend.conn.return_to_pool()
+                }
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => info!(env = env_name, err = %e, "pg backend conn not reusable"),
+                Err(_) => info!(env = env_name, "pg backend conn reset timed out"),
+            }
+        }
+    }
+    result
+}
+
+async fn session_loop(
+    stream: &mut TcpStream,
+    env_name: &str,
+    client_user: &str,
+    settings: &[(String, String)],
+    pol: &Policy,
+    idle_timeout: Duration,
+    backend: &mut Pinned<'_>,
+) -> Result<(), EngineError> {
     let mut prepared: HashMap<String, Prepared> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     // Set once an error occurs in an extended-protocol series; suppresses
@@ -1178,8 +1322,7 @@ pub async fn serve(
                 if sql.trim().is_empty() {
                     proto::write_raw(stream, &proto::empty_query_response()).await?;
                 } else {
-                    let _ =
-                        exec(stream, env_name, client_user, &sql, &mut backend, pol, None).await?;
+                    let _ = exec(stream, env_name, client_user, &sql, backend, pol, None).await?;
                 }
                 proto::write_raw(stream, &proto::ready_for_query(rfq_status(&backend.txn))).await?;
             }
@@ -1221,7 +1364,14 @@ pub async fn serve(
                 }
                 // Parse+Describe on the backend for accurate param/result
                 // metadata (pgjdbc relies on this for prepared reuse).
-                match backend_describe(&mut backend.conn, &m.query, &m.param_oids).await {
+                match backend_describe(
+                    &mut backend.conn,
+                    &m.query,
+                    &m.param_oids,
+                    backend.query_timeout,
+                )
+                .await
+                {
                     Ok((param_oids, col_meta)) => {
                         prepared.insert(
                             m.stmt.clone(),
@@ -1238,6 +1388,7 @@ pub async fn serve(
                         reason,
                         lost,
                     }) => {
+                        backend.reusable = false;
                         // A failed prepare aborts an open transaction too.
                         backend
                             .txn
@@ -1394,7 +1545,7 @@ pub async fn serve(
                     env_name,
                     client_user,
                     &sql,
-                    &mut backend,
+                    backend,
                     pol,
                     Some(&cols),
                 )

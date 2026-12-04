@@ -30,6 +30,17 @@ pub struct Session {
     pub settings: Vec<(String, String)>,
 }
 
+/// The innermost cause of an error. For a failed backend login that's the
+/// server's own words ("password authentication failed for user ..."), not
+/// the pool's "error occurred while creating a new object".
+pub(crate) fn root_cause(e: &dyn std::error::Error) -> String {
+    let mut e = e;
+    while let Some(next) = e.source() {
+        e = next;
+    }
+    e.to_string()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     /// Handshake/auth failed. The engine has already written its protocol's
@@ -42,6 +53,30 @@ pub enum EngineError {
     Backend(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// A snapshot of an env's backend pool for `mwsqlctl status`.
+#[derive(Debug, Default)]
+pub struct PoolStatus {
+    pub max: usize,
+    pub open: usize,
+    pub idle: usize,
+    /// The last failed backend connect: when, and why.
+    pub last_error: Option<(std::time::SystemTime, String)>,
+}
+
+/// The last failed backend connect, kept by a pool manager for status.
+#[derive(Debug, Default)]
+pub struct LastError(std::sync::Mutex<Option<(std::time::SystemTime, String)>>);
+
+impl LastError {
+    pub fn record(&self, e: &dyn std::fmt::Display) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((std::time::SystemTime::now(), e.to_string()));
+    }
+    pub fn get(&self) -> Option<(std::time::SystemTime, String)> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 /// Per-env backend connection source. Concrete pools stay engine-typed inside
@@ -58,6 +93,14 @@ pub trait Backend: Send + Sync {
     fn reap_idle(&self, _idle_timeout: Duration) -> usize {
         0
     }
+
+    fn status(&self) -> PoolStatus {
+        PoolStatus::default()
+    }
+
+    /// This pool was replaced (new settings, password or pin): sessions still
+    /// on it close their connections instead of returning them to it.
+    fn retire(&self) {}
 }
 
 #[async_trait::async_trait]
@@ -97,7 +140,7 @@ pub trait Engine: Send + Sync + 'static {
         session: &Session,
         backend: &dyn Backend,
         policy: &Policy,
-        idle_timeout: Duration,
+        limits: crate::idle::SessionLimits,
     ) -> Result<(), EngineError>;
 }
 

@@ -5,8 +5,6 @@
 //! [`crate::router::serve_session`] with its concrete `mysql_async` row path.
 //! The trait only relocates the *call sites*, never the protocol logic.
 
-use std::time::Duration;
-
 use tokio::net::TcpStream;
 
 use mw_core::config::{ClientAuth, EngineKind, Policy};
@@ -42,6 +40,26 @@ impl Backend for MySqlBackend {
             .retain(|_, m| crate::idle::should_retain(m.last_used(), idle_timeout))
             .removed
             .len()
+    }
+
+    fn status(&self) -> crate::engine::PoolStatus {
+        let s = self.0.status();
+        crate::engine::PoolStatus {
+            max: s.max_size,
+            open: s.size,
+            idle: s.available,
+            last_error: self.0.manager().last_error.get(),
+        }
+    }
+
+    fn retire(&self) {
+        self.0
+            .manager()
+            .retired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // The ones idle in it now would hold their logins until the reaper,
+        // which no longer sees this pool.
+        self.0.retain(|_, _| false);
     }
 }
 
@@ -89,7 +107,7 @@ impl Engine for MySqlEngine {
         let _conn =
             be.0.get()
                 .await
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                .map_err(|e| EngineError::Backend(crate::engine::root_cause(&e)))?;
         Ok(())
     }
 
@@ -99,7 +117,7 @@ impl Engine for MySqlEngine {
         session: &Session,
         backend: &dyn Backend,
         policy: &Policy,
-        idle_timeout: Duration,
+        limits: crate::idle::SessionLimits,
     ) -> Result<(), EngineError> {
         let be = backend
             .as_any()
@@ -111,7 +129,7 @@ impl Engine for MySqlEngine {
             &session.client_username_seen,
             &be.0,
             policy,
-            idle_timeout,
+            limits,
             session.database.as_deref(),
         )
         .await

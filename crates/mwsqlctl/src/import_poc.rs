@@ -34,7 +34,9 @@ use mw_core::secret::{SecretBytes, SecretStr};
 use mw_core::state::{with_config, KeystoreChoice};
 use mw_core::token::{double_sha1, generate_token};
 
-const CLIENT_PORT_BASE: u16 = 6033;
+/// First client port for imported envs, the same base as the proxy it
+/// replaces; `import --port-base` moves it so both can run side by side.
+pub const DEFAULT_PORT_BASE: u16 = 6033;
 
 #[derive(Debug, Default)]
 pub struct ImportReport {
@@ -128,7 +130,7 @@ fn fingerprints_from_known_hosts(text: &str) -> (Vec<HostKeyFingerprint>, Vec<St
 
 /// Build a Config fragment from a source directory. Does not touch disk
 /// beyond reading `<dir>/.env` and `<dir>/secrets/`.
-pub fn build_from_dir(src_dir: &Path) -> Result<(Config, ImportReport)> {
+pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportReport)> {
     let env_path = src_dir.join(".env");
     let secrets = src_dir.join("secrets");
     let text = std::fs::read_to_string(&env_path)
@@ -309,12 +311,19 @@ pub fn build_from_dir(src_dir: &Path) -> Result<(Config, ImportReport)> {
                     .and_then(|k| vars.get(&format!("{}_MAX_CONNECTIONS", k.to_uppercase())))
             })
             .and_then(|s| s.parse::<u32>().ok());
-        let mut pool = PoolSettings::default();
+        // The replaced proxy capped every statement at an hour.
+        let mut pool = PoolSettings {
+            query_timeout_secs: 3600,
+            ..PoolSettings::default()
+        };
         if let Some(m) = max_conn {
             pool.max_size = m;
         }
 
-        let listen_port = CLIENT_PORT_BASE + idx as u16;
+        let listen_port = u16::try_from(idx)
+            .ok()
+            .and_then(|i| port_base.checked_add(i))
+            .with_context(|| format!("--port-base {port_base} leaves no port for env {env_up}"))?;
         let token = generate_token();
         cfg.envs.insert(
             env_up.clone(),
@@ -344,9 +353,14 @@ pub fn build_from_dir(src_dir: &Path) -> Result<(Config, ImportReport)> {
 /// Import into the sealed config at `state_dir`. The source dir is parsed here
 /// (filesystem access); the validated merge — collision checks + extend — lives
 /// in [`mw_core::mutate::merge_import`] so the daemon shares it.
-pub fn import(state_dir: &Path, ks: &KeystoreChoice, src_dir: &Path) -> Result<ImportReport> {
-    let (fragment, report) = build_from_dir(src_dir)?;
-    with_config(state_dir, ks, |cfg| {
+pub fn import(
+    state_dir: &Path,
+    ks: &KeystoreChoice,
+    src_dir: &Path,
+    port_base: u16,
+) -> Result<ImportReport> {
+    let (fragment, mut report) = build_from_dir(src_dir, port_base)?;
+    report.envs = with_config(state_dir, ks, |cfg| {
         mw_core::mutate::merge_import(cfg, fragment)
     })?;
     Ok(report)

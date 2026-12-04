@@ -212,6 +212,9 @@ pub enum Policy {
 pub struct PoolSettings {
     pub max_size: u32,
     pub idle_timeout_secs: u32,
+    /// Cancel a statement on the backend after this long (0 = never).
+    #[serde(default)]
+    pub query_timeout_secs: u32,
 }
 
 impl Default for PoolSettings {
@@ -219,6 +222,7 @@ impl Default for PoolSettings {
         Self {
             max_size: 16,
             idle_timeout_secs: 300,
+            query_timeout_secs: 0,
         }
     }
 }

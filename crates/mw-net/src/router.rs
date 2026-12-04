@@ -15,7 +15,7 @@ use mw_core::config::Policy;
 use mw_core::policy::{self, TxnState};
 
 use crate::framing::{read_packet, write_lenenc_int, write_packet, FramingError, SequenceCounter};
-use crate::idle::{next_wait, within_idle};
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
 use crate::mysql_client::{hangs_up, BackendManager, BackendPool};
 use crate::session_conn::SessionConn;
 use crate::wire;
@@ -28,6 +28,8 @@ pub enum RouterError {
     Pool(String),
     #[error("backend query: {0}")]
     Backend(#[from] mysql_async::Error),
+    #[error("query timeout: the backend did not stop the statement")]
+    Timeout,
 }
 
 const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
@@ -39,6 +41,8 @@ const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const ER_LOCK_DEADLOCK: u16 = 1213;
 const ER_WRONG_DB_NAME: u16 = 1102;
 const ER_BAD_DB: u16 = 1049;
+const ER_QUERY_TIMEOUT: u16 = 3024;
+const ER_QUERY_INTERRUPTED: u16 = 1317;
 
 /// `USE` for `db`, or None if MySQL would reject the name anyway: empty,
 /// over 64 characters, or containing NUL. A backtick is doubled, which keeps
@@ -50,26 +54,79 @@ pub fn use_statement(db: &str) -> Option<String> {
     Some(format!("USE `{}`", db.replace('`', "``")))
 }
 
+/// How long a finished session's connection may take to reset before it is
+/// closed instead.
+pub(crate) const RESET_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn serve_session<S>(
     stream: &mut S,
     env_name: &str,
     client_user: &str,
     pool: &BackendPool,
     pol: &Policy,
-    idle_timeout: Duration,
+    limits: SessionLimits,
     initial_db: Option<&str>,
 ) -> Result<(), RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut seq = SequenceCounter::default();
     let mut backend = Pinned {
         conn: SessionConn::new(pool),
         txn: TxnState::default(),
         last_statement: Instant::now(),
         // Some drivers send CONNECT_WITH_DB with an empty name for "none".
         pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
+        query_timeout: limits.query,
+        reusable: true,
     };
+    let result = session_loop(
+        stream,
+        env_name,
+        client_user,
+        pol,
+        limits.idle,
+        &mut backend,
+    )
+    .await;
+    // An error may have left the connection mid-result; in a transaction the
+    // reset would roll back what the client did not end. Both close it.
+    if !backend.reusable {
+        backend.conn.retire();
+    }
+    let manager = backend.conn.manager();
+    if result.is_ok()
+        && backend.reusable
+        && !backend.txn.in_txn
+        && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(conn) = backend.conn.current() {
+            match tokio::time::timeout(RESET_TIMEOUT, manager.reset_for_reuse(conn)).await {
+                // Checked again: the pool may have been retired while the
+                // reset ran. Nothing awaits between this check and the return.
+                Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
+                    backend.conn.return_to_pool()
+                }
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!(env = env_name, err = %e, "backend conn not reusable"),
+                Err(_) => debug!(env = env_name, "backend conn reset timed out"),
+            }
+        }
+    }
+    result
+}
+
+async fn session_loop<S>(
+    stream: &mut S,
+    env_name: &str,
+    client_user: &str,
+    pol: &Policy,
+    idle_timeout: Duration,
+    backend: &mut Pinned<'_>,
+) -> Result<(), RouterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut seq = SequenceCounter::default();
     loop {
         seq.reset();
         let wait = next_wait(idle_timeout, backend.txn.in_txn, backend.last_statement);
@@ -105,16 +162,8 @@ where
             0x03 => {
                 let sql_bytes = &pkt[1..];
                 let sql = String::from_utf8_lossy(sql_bytes);
-                handle_com_query(
-                    stream,
-                    &mut seq,
-                    env_name,
-                    client_user,
-                    &sql,
-                    &mut backend,
-                    pol,
-                )
-                .await?;
+                handle_com_query(stream, &mut seq, env_name, client_user, &sql, backend, pol)
+                    .await?;
             }
             0x02 => {
                 let db = String::from_utf8_lossy(&pkt[1..]);
@@ -127,16 +176,8 @@ where
                     .await?;
                     continue;
                 };
-                handle_com_query(
-                    stream,
-                    &mut seq,
-                    env_name,
-                    client_user,
-                    &sql,
-                    &mut backend,
-                    pol,
-                )
-                .await?;
+                handle_com_query(stream, &mut seq, env_name, client_user, &sql, backend, pol)
+                    .await?;
             }
             other => {
                 warn!(
@@ -168,6 +209,11 @@ struct Pinned<'a> {
     /// The database the client named in the handshake, selected on the
     /// session's backend connection before its first statement runs.
     pending_db: Option<String>,
+    /// Cancel a statement after this long; zero never does.
+    query_timeout: Duration,
+    /// Cleared once a KILL QUERY was sent: if it reached the connection after
+    /// the statement ended, the next session must not inherit it.
+    reusable: bool,
 }
 
 async fn handle_com_query<S>(
@@ -216,6 +262,8 @@ where
         txn,
         last_statement,
         pending_db,
+        query_timeout,
+        reusable,
     } = backend;
     // Read at error time: the first connect is what records the setting.
     let manager = conn.manager();
@@ -263,10 +311,106 @@ where
     // this statement leaves behind (e.g. IN_TRANS after BEGIN).
     let mut on_success = *txn;
     on_success.apply(&effects, true, &policy::MYSQL_PROFILE);
-    let outcome = forward(stream, seq, conn, sql, status_flags(&on_success)).await?;
+    let id = conn.id();
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let ran = with_deadline(
+        forward(
+            stream,
+            seq,
+            conn,
+            sql,
+            status_flags(&on_success),
+            &expired,
+            // A write that returns rows has run: its result is relayed whole.
+            policy::is_query(sql, &policy::MYSQL_PROFILE),
+        ),
+        *query_timeout,
+        &expired,
+        || async {
+            let killed = tokio::time::timeout(CANCEL_GRACE, manager.kill_query(id)).await;
+            if let Some(why) = match killed {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("timed out".into()),
+            } {
+                // In `mwsqlctl status`: at a backend login cap this fails.
+                warn!(env = env_name, err = %why, "KILL QUERY failed");
+                manager
+                    .last_error
+                    .record(&format!("query timeout: KILL QUERY failed: {why}"));
+            }
+        },
+    )
+    .await;
     *last_statement = Instant::now();
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        *reusable = false;
+    }
+    let timeout_reason = || format!("query timeout after {}s", query_timeout.as_secs());
+    let Some(outcome) = ran else {
+        // Still running after the kill: drop the connection, end the session.
+        // No ERR: the dropped relay may have left a partial frame behind.
+        let reason = format!("{}; still running on backend", timeout_reason());
+        warn!(env = env_name, "{reason}");
+        AuditEvent::new(
+            env_name,
+            client_user,
+            sql,
+            AuditDecision::Error,
+            Some(reason),
+            None,
+            started.elapsed(),
+        )
+        .emit();
+        return Err(RouterError::Timeout);
+    };
+    let outcome = outcome?;
+    // `forward` cut a query's result set at the deadline (a killed SLEEP
+    // returns a row, not an error), or the kill interrupted the statement. A
+    // result that was already complete, a write that finished, or any other
+    // server error (a deadlock keeps its retry code) keeps its real outcome.
+    let timed_out = match &outcome {
+        Ok(rows) => rows.is_none(),
+        Err(mysql_async::Error::Server(se)) => {
+            expired.load(std::sync::atomic::Ordering::Relaxed) && se.code == ER_QUERY_INTERRUPTED
+        }
+        Err(_) => false,
+    };
+    // The server rolled the whole transaction back: always on a deadlock,
+    // and on a lock wait timeout when it's configured to. Tracked whatever
+    // the client is told.
+    let rolled_back = match &outcome {
+        Err(mysql_async::Error::Server(se)) => {
+            se.code == ER_LOCK_DEADLOCK
+                || (se.code == ER_LOCK_WAIT_TIMEOUT
+                    && manager
+                        .rollback_on_timeout
+                        .load(std::sync::atomic::Ordering::Relaxed))
+        }
+        _ => false,
+    };
+    if timed_out {
+        txn.apply(&effects, false, &policy::MYSQL_PROFILE);
+        if rolled_back {
+            txn.rolled_back();
+        }
+        warn!(env = env_name, "{}", timeout_reason());
+        AuditEvent::new(
+            env_name,
+            client_user,
+            sql,
+            AuditDecision::Error,
+            Some(timeout_reason()),
+            None,
+            started.elapsed(),
+        )
+        .emit();
+        write_packet(stream, seq, &timeout_err_packet()).await?;
+        return Ok(());
+    }
     match outcome {
-        Ok(row_count) => {
+        Ok(rows) => {
+            let row_count = rows.unwrap_or(0);
             *txn = on_success;
             if replaces_pending {
                 *pending_db = None;
@@ -286,18 +430,6 @@ where
         }
         Err(e) => {
             txn.apply(&effects, false, &policy::MYSQL_PROFILE);
-            // The server rolled the whole transaction back: always on a
-            // deadlock, and on a lock wait timeout when it's configured to.
-            let rolled_back = match &e {
-                mysql_async::Error::Server(se) => {
-                    se.code == ER_LOCK_DEADLOCK
-                        || (se.code == ER_LOCK_WAIT_TIMEOUT
-                            && manager
-                                .rollback_on_timeout
-                                .load(std::sync::atomic::Ordering::Relaxed))
-                }
-                _ => false,
-            };
             if rolled_back {
                 txn.rolled_back();
             }
@@ -398,6 +530,14 @@ where
     }
 }
 
+fn timeout_err_packet() -> Vec<u8> {
+    err_packet(
+        ER_QUERY_TIMEOUT,
+        b"HY000",
+        "query execution was interrupted, maximum statement execution time exceeded",
+    )
+}
+
 /// The client's view of a backend error: the server's code and SQLSTATE, so
 /// retries on deadlock and lock-wait still work, but never its message.
 fn backend_err_packet(e: &mysql_async::Error) -> Vec<u8> {
@@ -418,13 +558,19 @@ fn backend_err_packet(e: &mysql_async::Error) -> Vec<u8> {
 
 /// Run `sql` on the backend and relay its result. The outer error is the
 /// client socket; the inner one is the backend's, for the caller to report.
+/// Ok(Some(rows)): the result is relayed, its EOF/OK written. Ok(None): the
+/// deadline passed mid result set of a query (`cut`); the rest was drained,
+/// not relayed, and the caller ends it with the timeout ERR. A write's result
+/// is always relayed: it completed, and a timeout would invite a retry.
 async fn forward<S>(
     stream: &mut S,
     seq: &mut SequenceCounter,
     conn: &mut mysql_async::Conn,
     sql: &str,
     status: u16,
-) -> Result<Result<u64, mysql_async::Error>, RouterError>
+    expired: &std::sync::atomic::AtomicBool,
+    cut: bool,
+) -> Result<Result<Option<u64>, mysql_async::Error>, RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -443,6 +589,7 @@ where
             let mut n: u64 = 0;
             loop {
                 match qr.next().await {
+                    Ok(Some(_)) if cut && expired.load(std::sync::atomic::Ordering::Relaxed) => {}
                     Ok(Some(row)) => {
                         write_packet(stream, seq, &wire::row_text_packet(&row)).await?;
                         n += 1;
@@ -451,8 +598,11 @@ where
                     Err(e) => return Ok(Err(e)),
                 }
             }
+            if cut && expired.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(Ok(None));
+            }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;
-            Ok(Ok(n))
+            Ok(Ok(Some(n)))
         }
         _ => {
             // DML under a writable policy: ORMs check the row count
@@ -463,7 +613,7 @@ where
                 return Ok(Err(e));
             }
             write_packet(stream, seq, &ok_packet(affected, last_id, status)).await?;
-            Ok(Ok(0))
+            Ok(Ok(Some(0)))
         }
     }
 }
