@@ -426,10 +426,34 @@ async fn pg_query_timeout_cancels_and_keeps_the_session() {
     let elapsed = started.elapsed();
     let code = err.as_db_error().map(|d| d.code().code().to_string());
     let after = c.simple_query("SELECT 1").await.map(|_| ());
+    // Inside a transaction: 57014 aborts it, as a direct cancel would; the
+    // client rolls back and carries on.
+    c.simple_query("BEGIN").await.unwrap();
+    let in_txn = c
+        .simple_query("SELECT pg_sleep(5)")
+        .await
+        .unwrap_err()
+        .as_db_error()
+        .map(|d| d.code().code().to_string());
+    let aborted = c
+        .simple_query("SELECT 1")
+        .await
+        .unwrap_err()
+        .as_db_error()
+        .map(|d| d.code().code().to_string());
+    c.simple_query("ROLLBACK").await.unwrap();
+    let recovered = c.simple_query("SELECT 1").await.map(|_| ());
     tx.send(()).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
 
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     assert_eq!(code.as_deref(), Some("57014"));
     after.expect("the session survives the timeout");
+    assert_eq!(in_txn.as_deref(), Some("57014"));
+    assert_eq!(
+        aborted.as_deref(),
+        Some("25P02"),
+        "the transaction is aborted"
+    );
+    recovered.expect("usable after ROLLBACK");
 }

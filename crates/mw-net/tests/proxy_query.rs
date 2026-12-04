@@ -397,6 +397,42 @@ async fn query_timeout_kills_the_statement_and_keeps_the_session() {
         .unwrap()
         .unwrap();
     assert_eq!(running, 0, "the backend still runs the statement");
+
+    // Cut mid result set: the client gets one ERR in place of the rest, and
+    // the next answer belongs to the next query.
+    let err = c
+        .query_drop(
+            "SELECT SLEEP(0.6) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 \
+             UNION ALL SELECT 4) t",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref se) if se.code == 3024),
+        "{err}"
+    );
+    let v: i64 = c.query_first("SELECT 42").await.unwrap().unwrap();
+    assert_eq!(v, 42, "the stream is still in step");
+
+    // Inside a transaction: the statement fails, the transaction stays open
+    // (its earlier write is still undone by ROLLBACK) and the session goes on.
+    c.query_drop("CREATE TEMPORARY TABLE mw_to (x INT) ENGINE=InnoDB")
+        .await
+        .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO mw_to VALUES (1)").await.unwrap();
+    let err = c.query_drop("SELECT SLEEP(5)").await.unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref se) if se.code == 3024),
+        "{err}"
+    );
+    c.query_drop("ROLLBACK").await.unwrap();
+    let n: i64 = c
+        .query_first("SELECT COUNT(*) FROM mw_to")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "the transaction was still open and rolled back");
 }
 
 /// A backend configured with lexer-changing sql_mode flags must still lex like

@@ -91,9 +91,13 @@ impl PgManager {
     /// denies it); the proxy's own statements are closed when dropped. Then
     /// pin the lexer settings again: RESET ALL restored the server's.
     pub async fn reset_for_reuse(&self, client: &Client) -> Result<(), PgBackendError> {
+        // Its own round trip, first: a transaction the proxy failed to track
+        // must not reach the next session.
+        client.batch_execute("ROLLBACK").await?;
         client
             .batch_execute(
-                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *;                  SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES",
+                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+                 SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES",
             )
             .await?;
         pin_session(client).await?;

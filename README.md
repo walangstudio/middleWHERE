@@ -628,8 +628,9 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   connecting in the clear.
 - Each client connection gets its own backend connection for its whole
   session, so `USE`, `SET`, transactions and temp tables behave as they would
-  on a direct connection, and nothing carries over to another client. The
-  backend connection is closed when the client disconnects. `max_pool`
+  on a direct connection, and nothing carries over to another client. When
+  the client disconnects outside a transaction, the backend connection is
+  reset and kept for the next session; otherwise it is closed. `max_pool`
   (default 16) caps concurrent client sessions per environment.
 - Read-only is the default and is enforced for every client, whatever the
   backend account can do.

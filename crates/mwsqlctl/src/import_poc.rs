@@ -359,8 +359,8 @@ pub fn import(
     src_dir: &Path,
     port_base: u16,
 ) -> Result<ImportReport> {
-    let (fragment, report) = build_from_dir(src_dir, port_base)?;
-    with_config(state_dir, ks, |cfg| {
+    let (fragment, mut report) = build_from_dir(src_dir, port_base)?;
+    report.envs = with_config(state_dir, ks, |cfg| {
         mw_core::mutate::merge_import(cfg, fragment)
     })?;
     Ok(report)

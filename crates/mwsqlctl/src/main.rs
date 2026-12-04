@@ -903,9 +903,17 @@ fn main() -> Result<()> {
         Cmd::Import(i) => {
             let report = if use_channel {
                 // Parse the legacy source locally; the daemon merges the fragment.
-                let (fragment, report) =
+                let (fragment, mut report) =
                     mwsqlctl::import_poc::build_from_dir(&i.from_dir, i.port_base)?;
-                expect_ok(&state_dir, Request::Import(Box::new(fragment)))?;
+                // One "name<TAB>port" row per env: the ports it really got.
+                let rows = control_client::rows(&state_dir, &Request::Import(Box::new(fragment)))?;
+                report.envs = rows
+                    .iter()
+                    .filter_map(|r| {
+                        let (n, p) = r.split_once('\t')?;
+                        Some((n.to_string(), p.parse().ok()?))
+                    })
+                    .collect();
                 report
             } else {
                 mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir, i.port_base)?

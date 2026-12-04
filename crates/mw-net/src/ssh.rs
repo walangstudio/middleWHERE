@@ -278,6 +278,12 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+/// Whether a dial failed because the bastion's host key is not pinned. Unlike
+/// a bastion that is down, that does not heal by itself: the env stops.
+pub fn is_host_key_rejection(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>().is_some_and(|r| r.latch)
+}
+
 /// No dial: the slot is waiting out a backoff after a failed one.
 #[derive(Debug)]
 struct BackingOff;
@@ -389,7 +395,10 @@ impl BastionSlot {
             ));
         }
         if let Some(why) = &st.rejected {
-            return Err(anyhow!("{why}; not retrying until the bastion is changed"));
+            return Err(anyhow!(Rejected {
+                msg: format!("{why}; not retrying until the bastion is changed"),
+                latch: true,
+            }));
         }
         if let Some(t) = st.not_before {
             let now = Instant::now();

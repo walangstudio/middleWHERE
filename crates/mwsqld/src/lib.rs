@@ -149,7 +149,7 @@ impl Daemon {
             .await;
             match bound {
                 Ok((runtime, listener)) => {
-                    info!(env = env_name, addr = %listener.local_addr()?, "listening");
+                    info!(env = env_name, addr = %runtime.listen_addr, "listening");
                     let handle = spawn_env(Arc::new(runtime), listener, &shutdown);
                     envs.lock().await.insert(env_name.clone(), handle);
                 }
@@ -436,14 +436,16 @@ async fn establish_backend(
             .bastions
             .get(bastion_name)
             .ok_or_else(|| anyhow!("env {name} references unknown bastion {bastion_name}"))?;
-        // Dial now to surface a problem early, but never fail the env on it:
-        // the slot redials on the first connection, so an env behind a bastion
-        // that is down still binds and heals when the bastion comes back.
+        // Dial now to surface a problem early. A bastion that is down does not
+        // fail the env: the slot redials on the first connection, so the env
+        // binds and heals when the bastion comes back. An unpinned host key
+        // does: it would refuse every client until the operator re-pins.
         let session = match bastions
             .get_or_open(bastion_name, bastion, allow_tofu)
             .await
         {
             Ok(slot) => slot,
+            Err(e) if mw_net::ssh::is_host_key_rejection(&e) => return Err(e),
             Err(e) => {
                 warn!(env = name, bastion = bastion_name, err = %format!("{e:#}"),
                       "bastion unavailable; serving anyway, it redials on the first connection");

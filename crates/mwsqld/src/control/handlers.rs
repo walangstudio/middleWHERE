@@ -203,9 +203,9 @@ async fn set_fingerprint_req(
         .filter(|(_, e)| e.bastion.as_deref() == Some(bastion.as_str()))
         .map(|(n, _)| n.clone())
         .collect();
-    // A rebuild no longer dials (an env behind a dead bastion still binds), so
-    // check the new pin here: a re-pin the bastion cannot satisfy stops its
-    // envs and says so, rather than leaving them up and refusing every client.
+    // Check the new pin here: a key the bastion does not present stops its
+    // envs and says so, rather than leaving them up and refusing every
+    // client. A bastion that is merely down keeps them up, as at start.
     let mut live = Vec::new();
     for env_name in &affected {
         if daemon.has_env(env_name).await {
@@ -217,6 +217,14 @@ async fn set_fingerprint_req(
             .bastions
             .get_or_open(&bastion, b, daemon.allow_tofu)
             .await
+            .map(drop)
+            .or_else(|e| {
+                if mw_net::ssh::is_host_key_rejection(&e) {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            })
         {
             let mut stopped = Vec::new();
             for env_name in &live {
@@ -360,6 +368,7 @@ async fn set_env_req(
         Ok(c) => c,
         Err(e) => return fail(peer, "set_env", &name, e),
     };
+    let old_port = cfg.envs.get(&name).map(|e| e.listen_port);
     // Validate against a copy first, so the bind below uses the final port.
     if let Err(e) = set_env(&mut cfg, &name, patch.clone()) {
         return fail(peer, "set_env", &name, e);
@@ -369,11 +378,14 @@ async fn set_env_req(
         return fail(peer, "set_env", &name, e);
     }
     let live = daemon.has_env(&name).await;
+    // Its own current port is no change: binding it again would fail.
     let new_listener = match (live, patch.listen_port) {
-        (true, Some(_)) => match daemon.bind_env_port(&name, env.listen_port).await {
-            Ok(l) => Some(l),
-            Err(e) => return fail(peer, "set_env", &name, e),
-        },
+        (true, Some(p)) if Some(p) != old_port => {
+            match daemon.bind_env_port(&name, env.listen_port).await {
+                Ok(l) => Some(l),
+                Err(e) => return fail(peer, "set_env", &name, e),
+            }
+        }
         _ => None,
     };
     {
@@ -384,19 +396,25 @@ async fn set_env_req(
             return fail(peer, "set_env", &name, e);
         }
     }
-    if live {
-        let applied = match new_listener {
-            Some(l) => daemon.apply_replace_env(&cfg, &env, &name, l).await,
-            None => daemon.apply_rebuild_backend(&cfg, &env, &name).await,
+    // An env not served (its start failed) is brought up with the new
+    // settings, which may be what fixes it.
+    let applied = match (live, new_listener) {
+        (true, Some(l)) => daemon.apply_replace_env(&cfg, &env, &name, l).await,
+        (true, None) => daemon.apply_rebuild_backend(&cfg, &env, &name).await,
+        (false, _) => daemon.apply_add_env(&cfg, &env, &name).await,
+    };
+    if let Err(e) = applied {
+        let what = if live {
+            "not applied live"
+        } else {
+            "still not served"
         };
-        if let Err(e) = applied {
-            return fail_msg(
-                peer,
-                "set_env",
-                &name,
-                &format!("saved, but not applied live (restart mwsqld): {e:#}"),
-            );
-        }
+        return fail_msg(
+            peer,
+            "set_env",
+            &name,
+            &format!("saved, but {what} (restart mwsqld once fixed): {e:#}"),
+        );
     }
     admin_event(peer, "set_env", &name, Decision::Allow, None).emit();
     Response::Ok
@@ -507,11 +525,12 @@ async fn import_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, fragment: Config)
         }
     }
     let _guard = daemon.config_write.lock().await;
-    if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
+    let ports = match with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
         merge_import(cfg, fragment)
     }) {
-        return fail(peer, "import", &target, e);
-    }
+        Ok(p) => p,
+        Err(e) => return fail(peer, "import", &target, e),
+    };
     // Every imported env is new (merge_import refuses name collisions), so each
     // needs to be brought up on the live daemon.
     let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
@@ -526,7 +545,8 @@ async fn import_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, fragment: Config)
         }
     }
     admin_event(peer, "import", &target, Decision::Allow, None).emit();
-    Response::Ok
+    // The final ports: a taken one moved to the next free port.
+    Response::Rows(ports.iter().map(|(n, p)| format!("{n}\t{p}")).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -614,18 +634,18 @@ async fn status(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
     };
     let mut rows = Vec::new();
     for (name, e) in &cfg.envs {
-        let runtime = daemon
+        let pool = daemon
             .envs
             .lock()
             .await
             .get(name)
-            .map(|h| h.current.borrow().clone());
-        let mut row = match &runtime {
-            Some(rt) => {
-                let p = rt.backend.status();
+            .map(|h| h.current.borrow().clone())
+            .map(|rt| (rt.listen_addr, rt.backend.status()));
+        let mut row = match &pool {
+            Some((addr, p)) => {
                 format!(
                     "{name}\tlistening {}\t{}\tconns {} open ({} idle) of {}",
-                    rt.listen_addr,
+                    addr,
                     engine_label(e.engine),
                     p.open,
                     p.idle,
@@ -645,7 +665,7 @@ async fn status(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
                 .unwrap_or_else(|| "not dialed yet".into());
             row.push_str(&format!("\tbastion {b}: {state}"));
         }
-        if let Some((at, why)) = runtime.and_then(|rt| rt.backend.status().last_error) {
+        if let Some((at, why)) = pool.and_then(|(_, p)| p.last_error) {
             let ago = at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             row.push_str(&format!("\tlast backend error {ago}s ago: {why}"));
         }
@@ -1010,6 +1030,41 @@ mod tests {
         ] {
             assert!(row.contains(part), "{part:?} missing from {row}");
         }
+    }
+
+    /// `env set` on an env the daemon is not serving (its start failed)
+    /// brings it up; naming its own current port changes nothing.
+    #[tokio::test]
+    async fn set_env_serves_an_unserved_env_and_accepts_its_own_port() {
+        let (daemon, _tmp) = empty_daemon().await;
+        add_cred_and_env(&daemon, "c", "e").await;
+        let port = load_config(&daemon.state_dir, &daemon.ks).unwrap().envs["e"].listen_port;
+        let same = |p| Request::SetEnv {
+            name: "e".into(),
+            patch: mw_core::mutate::EnvPatch {
+                listen_port: Some(p),
+                ..Default::default()
+            },
+        };
+        let resp = dispatch(&daemon, &peer(), same(port)).await;
+        assert!(matches!(&resp, Response::Ok), "own port: {resp:?}");
+
+        daemon.apply_rm_env("e").await;
+        assert_eq!(daemon.env_count().await, 0);
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::SetEnv {
+                name: "e".into(),
+                patch: mw_core::mutate::EnvPatch {
+                    max_pool: Some(4),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        assert_eq!(daemon.env_count().await, 1, "the env is served again");
     }
 
     #[tokio::test]

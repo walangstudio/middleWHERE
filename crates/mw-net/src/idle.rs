@@ -53,8 +53,9 @@ where
         _ = tokio::time::sleep(limit) => {}
     }
     expired.store(true, std::sync::atomic::Ordering::Relaxed);
-    cancel().await;
-    tokio::time::timeout(CANCEL_GRACE, fut).await.ok()
+    // Keep polling while the cancel is sent: the grace starts now, not after.
+    let (_, out) = tokio::join!(cancel(), tokio::time::timeout(CANCEL_GRACE, fut));
+    out.ok()
 }
 
 /// Run a client write under [`WRITE_TIMEOUT`].

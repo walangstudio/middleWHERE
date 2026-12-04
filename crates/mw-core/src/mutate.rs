@@ -250,6 +250,7 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
     };
     let mut pool = PoolSettings::default();
     if let Some(n) = args.max_pool {
+        check_max_pool(n)?;
         pool.max_size = n;
     }
 
@@ -308,10 +309,21 @@ impl EnvPatch {
     }
 }
 
+/// A pool of 0 would leave every session waiting for a connection.
+fn check_max_pool(n: u32) -> Result<()> {
+    if n == 0 {
+        bail!("--max-pool must be at least 1");
+    }
+    Ok(())
+}
+
 /// Change an env's settings in place, keeping its token.
 pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     if patch.is_empty() {
         bail!("nothing to change: pass at least one setting");
+    }
+    if let Some(n) = patch.max_pool {
+        check_max_pool(n)?;
     }
     if let Some(c) = &patch.credential {
         if !cfg.credentials.contains_key(c) {
@@ -445,7 +457,9 @@ pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Res
 /// name already exists or any listen port collides — the source directory is
 /// parsed by the (unprivileged) caller; only this validated merge touches the
 /// live config.
-pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
+/// Merge an imported fragment; returns each imported env's listen port. An
+/// env whose port is taken moves to the next free one above it.
+pub fn merge_import(existing: &mut Config, mut fragment: Config) -> Result<Vec<(String, u16)>> {
     for n in fragment.bastions.keys() {
         check_name("bastion", n)?;
         if existing.bastions.contains_key(n) {
@@ -464,21 +478,32 @@ pub fn merge_import(existing: &mut Config, fragment: Config) -> Result<()> {
             bail!("env {n:?} already exists in target config");
         }
     }
-    let used: std::collections::HashSet<u16> =
+    let mut used: std::collections::HashSet<u16> =
         existing.envs.values().map(|e| e.listen_port).collect();
-    for e in fragment.envs.values() {
-        if used.contains(&e.listen_port) {
-            bail!(
-                "listen port {} collides with an existing env; clear the target first",
-                e.listen_port
-            );
+    let mut order: Vec<&mut Env> = fragment.envs.values_mut().collect();
+    order.sort_by_key(|e| e.listen_port);
+    for e in order {
+        let mut p = e.listen_port;
+        while used.contains(&p) {
+            p = p.checked_add(1).ok_or_else(|| {
+                anyhow!(
+                    "no free listen port above {}; import with a lower --port-base",
+                    e.listen_port
+                )
+            })?;
         }
+        e.listen_port = p;
+        used.insert(p);
     }
-
+    let ports = fragment
+        .envs
+        .iter()
+        .map(|(n, e)| (n.clone(), e.listen_port))
+        .collect();
     existing.bastions.extend(fragment.bastions);
     existing.credentials.extend(fragment.credentials);
     existing.envs.extend(fragment.envs);
-    Ok(())
+    Ok(ports)
 }
 
 #[cfg(test)]
@@ -609,6 +634,13 @@ mod tests {
                 "bastion",
             ),
             (EnvPatch::default(), "nothing to change"),
+            (
+                EnvPatch {
+                    max_pool: Some(0),
+                    ..Default::default()
+                },
+                "at least 1",
+            ),
         ] {
             let err = set_env(&mut cfg, "e", patch).unwrap_err().to_string();
             assert!(err.contains(why), "{err}");
@@ -850,19 +882,24 @@ mod tests {
             .to_string()
             .contains("already exists"));
 
-        // Port collision with distinct names.
+        // A taken port moves to the next free one, and so does the env
+        // after it that wanted that one.
+        let taken = existing.envs.values().next().unwrap().listen_port;
         let mut frag2 = Config::default();
         add_cred(&mut frag2, "c2", "u", SecretStr::new("p")).unwrap();
-        add_env(&mut frag2, {
-            let mut a = env_args("e2", "c2");
-            a.listen_port = Some(6033);
-            a
-        })
-        .unwrap();
-        assert!(merge_import(&mut existing, frag2)
-            .unwrap_err()
-            .to_string()
-            .contains("collides"));
+        for (name, port) in [("e2", taken), ("e3", taken + 1)] {
+            add_env(&mut frag2, {
+                let mut a = env_args(name, "c2");
+                a.listen_port = Some(port);
+                a
+            })
+            .unwrap();
+        }
+        let ports = merge_import(&mut existing, frag2).unwrap();
+        assert_eq!(
+            ports,
+            vec![("e2".to_string(), taken + 1), ("e3".to_string(), taken + 2)]
+        );
     }
 
     #[test]

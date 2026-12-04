@@ -319,6 +319,7 @@ where
     let timeout_reason = || format!("query timeout after {}s", query_timeout.as_secs());
     let Some(outcome) = ran else {
         // Still running after the kill: drop the connection, end the session.
+        // No ERR: the dropped relay may have left a partial frame behind.
         let reason = format!("{}; still running on backend", timeout_reason());
         warn!(env = env_name, "{reason}");
         AuditEvent::new(
@@ -331,16 +332,38 @@ where
             started.elapsed(),
         )
         .emit();
-        write_packet(stream, seq, &timeout_err_packet()).await?;
         return Err(RouterError::Timeout);
     };
     let outcome = outcome?;
-    // The proxy's own deadline decides: a killed SLEEP returns a row, not an
-    // error. Unless the connection itself broke, which the error path ends.
-    let broke =
-        matches!(&outcome, Err(e) if !matches!(e, mysql_async::Error::Server(_)) || hangs_up(e));
-    if expired.load(std::sync::atomic::Ordering::Relaxed) && !broke {
+    // `forward` cut the result set at the deadline (a killed SLEEP returns a
+    // row, not an error), or the kill made the statement fail. A result that
+    // was already complete, or a write that finished, keeps its real outcome.
+    let timed_out = match &outcome {
+        Ok(rows) => rows.is_none(),
+        Err(e) => {
+            expired.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(e, mysql_async::Error::Server(_))
+                && !hangs_up(e)
+        }
+    };
+    // The server rolled the whole transaction back: always on a deadlock,
+    // and on a lock wait timeout when it's configured to. Tracked whatever
+    // the client is told.
+    let rolled_back = match &outcome {
+        Err(mysql_async::Error::Server(se)) => {
+            se.code == ER_LOCK_DEADLOCK
+                || (se.code == ER_LOCK_WAIT_TIMEOUT
+                    && manager
+                        .rollback_on_timeout
+                        .load(std::sync::atomic::Ordering::Relaxed))
+        }
+        _ => false,
+    };
+    if timed_out {
         txn.apply(&effects, false, &policy::MYSQL_PROFILE);
+        if rolled_back {
+            txn.rolled_back();
+        }
         warn!(env = env_name, "{}", timeout_reason());
         AuditEvent::new(
             env_name,
@@ -356,7 +379,8 @@ where
         return Ok(());
     }
     match outcome {
-        Ok(row_count) => {
+        Ok(rows) => {
+            let row_count = rows.unwrap_or(0);
             *txn = on_success;
             if replaces_pending {
                 *pending_db = None;
@@ -376,18 +400,6 @@ where
         }
         Err(e) => {
             txn.apply(&effects, false, &policy::MYSQL_PROFILE);
-            // The server rolled the whole transaction back: always on a
-            // deadlock, and on a lock wait timeout when it's configured to.
-            let rolled_back = match &e {
-                mysql_async::Error::Server(se) => {
-                    se.code == ER_LOCK_DEADLOCK
-                        || (se.code == ER_LOCK_WAIT_TIMEOUT
-                            && manager
-                                .rollback_on_timeout
-                                .load(std::sync::atomic::Ordering::Relaxed))
-                }
-                _ => false,
-            };
             if rolled_back {
                 txn.rolled_back();
             }
@@ -516,8 +528,10 @@ fn backend_err_packet(e: &mysql_async::Error) -> Vec<u8> {
 
 /// Run `sql` on the backend and relay its result. The outer error is the
 /// client socket; the inner one is the backend's, for the caller to report.
-/// Once `expired` is set, the rest of the result is drained, not relayed:
-/// the caller ends it with the timeout error.
+/// Ok(Some(rows)): the result is relayed, its EOF/OK written. Ok(None): the
+/// deadline passed mid result set; the rest was drained, not relayed, and
+/// the caller ends it with the timeout ERR. A write's OK is always relayed:
+/// it completed, and reporting a timeout would invite a retry.
 async fn forward<S>(
     stream: &mut S,
     seq: &mut SequenceCounter,
@@ -525,7 +539,7 @@ async fn forward<S>(
     sql: &str,
     status: u16,
     expired: &std::sync::atomic::AtomicBool,
-) -> Result<Result<u64, mysql_async::Error>, RouterError>
+) -> Result<Result<Option<u64>, mysql_async::Error>, RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -554,10 +568,10 @@ where
                 }
             }
             if expired.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(Ok(n));
+                return Ok(Ok(None));
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;
-            Ok(Ok(n))
+            Ok(Ok(Some(n)))
         }
         _ => {
             // DML under a writable policy: ORMs check the row count
@@ -567,11 +581,8 @@ where
             if let Err(e) = qr.drop_result().await {
                 return Ok(Err(e));
             }
-            if expired.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(Ok(0));
-            }
             write_packet(stream, seq, &ok_packet(affected, last_id, status)).await?;
-            Ok(Ok(0))
+            Ok(Ok(Some(0)))
         }
     }
 }

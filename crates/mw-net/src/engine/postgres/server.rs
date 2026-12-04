@@ -786,6 +786,7 @@ async fn backend_describe(
     conn: &mut PinnedConn<'_>,
     sql: &str,
     param_oids: &[u32],
+    query_timeout: Duration,
 ) -> Result<(Vec<i32>, Vec<(String, i32)>), BackendFailure> {
     // The client's declared types, as the backend should see them; 0 and
     // non-builtin OIDs go through as-is.
@@ -808,7 +809,25 @@ async fn backend_describe(
         reason: format!("pool: {e}"),
         lost: None,
     })?;
-    let stmt = client.prepare_typed(sql, &types).await.map_err(|e| {
+    // Under the query timeout too: a prepare can wait on a lock.
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let cancel = client.cancel_token();
+    let prepared = with_deadline(
+        client.prepare_typed(sql, &types),
+        query_timeout,
+        &expired,
+        || cancel_backend(cancel),
+    )
+    .await
+    .ok_or_else(|| BackendFailure {
+        state: Some(SQLSTATE_QUERY_CANCELED.into()),
+        reason: format!(
+            "query timeout after {}s; still running on backend",
+            query_timeout.as_secs()
+        ),
+        lost: Some(SQLSTATE_QUERY_CANCELED),
+    })?;
+    let stmt = prepared.map_err(|e| {
         let (state, reason) = backend_error(&e);
         BackendFailure {
             state: state.map(str::to_string),
@@ -824,6 +843,18 @@ async fn backend_describe(
         .map(|c| (c.name().to_string(), c.type_().oid() as i32))
         .collect();
     Ok((params, cols))
+}
+
+/// Send a CancelRequest for the statement running on `token`'s connection.
+/// It uses no backend session slot. Postgres processes it asynchronously: one
+/// arriving after the statement finished is ignored, though one racing the
+/// next statement could cancel that one instead.
+async fn cancel_backend(token: tokio_postgres::CancelToken) {
+    match tokio::time::timeout(CANCEL_GRACE, token.cancel_query(tokio_postgres::NoTls)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(err = %e, "pg cancel failed"),
+        Err(_) => warn!("pg cancel timed out"),
+    }
 }
 
 /// Firewall + execute, writing the protocol result frames (no ReadyForQuery,
@@ -891,16 +922,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         run_query(client, sql),
         backend.query_timeout,
         &expired,
-        || async move {
-            // A CancelRequest uses no backend session slot.
-            match tokio::time::timeout(CANCEL_GRACE, cancel.cancel_query(tokio_postgres::NoTls))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!(env = env_name, err = %e, "pg cancel failed"),
-                Err(_) => warn!(env = env_name, "pg cancel timed out"),
-            }
-        },
+        || cancel_backend(cancel),
     )
     .await;
     backend.last_statement = std::time::Instant::now();
@@ -971,7 +993,13 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(e) => {
             warn!(env = env_name, err = %e, "pg backend query error");
-            let (state, reason) = backend_error(&e);
+            let (state, mut reason) = backend_error(&e);
+            // A statement that finished despite the deadline keeps its real
+            // outcome (its full result was received); one that failed after
+            // it is audited as the timeout it most likely was.
+            if expired.load(std::sync::atomic::Ordering::Relaxed) {
+                reason = format!("{} ({reason})", timeout_reason());
+            }
             AuditEvent::new(
                 env_name,
                 client_user,
@@ -1306,7 +1334,14 @@ async fn session_loop(
                 }
                 // Parse+Describe on the backend for accurate param/result
                 // metadata (pgjdbc relies on this for prepared reuse).
-                match backend_describe(&mut backend.conn, &m.query, &m.param_oids).await {
+                match backend_describe(
+                    &mut backend.conn,
+                    &m.query,
+                    &m.param_oids,
+                    backend.query_timeout,
+                )
+                .await
+                {
                     Ok((param_oids, col_meta)) => {
                         prepared.insert(
                             m.stmt.clone(),
