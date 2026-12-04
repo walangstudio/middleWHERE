@@ -127,6 +127,14 @@ fn bind_listener(path: &Path) -> Result<UnixListener> {
     // symlink can't redirect the bind.
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_socket() => {
+            // A socket that answers belongs to a running daemon: taking it
+            // over would leave that one unreachable.
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                bail!(
+                    "another mwsqld is serving {}; stop it first",
+                    path.display()
+                );
+            }
             std::fs::remove_file(path)
                 .with_context(|| format!("unlink stale control socket {}", path.display()))?;
         }
@@ -404,6 +412,20 @@ unsafe fn cstr_to_string(p: *const libc::c_char) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second daemon must not take over a running one's socket; a stale
+    /// socket file (its daemon gone) is replaced.
+    #[tokio::test]
+    async fn live_socket_is_refused_stale_one_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let live = bind_listener(&path).unwrap();
+        let err = bind_listener(&path).unwrap_err().to_string();
+        assert!(err.contains("another mwsqld"), "{err}");
+        drop(live);
+        assert!(path.exists(), "the socket file outlives its listener");
+        bind_listener(&path).expect("a stale socket is replaced");
+    }
 
     #[test]
     fn usable_runtime_dir_is_preferred_and_flagged_for_securing() {

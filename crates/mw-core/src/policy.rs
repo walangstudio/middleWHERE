@@ -318,6 +318,13 @@ pub fn is_use(sql: &str, profile: &PolicyProfile) -> bool {
     )
 }
 
+/// Whether `sql` is only queries (SELECT, WITH, ...): no statement that
+/// writes, even one that also returns rows (MariaDB `INSERT ... RETURNING`).
+pub fn is_query(sql: &str, profile: &PolicyProfile) -> bool {
+    Parser::parse_sql(profile.dialect, sql)
+        .is_ok_and(|s| !s.is_empty() && s.iter().all(|s| matches!(s, Statement::Query(_))))
+}
+
 pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision {
     check(sql, policy, profile).0
 }
@@ -1032,6 +1039,26 @@ use db",
         }
         for sql in ["SELECT USER()", "USE a; USE b", "useful", "ééé"] {
             assert!(!is_use(sql, &MYSQL_PROFILE), "{sql}");
+        }
+    }
+
+    #[test]
+    fn is_query_is_only_reads() {
+        for sql in [
+            "SELECT SLEEP(1)",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT 1; SELECT 2",
+        ] {
+            assert!(is_query(sql, &MYSQL_PROFILE), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t (x) VALUES (1) RETURNING id",
+            "SELECT 1; DELETE FROM t",
+            "SHOW TABLES",
+            "",
+            "not sql",
+        ] {
+            assert!(!is_query(sql, &MYSQL_PROFILE), "{sql}");
         }
     }
 

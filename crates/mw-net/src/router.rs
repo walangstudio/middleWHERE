@@ -42,6 +42,7 @@ const ER_LOCK_DEADLOCK: u16 = 1213;
 const ER_WRONG_DB_NAME: u16 = 1102;
 const ER_BAD_DB: u16 = 1049;
 const ER_QUERY_TIMEOUT: u16 = 3024;
+const ER_QUERY_INTERRUPTED: u16 = 1317;
 
 /// `USE` for `db`, or None if MySQL would reject the name anyway: empty,
 /// over 64 characters, or containing NUL. A backtick is doubled, which keeps
@@ -76,6 +77,7 @@ where
         // Some drivers send CONNECT_WITH_DB with an empty name for "none".
         pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
         query_timeout: limits.query,
+        reusable: true,
     };
     let result = session_loop(
         stream,
@@ -88,8 +90,14 @@ where
     .await;
     // An error may have left the connection mid-result; in a transaction the
     // reset would roll back what the client did not end. Both close it.
-    if result.is_ok() && !backend.txn.in_txn {
-        let manager = backend.conn.manager();
+    if !backend.reusable {
+        backend.conn.retire();
+    }
+    let manager = backend.conn.manager();
+    if result.is_ok()
+        && !backend.txn.in_txn
+        && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+    {
         if let Some(conn) = backend.conn.current() {
             match tokio::time::timeout(RESET_TIMEOUT, manager.reset_for_reuse(conn)).await {
                 Ok(Ok(())) => backend.conn.return_to_pool(),
@@ -197,6 +205,9 @@ struct Pinned<'a> {
     pending_db: Option<String>,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
+    /// Cleared once a KILL QUERY was sent: if it reached the connection after
+    /// the statement ended, the next session must not inherit it.
+    reusable: bool,
 }
 
 async fn handle_com_query<S>(
@@ -246,6 +257,7 @@ where
         last_statement,
         pending_db,
         query_timeout,
+        reusable,
     } = backend;
     // Read at error time: the first connect is what records the setting.
     let manager = conn.manager();
@@ -296,7 +308,16 @@ where
     let id = conn.id();
     let expired = std::sync::atomic::AtomicBool::new(false);
     let ran = with_deadline(
-        forward(stream, seq, conn, sql, status_flags(&on_success), &expired),
+        forward(
+            stream,
+            seq,
+            conn,
+            sql,
+            status_flags(&on_success),
+            &expired,
+            // A write that returns rows has run: its result is relayed whole.
+            policy::is_query(sql, &policy::MYSQL_PROFILE),
+        ),
         *query_timeout,
         &expired,
         || async {
@@ -316,6 +337,9 @@ where
     )
     .await;
     *last_statement = Instant::now();
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        *reusable = false;
+    }
     let timeout_reason = || format!("query timeout after {}s", query_timeout.as_secs());
     let Some(outcome) = ran else {
         // Still running after the kill: drop the connection, end the session.
@@ -335,16 +359,16 @@ where
         return Err(RouterError::Timeout);
     };
     let outcome = outcome?;
-    // `forward` cut the result set at the deadline (a killed SLEEP returns a
-    // row, not an error), or the kill made the statement fail. A result that
-    // was already complete, or a write that finished, keeps its real outcome.
+    // `forward` cut a query's result set at the deadline (a killed SLEEP
+    // returns a row, not an error), or the kill interrupted the statement. A
+    // result that was already complete, a write that finished, or any other
+    // server error (a deadlock keeps its retry code) keeps its real outcome.
     let timed_out = match &outcome {
         Ok(rows) => rows.is_none(),
-        Err(e) => {
-            expired.load(std::sync::atomic::Ordering::Relaxed)
-                && matches!(e, mysql_async::Error::Server(_))
-                && !hangs_up(e)
+        Err(mysql_async::Error::Server(se)) => {
+            expired.load(std::sync::atomic::Ordering::Relaxed) && se.code == ER_QUERY_INTERRUPTED
         }
+        Err(_) => false,
     };
     // The server rolled the whole transaction back: always on a deadlock,
     // and on a lock wait timeout when it's configured to. Tracked whatever
@@ -529,9 +553,9 @@ fn backend_err_packet(e: &mysql_async::Error) -> Vec<u8> {
 /// Run `sql` on the backend and relay its result. The outer error is the
 /// client socket; the inner one is the backend's, for the caller to report.
 /// Ok(Some(rows)): the result is relayed, its EOF/OK written. Ok(None): the
-/// deadline passed mid result set; the rest was drained, not relayed, and
-/// the caller ends it with the timeout ERR. A write's OK is always relayed:
-/// it completed, and reporting a timeout would invite a retry.
+/// deadline passed mid result set of a query (`cut`); the rest was drained,
+/// not relayed, and the caller ends it with the timeout ERR. A write's result
+/// is always relayed: it completed, and a timeout would invite a retry.
 async fn forward<S>(
     stream: &mut S,
     seq: &mut SequenceCounter,
@@ -539,6 +563,7 @@ async fn forward<S>(
     sql: &str,
     status: u16,
     expired: &std::sync::atomic::AtomicBool,
+    cut: bool,
 ) -> Result<Result<Option<u64>, mysql_async::Error>, RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -558,7 +583,7 @@ where
             let mut n: u64 = 0;
             loop {
                 match qr.next().await {
-                    Ok(Some(_)) if expired.load(std::sync::atomic::Ordering::Relaxed) => {}
+                    Ok(Some(_)) if cut && expired.load(std::sync::atomic::Ordering::Relaxed) => {}
                     Ok(Some(row)) => {
                         write_packet(stream, seq, &wire::row_text_packet(&row)).await?;
                         n += 1;
@@ -567,7 +592,7 @@ where
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            if expired.load(std::sync::atomic::Ordering::Relaxed) {
+            if cut && expired.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(Ok(None));
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;

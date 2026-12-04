@@ -14,11 +14,16 @@ use deadpool::managed::{Manager, Object, Pool, PoolError};
 pub struct SessionConn<'a, M: Manager> {
     pool: &'a Pool<M>,
     conn: Option<Object<M>>,
+    retired: bool,
 }
 
 impl<'a, M: Manager> SessionConn<'a, M> {
     pub fn new(pool: &'a Pool<M>) -> Self {
-        Self { pool, conn: None }
+        Self {
+            pool,
+            conn: None,
+            retired: false,
+        }
     }
 
     /// The session's connection, checked out from the pool on first use.
@@ -38,10 +43,20 @@ impl<'a, M: Manager> SessionConn<'a, M> {
         self.conn.as_deref_mut()
     }
 
+    /// Never hand this connection to another session: something may still
+    /// reach it that a reset cannot undo (a cancel in flight, a statement
+    /// left prepared on the server).
+    pub fn retire(&mut self) {
+        self.retired = true;
+    }
+
     /// Hand the connection to the next session. Only for one the engine has
-    /// fully reset: until this runs, dropping the session closes it.
+    /// fully reset: until this runs, dropping the session closes it. A
+    /// retired connection is closed instead.
     pub fn return_to_pool(mut self) {
-        drop(self.conn.take());
+        if !self.retired {
+            drop(self.conn.take());
+        }
     }
 }
 
@@ -91,5 +106,9 @@ mod tests {
         b.return_to_pool();
         let mut c = SessionConn::new(&pool);
         assert_eq!(*c.get().await.unwrap(), 1, "a returned conn is reused");
+        c.retire();
+        c.return_to_pool();
+        let mut d = SessionConn::new(&pool);
+        assert_eq!(*d.get().await.unwrap(), 2, "a retired conn is closed");
     }
 }

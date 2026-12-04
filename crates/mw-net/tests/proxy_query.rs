@@ -435,6 +435,36 @@ async fn query_timeout_kills_the_statement_and_keeps_the_session() {
     assert_eq!(n, 0, "the transaction was still open and rolled back");
 }
 
+/// A connection that had a KILL QUERY sent is never handed to another
+/// session: the kill could still land on its next statement.
+#[tokio::test]
+async fn conn_with_a_kill_sent_is_not_reused() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let limits = mw_net::idle::SessionLimits {
+        query: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let addr = spawn_proxy_with(&url, 1, limits).await;
+    let mut a = client(addr).await;
+    let a_id: u32 = a
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(a.query_drop("SELECT SLEEP(5)").await.is_err());
+    a.disconnect().await.unwrap();
+    let mut b = client(addr).await;
+    let b_id: u32 = b
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(a_id, b_id, "the killed session's connection was reused");
+}
+
 /// A backend configured with lexer-changing sql_mode flags must still lex like
 /// the firewall: the proxy strips them on every backend connection. Under
 /// ANSI_QUOTES, `"a\"` would be an identifier and the rest of the line code.

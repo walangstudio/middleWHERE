@@ -562,8 +562,10 @@ fn main() -> Result<()> {
                 bail!(
                     "bastion {name:?} already has a pinned host key. A changed key means \
                      the server was rebuilt, or someone is intercepting the connection. \
-                     Confirm SHA256:{} with the server's owner, then re-run with --replace.",
-                    fp.sha256_b64
+                     Confirm SHA256:{fp} with the server's owner, then pin exactly that                      key (not whatever answers next time):
+  mwsqlctl bastion pin {name}                      --fingerprint SHA256:{fp} --replace",
+                    fp = fp.sha256_b64,
+                    name = mw_core::mutate::paste_safe(&name, "<bastion>"),
                 );
             }
             if use_channel {
@@ -863,9 +865,16 @@ fn main() -> Result<()> {
             }
             eprintln!("env {:?} policy updated", p.env);
         }
-        // Live state exists only in the daemon, so this always asks it, for
-        // `--user` deployments too (their daemon listens in the state dir).
+        // Live state exists only in the service. A per-user daemon's control
+        // channel is not reachable this way (the client would find the
+        // service's socket or pipe instead), so say so rather than answer for
+        // a different daemon.
         Cmd::Status => {
+            if !use_channel {
+                bail!(
+                    "status reads the running service; it is not available with                      --user, --state-dir or --offline. A per-user daemon logs its                      state to its own output."
+                );
+            }
             for row in control_client::rows(&state_dir, &Request::Status)? {
                 println!("{row}");
             }

@@ -477,7 +477,8 @@ fn trust_host_key(host: &str, port: u16) -> Result<Option<HostKeyFingerprint>> {
         "  Compare it with the server's own (run `ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub`"
     );
     println!("  there, or check your provider's console) before you trust it.");
-    Ok(confirm("Trust and pin this key?", true)?.then_some(fp))
+    // Default no: trusting a host key must be a deliberate yes.
+    Ok(confirm("Trust and pin this key?", false)?.then_some(fp))
 }
 
 fn add_credentials_loop(b: &Backend) -> Result<bool> {
@@ -582,8 +583,18 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
                         let choice = options[select_index("What now?", &options)?];
                         match choice {
                             REENTER => {
-                                let pw = ops::read_secret("backend password: ", false)?;
-                                b.rotate_credential(&pending.input.credential, SecretStr::new(pw))?;
+                                // A failure here returns to this menu: leaving
+                                // the wizard would lose the env's one-time token.
+                                let rotated = ops::read_secret("backend password: ", false)
+                                    .and_then(|pw| {
+                                        b.rotate_credential(
+                                            &pending.input.credential,
+                                            SecretStr::new(pw),
+                                        )
+                                    });
+                                if let Err(e) = rotated {
+                                    println!("  ✗ {e:#}");
+                                }
                             }
                             "edit the details & retry" => {
                                 b.rm_env(&name)?;

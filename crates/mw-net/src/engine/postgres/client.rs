@@ -19,6 +19,8 @@ pub enum PgBackendError {
 pub struct PgManager {
     opts: BackendOpts,
     pub last_error: crate::engine::LastError,
+    /// Set when the env's pool is replaced; see [`crate::engine::Backend::retire`].
+    pub retired: std::sync::atomic::AtomicBool,
 }
 
 impl PgManager {
@@ -26,6 +28,7 @@ impl PgManager {
         Self {
             opts,
             last_error: Default::default(),
+            retired: Default::default(),
         }
     }
 

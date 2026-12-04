@@ -241,10 +241,10 @@ async fn set_fingerprint_req(
         let Some(env) = cfg.envs.get(env_name) else {
             continue;
         };
-        // An env in the config that the daemon never brought up (an unsupported
-        // engine is skipped at bind) has no tunnel to re-check and nothing to
-        // stop. Rebuilding it would only report a spurious "no such env".
+        // An env not served (say, stopped by an earlier bad pin) may come up
+        // now that the pin is right.
         if !daemon.has_env(env_name).await {
+            try_serve(daemon, &cfg, env, env_name).await;
             continue;
         }
         if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
@@ -257,6 +257,20 @@ async fn set_fingerprint_req(
     }
     admin_event(peer, "set_fingerprint", &bastion, Decision::Allow, None).emit();
     Response::Ok
+}
+
+/// Bring up an env the daemon is not serving (its start failed), after a
+/// change that may have fixed it. Best effort: one that still fails (or an
+/// engine the daemon does not serve) stays down, with the reason logged.
+async fn try_serve(
+    daemon: &Arc<Daemon>,
+    cfg: &mw_core::config::Config,
+    env: &mw_core::config::Env,
+    name: &str,
+) {
+    if let Err(e) = daemon.apply_add_env(cfg, env, name).await {
+        warn!(env = name, err = %format!("{e:#}"), "env still not served");
+    }
 }
 
 async fn rotate_cred_req(
@@ -288,10 +302,13 @@ async fn rotate_cred_req(
         .map(|(n, _)| n.clone())
         .collect();
     for env_name in &affected {
-        if let Some(env) = cfg.envs.get(env_name) {
-            if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
-                return persisted_but_apply_failed(peer, "rotate_cred", &name, env_name, e);
-            }
+        let Some(env) = cfg.envs.get(env_name) else {
+            continue;
+        };
+        if !daemon.has_env(env_name).await {
+            try_serve(daemon, &cfg, env, env_name).await;
+        } else if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
+            return persisted_but_apply_failed(peer, "rotate_cred", &name, env_name, e);
         }
     }
     admin_event(peer, "rotate_cred", &name, Decision::Allow, None).emit();
@@ -1359,6 +1376,19 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
             }
         }
 
+        /// The pin for this server's host key.
+        pub fn fingerprint() -> mw_core::config::HostKeyFingerprint {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let key = russh::keys::PrivateKey::from_openssh(HOST_KEY).unwrap();
+            let blob = key.public_key().to_bytes().unwrap();
+            mw_core::config::HostKeyFingerprint {
+                algo: key.algorithm().to_string(),
+                sha256_b64: base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(sha2::Sha256::digest(&blob)),
+            }
+        }
+
         /// Start on an ephemeral port and return it. The task is detached; it
         /// dies with the test runtime.
         pub async fn start() -> u16 {
@@ -1450,6 +1480,22 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
         assert!(
             !daemon.has_env("e").await,
             "env still serving through the rejected tunnel: fail-open regression"
+        );
+
+        // Pinning the right key brings the stopped env back.
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::SetFingerprint {
+                bastion: "b".into(),
+                fingerprint: sshd::fingerprint(),
+            },
+        )
+        .await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        assert!(
+            daemon.has_env("e").await,
+            "the right pin serves the env again"
         );
     }
 

@@ -362,6 +362,8 @@ dials, or refused), and the last backend connect error:
 mwsqlctl status
 ```
 
+`status` asks the running service; it does not work with `--user`.
+
 Read the audit log. Every query decision and every admin action is one JSON
 line; this prints the tail:
 
@@ -385,8 +387,10 @@ mwsqlctl import --from-dir /path/to/deployment
 
 Imported envs take client ports from 6033 up, the same as the proxy they
 replace. To run both side by side during a migration, start elsewhere with
-`--port-base 7033`. Import refuses to overwrite: a name or listen port that
-already exists is an error, so clear the target first or rename.
+`--port-base 7033`. A port already taken by an existing env moves to the
+next free one, and import prints the ports it used. Import refuses to
+overwrite: a name that already exists is an error, so clear the target first
+or rename.
 
 ### Scripting credential setup
 

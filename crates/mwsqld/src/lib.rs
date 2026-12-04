@@ -357,7 +357,10 @@ impl Daemon {
         let handle = guard
             .get(name)
             .ok_or_else(|| anyhow!("no such env {name}"))?;
-        handle.current.send_replace(Arc::new(runtime));
+        let old = handle.current.send_replace(Arc::new(runtime));
+        old.backend.retire();
+        // The new settings may carry a new idle window.
+        self.reap_wake.notify_one();
         Ok(())
     }
 

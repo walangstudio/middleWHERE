@@ -926,6 +926,9 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await;
     backend.last_statement = std::time::Instant::now();
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        backend.reusable = false;
+    }
     let timeout_reason = || format!("query timeout after {}s", backend.query_timeout.as_secs());
     let Some(ran) = ran else {
         let reason = format!("{}; still running on backend", timeout_reason());
@@ -1079,6 +1082,11 @@ struct Pinned<'a> {
     last_statement: std::time::Instant,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
+    /// Cleared when the next session must not get this connection: a cancel
+    /// was sent (Postgres may apply it to a later statement), or a prepare
+    /// failed (tokio-postgres then leaves its named statement on the server,
+    /// where `pg_prepared_statements` would show the next client its SQL).
+    reusable: bool,
 }
 
 struct Prepared {
@@ -1155,6 +1163,7 @@ pub async fn serve(
         txn: TxnState::default(),
         last_statement: std::time::Instant::now(),
         query_timeout: limits.query,
+        reusable: true,
     };
     let result = session_loop(
         stream,
@@ -1168,8 +1177,14 @@ pub async fn serve(
     .await;
     // An error may have left the connection mid-exchange, and a transaction
     // the client never ended must not carry over. Both close it.
-    if result.is_ok() && !backend.txn.in_txn {
-        let manager = backend.conn.manager();
+    if !backend.reusable {
+        backend.conn.retire();
+    }
+    let manager = backend.conn.manager();
+    if result.is_ok()
+        && !backend.txn.in_txn
+        && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
+    {
         if let Some(client) = backend.conn.current() {
             match tokio::time::timeout(
                 crate::router::RESET_TIMEOUT,
@@ -1358,6 +1373,7 @@ async fn session_loop(
                         reason,
                         lost,
                     }) => {
+                        backend.reusable = false;
                         // A failed prepare aborts an open transaction too.
                         backend
                             .txn

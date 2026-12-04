@@ -52,6 +52,8 @@ pub struct BackendManager {
     /// connect. When on, a lock wait timeout rolls back the whole transaction.
     pub rollback_on_timeout: std::sync::atomic::AtomicBool,
     pub last_error: crate::engine::LastError,
+    /// Set when the env's pool is replaced; see [`crate::engine::Backend::retire`].
+    pub retired: std::sync::atomic::AtomicBool,
 }
 
 impl BackendManager {
@@ -60,6 +62,7 @@ impl BackendManager {
             opts,
             rollback_on_timeout: Default::default(),
             last_error: Default::default(),
+            retired: Default::default(),
         }
     }
 }

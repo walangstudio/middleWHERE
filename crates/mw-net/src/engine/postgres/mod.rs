@@ -49,6 +49,13 @@ impl Backend for PgBackend {
             last_error: self.0.manager().last_error.get(),
         }
     }
+
+    fn retire(&self) {
+        self.0
+            .manager()
+            .retired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[async_trait::async_trait]

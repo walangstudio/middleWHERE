@@ -325,6 +325,14 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     if let Some(n) = patch.max_pool {
         check_max_pool(n)?;
     }
+    for (flag, v) in [
+        ("--database", &patch.database),
+        ("--backend-host", &patch.backend_host),
+    ] {
+        if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            bail!("{flag} cannot be empty");
+        }
+    }
     if let Some(c) = &patch.credential {
         if !cfg.credentials.contains_key(c) {
             bail!("credential {c:?} not found");
@@ -453,12 +461,11 @@ pub fn set_policy(cfg: &mut Config, env_name: &str, target: PolicyTarget) -> Res
 // import merge
 // ---------------------------------------------------------------------------
 
-/// Merge a parsed import `fragment` into `existing`. Refuses if any imported
-/// name already exists or any listen port collides — the source directory is
-/// parsed by the (unprivileged) caller; only this validated merge touches the
-/// live config.
-/// Merge an imported fragment; returns each imported env's listen port. An
-/// env whose port is taken moves to the next free one above it.
+/// Merge a parsed import `fragment` into `existing`; returns each imported
+/// env's listen port. Refuses if any imported name already exists; an env
+/// whose port is taken moves to the next free one above it. The source
+/// directory is parsed by the (unprivileged) caller; only this validated
+/// merge touches the live config.
 pub fn merge_import(existing: &mut Config, mut fragment: Config) -> Result<Vec<(String, u16)>> {
     for n in fragment.bastions.keys() {
         check_name("bastion", n)?;
@@ -640,6 +647,13 @@ mod tests {
                     ..Default::default()
                 },
                 "at least 1",
+            ),
+            (
+                EnvPatch {
+                    database: Some(String::new()),
+                    ..Default::default()
+                },
+                "cannot be empty",
             ),
         ] {
             let err = set_env(&mut cfg, "e", patch).unwrap_err().to_string();

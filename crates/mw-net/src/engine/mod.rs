@@ -97,6 +97,10 @@ pub trait Backend: Send + Sync {
     fn status(&self) -> PoolStatus {
         PoolStatus::default()
     }
+
+    /// This pool was replaced (new settings, password or pin): sessions still
+    /// on it close their connections instead of returning them to it.
+    fn retire(&self) {}
 }
 
 #[async_trait::async_trait]
