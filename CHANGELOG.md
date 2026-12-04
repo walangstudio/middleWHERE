@@ -23,29 +23,37 @@ Upgrade note: the admin control protocol is now v3. Run the same version of
   A literal password in the file is refused, and the error never repeats it.
   A write-allowing policy needs `--i-know-what-im-doing` and a changed host
   key `--replace-host-keys`. New envs get no printed token; `grant` them.
-- **Edits without re-adding:** `bastion set` (host, port, SSH user),
+  An env the service cannot serve (its port is taken, say) fails `apply`,
+  and a rerun keeps failing until it is served. `export -o` writes an
+  owner-only file.
+- **Edits without re-adding:** `bastion set` (host, port, SSH user, and
+  `--fingerprint` so a moved bastion is dialed with its new keys),
   `bastion rotate` (password, or a key with `--key-file`), `cred set --db-user`,
   `env set --no-bastion` and `--no-database`, and `policy --custom
   dml,ddl,admin` (or `none`). Each reconnects the affected envs on the running
-  service.
+  service, and says so when the bastion then refuses the connection (a
+  wrong password, say).
 - **`bastion pin` takes several `--fingerprint`s**, one per host-key
   algorithm, as `bastion add` does.
 - **`--token-file <path>`** on `grant`, `env add` and `env rotate-token`
-  writes the new token to a file (owner-only on unix) and keeps it out of
-  the output.
+  writes the new token to a file and keeps it out of the output. On unix the
+  file is owner-only, an existing one included, and a symlink is refused. A
+  grant that fails leaves the file as it was.
 
 ### Changed
 
 - **The token banner leaves the token out when stderr is not a terminal**,
   so a CI job log no longer records it. stdout still carries it for
-  `TOKEN=$(mwsqlctl grant ...)`.
+  `TOKEN=$(mwsqlctl grant ...)`. The wizard does the same.
 - **`grant`, `env rotate-token` and `env rm` ask first.** Pass `--yes` in a
   script; with no terminal and no `--yes` they refuse.
 - **`env list` shows every setting** (database, pool, idle and query
   timeouts), `bastion list` shows the pinned keys, and both are printed the
   same with or without the service.
 - A database, host or user with surrounding whitespace is refused instead of
-  stored.
+  stored, and `bastion rotate` refuses an empty password.
+- A rebuild failure after `cred rotate` or `cred set` no longer stops the
+  rebuild of the credential's other envs.
 
 ### Fixed
 

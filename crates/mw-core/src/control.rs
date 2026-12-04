@@ -280,6 +280,7 @@ mod tests {
                     host: Some("h2".into()),
                     port: None,
                     ssh_user: Some("u2".into()),
+                    fingerprints: None,
                 },
             },
             Request::RotateBastion {
@@ -459,7 +460,39 @@ mod tests {
                 supported: true,
                 reason: String::new(),
             }]),
-            Response::Manifest(Box::new(crate::manifest::export(&Config::default()))),
+            Response::Manifest(Box::new(crate::manifest::export(&{
+                // Populated, so the untagged secret refs and policies cross the wire.
+                let mut cfg = Config::default();
+                cfg.envs.insert(
+                    "e".into(),
+                    crate::config::Env {
+                        backend_host: "db".into(),
+                        backend_port: 3306,
+                        default_database: None,
+                        bastion: None,
+                        credential: "c".into(),
+                        policy: crate::config::Policy::Custom {
+                            allow_dml: true,
+                            allow_ddl: false,
+                            allow_admin: false,
+                        },
+                        client_auth: crate::config::ClientAuth::NativePassword {
+                            double_sha1: [0; 20],
+                        },
+                        listen_port: 6033,
+                        pool: crate::config::PoolSettings::default(),
+                        engine: crate::config::EngineKind::MySql,
+                    },
+                );
+                cfg.credentials.insert(
+                    "c".into(),
+                    crate::config::Credential {
+                        backend_user: "u".into(),
+                        backend_password: SecretStr::new("p"),
+                    },
+                );
+                cfg
+            }))),
             Response::Denied("peer not root".into()),
             Response::Error("boom".into()),
         ]

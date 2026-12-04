@@ -245,6 +245,9 @@ where
             live.push(env_name.clone());
         }
     }
+    // Any other dial failure (a wrong password, a dead port) is reported
+    // after the rebuild, so `rotate` with a bad secret does not pass quietly.
+    let mut unreachable = None;
     if let (false, Some(b)) = (live.is_empty(), cfg.bastions.get(&bastion)) {
         if let Err(e) = daemon
             .bastions
@@ -255,6 +258,7 @@ where
                 if mw_net::ssh::is_host_key_rejection(&e) {
                     Err(e)
                 } else {
+                    unreachable = Some(format!("{e:#}"));
                     Ok(())
                 }
             })
@@ -289,6 +293,12 @@ where
     if !stopped.is_empty() {
         return stopped_after_failed_repin(peer, action, &bastion, &stopped);
     }
+    if let Some(e) = unreachable {
+        down.insert(
+            0,
+            format!("bastion {bastion} did not take the connection ({e}); its envs retry it"),
+        );
+    }
     saved_unless_down(peer, action, &bastion, &down)
 }
 
@@ -304,7 +314,9 @@ async fn try_serve(
 ) {
     if let Err(e) = daemon.apply_add_env(cfg, env, name).await {
         warn!(env = name, err = %format!("{e:#}"), "env still not served");
-        down.push(format!("{name}: {e:#}"));
+        down.push(format!(
+            "env {name} is not served (restart mwsqld once fixed): {e:#}"
+        ));
     }
 }
 
@@ -319,10 +331,7 @@ fn saved_unless_down(peer: &PeerIdentity, action: &str, target: &str, down: &[St
         peer,
         action,
         target,
-        &format!(
-            "saved, but these envs are still not served (restart mwsqld once fixed): {}",
-            down.join("; ")
-        ),
+        &format!("saved, but not working yet: {}", down.join("; ")),
     )
 }
 
@@ -347,12 +356,14 @@ where
         Ok(c) => c,
         Err(e) => return fail(peer, action, &name, e),
     };
+    // Every env is tried: stopping at the first failure would leave the rest
+    // on the old credential with nothing to retry them.
     let mut down = Vec::new();
     for (env_name, env) in cfg.envs.iter().filter(|(_, e)| e.credential == name) {
         if !daemon.has_env(env_name).await {
             try_serve(daemon, &cfg, env, env_name, &mut down).await;
         } else if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
-            return persisted_but_apply_failed(peer, action, &name, env_name, e);
+            down.push(format!("{env_name} still uses the old credential: {e:#}"));
         }
     }
     saved_unless_down(peer, action, &name, &down)
@@ -1299,7 +1310,7 @@ mod tests {
                 patch: mw_core::mutate::BastionPatch {
                     host: Some("h2".into()),
                     port: Some(2222),
-                    ssh_user: None,
+                    ..Default::default()
                 },
             },
             Request::RotateBastion {

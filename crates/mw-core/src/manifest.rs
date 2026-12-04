@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BastionAuth, Config, EngineKind, PoolSettings};
-use crate::mutate::{check_name, BastionPatch, EnvPatch, PolicyTarget};
+use crate::config::{
+    parse_fingerprints, BastionAuth, Config, EngineKind, HostKeyFingerprint, PoolSettings,
+};
+use crate::mutate::{check_name, check_not_blank, BastionPatch, EnvPatch, PolicyTarget};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,13 +51,24 @@ impl<'de> Deserialize<'de> for SecretRef {
             Other(serde::de::IgnoredAny),
         }
         match Any::deserialize(d)? {
-            Any::Ref(Tagged::Env(v)) => Ok(SecretRef::Env(v)),
+            Any::Ref(Tagged::Env(v)) if is_var_name(&v) => Ok(SecretRef::Env(v)),
+            // Not echoed: a value typed where the variable name goes.
+            Any::Ref(Tagged::Env(_)) => Err(serde::de::Error::custom(
+                "env = names a variable (letters, digits and _), never the value itself",
+            )),
             Any::Ref(Tagged::File(p)) => Ok(SecretRef::File(p)),
             Any::Other(_) => Err(serde::de::Error::custom(
                 "a secret is { env = \"VAR\" } or { file = \"path\" }, never the value itself",
             )),
         }
     }
+}
+
+fn is_var_name(v: &str) -> bool {
+    let mut c = v.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,29 +214,48 @@ mod engine_name {
     }
 }
 
-/// The variable `export` names for a secret: `MW_BASTION_PROD_DB_PASSWORD`.
-fn var_name(kind: &str, name: &str, what: &str) -> String {
-    let name: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("MW_{kind}_{name}_{what}")
+/// The variable prefix `export` names for each object's secrets:
+/// `MW_BASTION_PROD_DB` for `prod-db`. Names that fold to the same prefix
+/// (`prod-db`, `prod.db`) get `_2`, `_3`, so no two objects share a secret.
+fn var_prefixes<'a>(
+    kind: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> BTreeMap<String, String> {
+    let mut used = std::collections::BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for name in names {
+        let folded: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base = format!("MW_{kind}_{folded}");
+        let mut prefix = base.clone();
+        let mut n = 2;
+        while !used.insert(prefix.clone()) {
+            prefix = format!("{base}_{n}");
+            n += 1;
+        }
+        out.insert(name.clone(), prefix);
+    }
+    out
 }
 
 /// The config as a file: every setting spelled out, each secret replaced by
 /// a reference to a variable the operator sets before `apply`.
 pub fn export(cfg: &Config) -> Manifest {
+    let bastion_vars = var_prefixes("BASTION", cfg.bastions.keys());
+    let cred_vars = var_prefixes("CRED", cfg.credentials.keys());
     let bastions = cfg
         .bastions
         .iter()
         .map(|(name, b)| {
-            let var = |what| Some(SecretRef::Env(var_name("BASTION", name, what)));
+            let var = |what| Some(SecretRef::Env(format!("{}_{what}", bastion_vars[name])));
             let (password, key, passphrase) = match &b.auth {
                 BastionAuth::Password { .. } => (var("PASSWORD"), None, None),
                 BastionAuth::Key { passphrase, .. } => (
@@ -254,7 +286,7 @@ pub fn export(cfg: &Config) -> Manifest {
         .map(|(name, c)| {
             let spec = CredSpec {
                 db_user: c.backend_user.clone(),
-                password: Some(SecretRef::Env(var_name("CRED", name, "PASSWORD"))),
+                password: Some(SecretRef::Env(format!("{}_PASSWORD", cred_vars[name]))),
             };
             (name.clone(), spec)
         })
@@ -292,7 +324,7 @@ pub enum Action {
     AddBastion(String),
     SetBastion(String, BastionPatch),
     /// Replace the pins with the file's.
-    PinBastion(String),
+    PinBastion(String, Vec<HostKeyFingerprint>),
     AddCred(String),
     SetCredUser(String, String),
     /// Created read-only; a [`Action::SetPolicy`] follows for any other
@@ -328,32 +360,26 @@ impl Plan {
 
     /// Whether any change replaces host-key pins a bastion already has.
     pub fn replaces_pins(&self, current: &Manifest) -> bool {
-        self.changes.iter().any(|c| match &c.action {
-            Action::PinBastion(n) => current
+        self.changes.iter().any(|c| {
+            let n = match &c.action {
+                Action::PinBastion(n, _) => n,
+                Action::SetBastion(n, p) if p.fingerprints.is_some() => n,
+                _ => return false,
+            };
+            current
                 .bastions
                 .get(n)
-                .is_some_and(|b| !b.fingerprints.is_empty()),
-            _ => false,
+                .is_some_and(|b| !b.fingerprints.is_empty())
         })
     }
 }
 
-/// The hash part of `<algo>:<b64>`; the algorithm is only a label.
-fn pin_hash(fp: &str) -> &str {
-    fp.rsplit_once(':')
-        .map_or(fp, |(_, h)| h)
-        .trim_end_matches('=')
-}
-
-fn same_pins(a: &[String], b: &[String]) -> bool {
-    let set = |v: &[String]| -> std::collections::BTreeSet<String> {
-        v.iter().map(|f| pin_hash(f).to_string()).collect()
+/// Compared by hash, in any accepted spelling; the algorithm is only a label.
+fn same_pins(a: &[HostKeyFingerprint], b: &[HostKeyFingerprint]) -> bool {
+    let set = |v: &[HostKeyFingerprint]| -> std::collections::BTreeSet<String> {
+        v.iter().map(|f| f.sha256_b64.clone()).collect()
     };
     set(a) == set(b)
-}
-
-fn uses_key(b: &BastionSpec) -> bool {
-    b.key.is_some()
 }
 
 /// What `apply` must do to make `current` (an [`export`]) match `desired`.
@@ -387,23 +413,40 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
                     what.push(format!("ssh_user {} -> {}", c.ssh_user, d.ssh_user));
                     patch.ssh_user = Some(d.ssh_user.clone());
                 }
-                if !what.is_empty() {
+                let c_pins = parse_fingerprints(&c.fingerprints)?;
+                let d_pins = parse_fingerprints(&d.fingerprints)?;
+                // A file may leave an unpinned (pre-0.6) bastion unpinned,
+                // but never unpins one.
+                let repin = !d_pins.is_empty() && !same_pins(&c_pins, &d_pins);
+                if d_pins.is_empty() && !c_pins.is_empty() {
+                    p.blocked.push(format!(
+                        "bastion {name}: the file lists no host keys; apply never removes pins"
+                    ));
+                }
+                if repin {
+                    what.push(format!(
+                        "host keys [{}] -> [{}]",
+                        c.fingerprints.join(", "),
+                        d.fingerprints.join(", ")
+                    ));
+                }
+                if repin && what.len() == 1 {
+                    push(
+                        Action::PinBastion(name.clone(), d_pins),
+                        format!("~ bastion {name}: {}", what.join(", ")),
+                    );
+                } else if !what.is_empty() {
+                    // One request, so a moved bastion is dialed with its new keys.
+                    patch.fingerprints = repin.then_some(d_pins);
                     push(
                         Action::SetBastion(name.clone(), patch),
                         format!("~ bastion {name}: {}", what.join(", ")),
                     );
                 }
-                if !same_pins(&c.fingerprints, &d.fingerprints) {
-                    push(
-                        Action::PinBastion(name.clone()),
-                        format!(
-                            "~ bastion {name}: host keys [{}] -> [{}]",
-                            c.fingerprints.join(", "),
-                            d.fingerprints.join(", ")
-                        ),
-                    );
-                }
-                if uses_key(c) != uses_key(d) {
+                // A file that omits the secret keeps whichever kind is there.
+                let switches = (d.password.is_some() && c.key.is_some())
+                    || (d.key.is_some() && c.password.is_some());
+                if switches {
                     p.blocked.push(format!(
                         "bastion {name}: the file switches between password and key; \
                          run `mwsqlctl bastion rotate {name}` first"
@@ -489,7 +532,19 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
             }
         }
     }
-    p.changes = changes;
+    // A new env with no listen_port takes the next free port, so it goes
+    // last: it must not take a port another env in the file names.
+    let auto: std::collections::BTreeSet<&String> = desired
+        .envs
+        .iter()
+        .filter(|(n, e)| e.listen_port.is_none() && !current.envs.contains_key(*n))
+        .map(|(n, _)| n)
+        .collect();
+    let (later, now): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|c| {
+        matches!(&c.action,
+            Action::AddEnv(n) | Action::SetEnv(n, _) | Action::SetPolicy(n, _) if auto.contains(n))
+    });
+    p.changes = now.into_iter().chain(later).collect();
     let mut unmanaged = |kind: &str, names: Vec<&String>| {
         for n in names {
             p.unmanaged.push(format!("{kind} {n}"));
@@ -622,14 +677,22 @@ pub fn policy_text(p: PolicyTarget) -> String {
     }
 }
 
-/// Reject a file apply would only half-apply: bad names, dangling references,
-/// a new object with no secret source, a listen port used twice.
+/// Reject a file apply would only half-apply: bad names or values, dangling
+/// references, a new object with no secret source, a listen port taken.
+/// Names are checked only for new objects, so an export from before a naming
+/// rule still applies.
 fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
     for (name, b) in &desired.bastions {
-        check_name("bastion", name)?;
-        if b.fingerprints.is_empty() {
+        let new = !current.bastions.contains_key(name);
+        if new {
+            check_name("bastion", name)?;
+        }
+        parse_fingerprints(&b.fingerprints).map_err(|e| anyhow::anyhow!("bastion {name}: {e}"))?;
+        if new && b.fingerprints.is_empty() {
             bail!("bastion {name}: list its host-key fingerprints (apply does not trust on first use)");
         }
+        check_not_blank(&format!("bastion {name}: host"), Some(&b.host))?;
+        check_not_blank(&format!("bastion {name}: ssh_user"), Some(&b.ssh_user))?;
         match (&b.password, &b.key) {
             (Some(_), Some(_)) => bail!("bastion {name}: give a password or a key, not both"),
             (Some(_), None) if b.passphrase.is_some() => {
@@ -642,14 +705,31 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         }
     }
     for (name, c) in &desired.credentials {
-        check_name("credential", name)?;
-        if c.password.is_none() && !current.credentials.contains_key(name) {
+        let new = !current.credentials.contains_key(name);
+        if new {
+            check_name("credential", name)?;
+        }
+        if c.password.is_none() && new {
             bail!("credential {name}: a new credential needs a password");
         }
+        check_not_blank(&format!("credential {name}: db_user"), Some(&c.db_user))?;
     }
-    let mut ports: BTreeMap<u16, &str> = BTreeMap::new();
+    // Ports held by envs the file leaves alone are taken too.
+    let mut ports: BTreeMap<u16, &str> = current
+        .envs
+        .iter()
+        .filter(|(n, _)| !desired.envs.contains_key(*n))
+        .filter_map(|(n, e)| Some((e.listen_port?, n.as_str())))
+        .collect();
     for (name, e) in &desired.envs {
-        check_name("env", name)?;
+        if !current.envs.contains_key(name) {
+            check_name("env", name)?;
+        }
+        check_not_blank(&format!("env {name}: backend_host"), Some(&e.backend_host))?;
+        check_not_blank(&format!("env {name}: database"), e.database.as_deref())?;
+        if e.max_pool == Some(0) {
+            bail!("env {name}: max_pool must be at least 1");
+        }
         let has_cred = desired.credentials.contains_key(&e.credential)
             || current.credentials.contains_key(&e.credential);
         if !has_cred {
@@ -681,6 +761,10 @@ mod tests {
     use crate::config::{Bastion, ClientAuth, Credential, Env, HostKeyFingerprint, Policy};
     use crate::secret::SecretStr;
 
+    /// Two valid SHA-256 pins (43 base64 characters, no padding).
+    const PIN_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const PIN_B: &str = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+
     fn sample() -> Config {
         let mut cfg = Config::default();
         cfg.bastions.insert(
@@ -694,7 +778,7 @@ mod tests {
                 },
                 pinned_host_keys: vec![HostKeyFingerprint {
                     algo: "ssh-ed25519".into(),
-                    sha256_b64: "AAAA".into(),
+                    sha256_b64: PIN_A.into(),
                 }],
             },
         );
@@ -765,18 +849,15 @@ mod tests {
             },
         );
         want.credentials.get_mut("app").unwrap().db_user = "app2".into();
-        want.bastions.get_mut("jump").unwrap().fingerprints = vec!["ssh-rsa:BBBB".into()];
+        want.bastions.get_mut("jump").unwrap().fingerprints = vec![format!("ssh-rsa:{PIN_B}")];
 
         let p = plan(&current, &want).unwrap();
         let actions: Vec<&Action> = p.changes.iter().map(|c| &c.action).collect();
-        assert!(matches!(actions[0], Action::PinBastion(n) if n == "jump"));
-        assert!(matches!(actions[1], Action::SetCredUser(n, u) if n == "app" && u == "app2"));
-        assert!(matches!(actions[2], Action::AddEnv(n) if n == "new"));
         assert!(
-            matches!(actions[3], Action::SetEnv(n, p) if n == "new" && p.query_timeout_secs == Some(30))
+            matches!(actions[0], Action::PinBastion(n, f) if n == "jump" && f[0].sha256_b64 == PIN_B)
         );
-        assert!(matches!(actions[4], Action::SetPolicy(n, PolicyTarget::ReadWrite) if n == "new"));
-        match actions[5] {
+        assert!(matches!(actions[1], Action::SetCredUser(n, u) if n == "app" && u == "app2"));
+        match actions[2] {
             Action::SetEnv(n, patch) => {
                 assert_eq!(n, "prod");
                 assert_eq!(patch.max_pool, Some(32));
@@ -785,9 +866,96 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(actions[6], Action::SetPolicy(n, _) if n == "prod"));
+        assert!(matches!(actions[3], Action::SetPolicy(n, _) if n == "prod"));
+        // A new env with no port goes last, after every port the file names.
+        assert!(matches!(actions[4], Action::AddEnv(n) if n == "new"));
+        assert!(
+            matches!(actions[5], Action::SetEnv(n, p) if n == "new" && p.query_timeout_secs == Some(30))
+        );
+        assert!(matches!(actions[6], Action::SetPolicy(n, PolicyTarget::ReadWrite) if n == "new"));
         assert!(p.allows_writes());
         assert!(p.replaces_pins(&current));
+    }
+
+    #[test]
+    fn a_moved_bastion_gets_its_new_pins_in_the_same_change() {
+        let current = export(&sample());
+        let mut want = current.clone();
+        let b = want.bastions.get_mut("jump").unwrap();
+        b.host = "j2.example".into();
+        b.fingerprints = vec![format!("ssh-ed25519:{PIN_B}")];
+        let p = plan(&current, &want).unwrap();
+        assert_eq!(p.changes.len(), 1, "{:?}", p.changes);
+        match &p.changes[0].action {
+            Action::SetBastion(n, patch) => {
+                assert_eq!(n, "jump");
+                assert_eq!(patch.host.as_deref(), Some("j2.example"));
+                assert_eq!(patch.fingerprints.as_ref().unwrap()[0].sha256_b64, PIN_B);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(p.replaces_pins(&current));
+    }
+
+    #[test]
+    fn pins_compare_by_hash_in_any_spelling() {
+        let current = export(&sample());
+        let mut want = current.clone();
+        want.bastions.get_mut("jump").unwrap().fingerprints =
+            vec![format!("256 SHA256:{PIN_A} j.example (ED25519)")];
+        let p = plan(&current, &want).unwrap();
+        assert!(p.changes.is_empty(), "{:?}", p.changes);
+    }
+
+    #[test]
+    fn omitted_secrets_and_legacy_objects_plan_nothing() {
+        let mut cfg = sample();
+        // A key bastion, an unpinned bastion and a name from before the rules.
+        let jump = cfg.bastions.get_mut("jump").unwrap();
+        jump.auth = BastionAuth::Key {
+            private_key_pem: crate::secret::SecretBytes::new(b"k".to_vec()),
+            passphrase: None,
+        };
+        let mut old = jump.clone();
+        old.pinned_host_keys.clear();
+        cfg.bastions.insert("_old".into(), old);
+        let current = export(&cfg);
+        let mut want = current.clone();
+        for b in want.bastions.values_mut() {
+            b.key = None;
+        }
+        want.credentials.get_mut("app").unwrap().password = None;
+        let p = plan(&current, &want).unwrap();
+        assert!(p.changes.is_empty() && p.blocked.is_empty(), "{p:?}");
+
+        // Unpinning a pinned bastion is refused, not applied.
+        want.bastions.get_mut("jump").unwrap().fingerprints.clear();
+        assert_eq!(plan(&current, &want).unwrap().blocked.len(), 1);
+    }
+
+    #[test]
+    fn folded_names_get_distinct_variables() {
+        let mut cfg = sample();
+        let app = cfg.credentials["app"].clone();
+        for n in ["prod-ro", "prod.ro", "prod_ro"] {
+            cfg.credentials.insert(n.into(), app.clone());
+        }
+        let m = export(&cfg);
+        let vars: std::collections::BTreeSet<_> = m
+            .credentials
+            .values()
+            .map(|c| format!("{:?}", c.password))
+            .collect();
+        assert_eq!(vars.len(), m.credentials.len(), "{vars:?}");
+    }
+
+    #[test]
+    fn a_value_in_env_is_rejected_unechoed() {
+        let err =
+            serde_json::from_str::<CredSpec>(r#"{"db_user":"u","password":{"env":"hunter 2!"}}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains("hunter"), "{err}");
     }
 
     #[test]
@@ -820,5 +988,40 @@ mod tests {
         let mut want = export(&sample());
         want.bastions.get_mut("jump").unwrap().fingerprints.clear();
         assert!(plan(&current, &want).is_err());
+
+        type Edit = fn(&mut Manifest);
+        let cases: [(Edit, &str); 3] = [
+            (
+                |m: &mut Manifest| m.envs.get_mut("prod").unwrap().max_pool = Some(0),
+                "max_pool",
+            ),
+            (
+                |m: &mut Manifest| m.envs.get_mut("prod").unwrap().backend_host = " db".into(),
+                "whitespace",
+            ),
+            (
+                |m: &mut Manifest| {
+                    m.bastions.get_mut("jump").unwrap().fingerprints = vec!["x".into()]
+                },
+                "fingerprint",
+            ),
+        ];
+        for (bad, why) in cases {
+            let mut want = export(&sample());
+            bad(&mut want);
+            let err = plan(&current, &want).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+
+        // A port an env outside the file holds is taken.
+        let mut current = export(&sample());
+        current
+            .envs
+            .insert("other".into(), current.envs["prod"].clone());
+        let mut want = export(&sample());
+        want.envs.get_mut("prod").unwrap().listen_port = Some(6433);
+        current.envs.get_mut("prod").unwrap().listen_port = Some(7000);
+        let err = plan(&current, &want).unwrap_err().to_string();
+        assert!(err.contains("6433"), "{err}");
     }
 }

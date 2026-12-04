@@ -83,10 +83,6 @@ pub fn parse(text: &str) -> Result<Manifest> {
 pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<bool> {
     let current = backend.export()?;
     let plan = manifest::plan(&current, desired)?;
-    // Bad fingerprints fail here, before anything changes.
-    for (name, b) in &desired.bastions {
-        ops::parse_fingerprints(&b.fingerprints).with_context(|| format!("bastion {name}"))?;
-    }
     for u in &plan.unmanaged {
         eprintln!("note: {u} is not in the file; apply leaves it alone");
     }
@@ -97,6 +93,7 @@ pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<b
         bail!("nothing applied");
     }
     if plan.changes.is_empty() {
+        check_served(backend, desired)?;
         eprintln!("nothing to change");
         return Ok(false);
     }
@@ -150,7 +147,27 @@ pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<b
         "applied {total} change{}",
         if total == 1 { "" } else { "s" }
     );
+    check_served(backend, desired)?;
     Ok(true)
+}
+
+/// The file's envs the running service is not serving. The config already
+/// matches, so a rerun has nothing to change: say so instead of passing.
+fn check_served(backend: &Backend, desired: &Manifest) -> Result<()> {
+    let down: Vec<String> = backend
+        .unserved_envs()?
+        .into_iter()
+        .filter(|n| desired.envs.contains_key(n))
+        .collect();
+    if down.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "the config matches the file, but the service is not serving env {}. \
+         `mwsqlctl status` and the mwsqld log say why (a listen port in use, say); \
+         fix that, then restart the service",
+        down.join(", ")
+    )
 }
 
 #[derive(Default)]
@@ -176,10 +193,7 @@ fn run(backend: &Backend, desired: &Manifest, action: Action, secrets: &mut Secr
             backend.add_bastion_with(&input, auth)
         }
         Action::SetBastion(n, patch) => backend.set_bastion(&n, patch),
-        Action::PinBastion(n) => {
-            let fps = ops::parse_fingerprints(&desired.bastions[&n].fingerprints)?;
-            backend.set_fingerprints(&n, fps)
-        }
+        Action::PinBastion(n, fps) => backend.set_fingerprints(&n, fps),
         Action::AddCred(n) => {
             let pw = secrets.creds.remove(&n).expect("resolved above");
             backend.add_credential(&n, &desired.credentials[&n].db_user, Some(pw))
@@ -205,8 +219,10 @@ fn run(backend: &Backend, desired: &Manifest, action: Action, secrets: &mut Secr
                 out.listen_port,
                 mw_core::mutate::paste_safe(&n, "<env>")
             );
-            crate::render_token_note(&out.note);
-            Ok(())
+            match out.note {
+                Some(note) => bail!("env {n}: {note}"),
+                None => Ok(()),
+            }
         }
         Action::SetEnv(n, patch) => backend.set_env(&n, patch),
         Action::SetPolicy(n, target) => backend.set_policy(&n, target, true),
@@ -235,8 +251,12 @@ fn bastion_auth(name: &str, b: &manifest::BastionSpec) -> Result<BastionAuthInpu
             ops::check_key(path, passphrase.as_ref())?;
             std::fs::read(path).with_context(|| format!("read key {}", path.display()))?
         }
+        // Not checked here like a key file: the check reads a path. A bad
+        // key fails the bastion's first connect.
         SecretRef::Env(var) => std::env::var(var)
-            .map_err(|_| anyhow!("bastion {name} key: set {var}"))?
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| anyhow!("bastion {name} key: set {var}"))?
             .into_bytes(),
     };
     Ok(BastionAuthInput::Key {

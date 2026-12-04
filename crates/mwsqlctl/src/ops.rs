@@ -57,18 +57,7 @@ pub struct BastionInput {
     pub fingerprints: Vec<String>,
 }
 
-/// Parse every `--fingerprint`, dropping repeats of the same key. A bastion
-/// presents one key per algorithm, so several pins are normal.
-pub fn parse_fingerprints(fingerprints: &[String]) -> Result<Vec<HostKeyFingerprint>> {
-    let mut out: Vec<HostKeyFingerprint> = Vec::new();
-    for s in fingerprints {
-        let fp = parse_fingerprint(s)?;
-        if !out.iter().any(|p| p.sha256_b64 == fp.sha256_b64) {
-            out.push(fp);
-        }
-    }
-    Ok(out)
-}
+pub use mw_core::config::{parse_fingerprint, parse_fingerprints};
 
 /// Resolve a bastion's auth secret in-process: read the PEM key file (prompting
 /// for a passphrase) or prompt for the SSH password. Shared by the offline
@@ -93,6 +82,9 @@ pub fn resolve_bastion_auth(input: &BastionInput) -> Result<bastion::BastionAuth
         })
     } else {
         let pw = read_secret("bastion password: ", input.password_stdin)?;
+        if pw.is_empty() {
+            bail!("the bastion password is empty");
+        }
         Ok(bastion::BastionAuthInput::Password(SecretStr::new(pw)))
     }
 }
@@ -345,43 +337,6 @@ pub fn read_yes_no(prompt: &str) -> Result<bool> {
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
-}
-
-/// A host-key pin, as `mwsqld hostkey` prints it (`<algo>:<sha256_b64>`) or
-/// as `ssh-keygen -l` does: `SHA256:<b64>`, or that whole line
-/// (`256 SHA256:<b64> host (ED25519)`). The hash must be a SHA-256.
-pub fn parse_fingerprint(s: &str) -> Result<HostKeyFingerprint> {
-    use base64::Engine;
-    const FORMAT: &str =
-        "fingerprint must be <algo>:<sha256_b64>, or SHA256:<b64> as `ssh-keygen -l` prints it";
-    // One key per pin: a pasted multi-line `ssh-keygen -lf` takes the first.
-    let s = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let token = s
-        .split_whitespace()
-        .find(|t| t.contains(':'))
-        .ok_or_else(|| anyhow!(FORMAT))?;
-    let (algo, b64) = token.split_once(':').ok_or_else(|| anyhow!(FORMAT))?;
-    let b64 = b64.trim_end_matches('=');
-    let digest = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(b64)
-        .map_err(|_| anyhow!(FORMAT))?;
-    if digest.len() != 32 {
-        bail!("{FORMAT} (this is not a SHA-256 hash)");
-    }
-    // `ssh-keygen -l` names the key type last, in parentheses. It's only a
-    // label: the daemon matches on the hash.
-    let algo = if algo.eq_ignore_ascii_case("sha256") {
-        s.rsplit_once('(')
-            .and_then(|(_, t)| t.trim().strip_suffix(')'))
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| "sha256".to_string())
-    } else {
-        algo.to_string()
-    };
-    Ok(HostKeyFingerprint {
-        algo,
-        sha256_b64: b64.to_string(),
-    })
 }
 
 /// Check that a private key reads with this passphrase, through the daemon

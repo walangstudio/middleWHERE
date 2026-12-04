@@ -346,8 +346,14 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
                 }
             };
             let print_block = |o: &NewEnvOutputDto| {
-                // Banner only: nothing fails.
-                let _ = crate::render_new_env(&name, o, crate::TokenSink::Banner);
+                // A redirected stderr (`wizard 2>log`) must not record the
+                // token: then it goes to stdout only. Neither write fails.
+                let sink = if std::io::stderr().is_terminal() {
+                    crate::TokenSink::Banner
+                } else {
+                    crate::TokenSink::Stdout
+                };
+                let _ = crate::render_new_env(&name, o, sink);
             };
             // Validate the live connection; on failure the operator picks
             // what to fix, and the check runs again.

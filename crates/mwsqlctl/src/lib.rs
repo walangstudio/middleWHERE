@@ -38,17 +38,36 @@ pub enum TokenSink {
     Banner,
 }
 
-/// Create (or truncate) `path` for a token, readable by its owner only on
-/// unix; on Windows it takes its directory's ACL.
-pub fn open_token_file(path: &std::path::Path) -> anyhow::Result<TokenSink> {
-    use anyhow::Context;
+/// Open `path` for writing, readable by its owner only on unix (a file that
+/// already exists is narrowed too; a symlink is refused). On Windows it takes
+/// its directory's ACL. Not truncated: the caller empties it right before
+/// writing, so a failure before then keeps the old contents.
+pub fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let f = o
-        .open(path)
-        .with_context(|| format!("open --token-file {}", path.display()))?;
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let f = o.open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    o.open(path)
+}
+
+/// Replace the whole contents of a file from [`open_private`].
+pub fn write_private(mut f: &std::fs::File, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    f.set_len(0)?;
+    f.write_all(text.as_bytes())?;
+    f.flush()
+}
+
+pub fn open_token_file(path: &std::path::Path) -> anyhow::Result<TokenSink> {
+    let f = open_private(path)
+        .map_err(|e| anyhow::anyhow!("open --token-file {}: {e}", path.display()))?;
     Ok(TokenSink::File(path.to_path_buf(), f))
 }
 
@@ -119,9 +138,15 @@ pub fn print_token_block(
     eprintln!("{bar}\n");
     match sink {
         TokenSink::Stdout => println!("{token}"),
-        TokenSink::File(p, mut f) => {
-            use std::io::Write;
-            writeln!(f, "{token}").map_err(|e| {
+        TokenSink::File(p, f) => {
+            write_private(
+                &f,
+                &format!(
+                    "{token}
+"
+                ),
+            )
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "write the token to {}: {e}. It is lost: run `mwsqlctl grant {cmd_env}` again",
                     p.display()
@@ -216,6 +241,31 @@ pub fn is_privileged() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_file_keeps_old_contents_until_written_and_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tok");
+        std::fs::write(&p, "old-token-and-more\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let f = open_private(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old-token-and-more\n");
+        write_private(&f, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(open_private(&link).is_err(), "a symlink is refused");
+        }
+    }
 
     #[test]
     fn postgres_uri_has_sslmode_disable_and_db_path() {

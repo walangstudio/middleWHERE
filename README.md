@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-391%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-397%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -354,7 +354,7 @@ Change things in place. Each takes effect on the running service at once:
 ```sh
 mwsqlctl env set <env> --max-pool 32 --query-timeout-secs 60
 mwsqlctl env set <env> --no-bastion        # connect directly; --no-database too
-mwsqlctl bastion set <bastion> --host jump2.example.com --port 2222
+mwsqlctl bastion set <bastion> --host jump2.example.com --fingerprint <its key> --replace
 mwsqlctl bastion rotate <bastion>          # new password; --key-file to use a key
 mwsqlctl cred set <credential> --db-user app_ro
 mwsqlctl cred rotate <credential>          # new backend password

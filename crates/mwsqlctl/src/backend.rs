@@ -90,6 +90,31 @@ impl Backend<'_> {
         }
     }
 
+    /// One of the bastion (0), credential (1) or env (2) listings: one
+    /// request to the service, one audited read.
+    pub fn rows(&self, which: usize) -> Result<Vec<String>> {
+        match self {
+            Backend::Direct(_) => Ok(std::mem::take(&mut self.list_rows()?[which])),
+            Backend::Channel(sd) => {
+                let req = [Request::ListBastions, Request::ListCreds, Request::ListEnvs];
+                control_client::rows(sd, &req[which])
+            }
+        }
+    }
+
+    /// Envs the running service has configured but is not serving. Without a
+    /// service there is nothing to ask: the config is all there is.
+    pub fn unserved_envs(&self) -> Result<Vec<String>> {
+        match self {
+            Backend::Direct(_) => Ok(Vec::new()),
+            Backend::Channel(sd) => Ok(control_client::rows(sd, &Request::Status)?
+                .iter()
+                .filter_map(|r| r.split_once("\tNOT SERVED"))
+                .map(|(name, _)| name.to_string())
+                .collect()),
+        }
+    }
+
     pub fn export(&self) -> Result<Manifest> {
         match self {
             Backend::Direct(t) => Ok(mw_core::manifest::export(&mw_core::state::load_config(

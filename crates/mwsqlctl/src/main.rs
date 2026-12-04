@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use mw_core::config::{EngineKind, Policy};
+use mw_core::config::{EngineKind, HostKeyFingerprint, Policy};
 use mw_core::control::{CredInputDto, NewEnvOutputDto, Request, Response};
 use mw_core::secret::SecretStr;
 use mw_core::state::{default_state_dir, env_flag, resolve_cli_target};
@@ -237,7 +237,8 @@ enum BastionCmd {
         #[arg(long)]
         replace: bool,
     },
-    /// Change a bastion's address or SSH user. Its envs reconnect.
+    /// Change a bastion's address, SSH user or pinned host keys. Its envs
+    /// reconnect.
     Set {
         name: String,
         #[arg(long)]
@@ -246,6 +247,13 @@ enum BastionCmd {
         port: Option<u16>,
         #[arg(long)]
         ssh_user: Option<String>,
+        /// Pin these host keys instead, as with `bastion pin`. Give them with a
+        /// new --host when the bastion moves, so it is dialed with its new keys.
+        #[arg(long = "fingerprint")]
+        fingerprints: Vec<String>,
+        /// Replace keys that are already pinned (see `bastion pin --replace`).
+        #[arg(long)]
+        replace: bool,
     },
     /// Replace a bastion's password, or switch it to a key with --key-file.
     Rotate {
@@ -645,36 +653,13 @@ fn main() -> Result<()> {
             trust_host_key,
             replace,
         }) => {
-            let (host, port, pinned) = if use_channel {
-                control_client::rows(&state_dir, &Request::ListBastions)?
-                    .iter()
-                    .filter_map(|r| control_client::parse_bastion_row(r))
-                    .find(|i| i.name == name)
-                    .map(|i| (i.host, i.port, i.pinned))
-            } else {
-                bastion::list(&state_dir, &ks)?
-                    .into_iter()
-                    .find(|b| b.name == name)
-                    .map(|b| (b.host, b.port, b.pinned_fingerprints))
-            }
-            .ok_or_else(|| anyhow::anyhow!("no bastion named {name:?}"))?;
+            let info = bastion_info(&backend, &name)?;
             let fps = if trust_host_key {
-                vec![trusted_host_key(&host, port)?]
+                vec![trusted_host_key(&info.host, info.port)?]
             } else {
                 ops::parse_fingerprints(&fingerprints)?
             };
-            let fp = &fps[0];
-            if pinned > 0 && !replace {
-                bail!(
-                    "bastion {name:?} already has a pinned host key. A changed key means \
-                     the server was rebuilt, or someone is intercepting the connection. \
-                     Confirm SHA256:{fp} with the server's owner, then pin exactly that \
-                     key (not whatever answers next time):\n  mwsqlctl bastion pin {name} \
-                     --fingerprint SHA256:{fp} --replace",
-                    fp = fp.sha256_b64,
-                    name = mw_core::mutate::paste_safe(&name, "<bastion>"),
-                );
-            }
+            check_replace(&name, info.pinned, &fps, replace, "pin")?;
             backend.set_fingerprints(&name, fps)?;
             eprintln!("bastion {name:?} host key pinned");
         }
@@ -683,11 +668,27 @@ fn main() -> Result<()> {
             host,
             port,
             ssh_user,
+            fingerprints,
+            replace,
         }) => {
+            let fingerprints = if fingerprints.is_empty() {
+                None
+            } else {
+                let fps = ops::parse_fingerprints(&fingerprints)?;
+                check_replace(
+                    &name,
+                    bastion_info(&backend, &name)?.pinned,
+                    &fps,
+                    replace,
+                    "set",
+                )?;
+                Some(fps)
+            };
             let patch = mw_core::mutate::BastionPatch {
                 host,
                 port,
                 ssh_user,
+                fingerprints,
             };
             backend.set_bastion(&name, patch)?;
             eprintln!("bastion {name:?} updated");
@@ -979,7 +980,8 @@ fn main() -> Result<()> {
             let text = mwsqlctl::apply::export_toml(&backend)?;
             match &a.output {
                 Some(path) => {
-                    std::fs::write(path, text)
+                    mwsqlctl::open_private(path)
+                        .and_then(|f| mwsqlctl::write_private(&f, &text))
                         .map_err(|e| anyhow!("write {}: {e}", path.display()))?;
                     eprintln!("wrote {}", path.display());
                 }
@@ -1096,10 +1098,47 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
     }
 }
 
+fn bastion_info(backend: &Backend, name: &str) -> Result<control_client::BastionInfo> {
+    backend
+        .bastion_infos()?
+        .into_iter()
+        .find(|b| b.name == name)
+        .ok_or_else(|| anyhow!("no bastion named {name:?}"))
+}
+
+/// Replacing pins needs `--replace`: a changed host key means the server was
+/// rebuilt, or someone is intercepting the connection.
+fn check_replace(
+    name: &str,
+    pinned: usize,
+    fps: &[HostKeyFingerprint],
+    replace: bool,
+    cmd: &str,
+) -> Result<()> {
+    if pinned == 0 || replace {
+        return Ok(());
+    }
+    let flags: String = fps
+        .iter()
+        .map(|f| format!(" --fingerprint SHA256:{}", f.sha256_b64))
+        .collect();
+    let list: Vec<String> = fps
+        .iter()
+        .map(|f| format!("SHA256:{}", f.sha256_b64))
+        .collect();
+    bail!(
+        "bastion {name:?} already has a pinned host key. A changed key means the server \
+         was rebuilt, or someone is intercepting the connection. Confirm {} with the \
+         server's owner, then pin exactly that (not whatever answers next time):\n  \
+         mwsqlctl bastion {cmd} {}{flags} --replace",
+        list.join(", "),
+        mw_core::mutate::paste_safe(name, "<bastion>"),
+    )
+}
+
 /// Print one of the bastion (0), credential (1) or env (2) listings.
 fn print_rows(backend: &Backend, which: usize) -> Result<()> {
-    let lists = backend.list_rows()?;
-    for row in &lists[which] {
+    for row in &backend.rows(which)? {
         println!("{row}");
     }
     Ok(())

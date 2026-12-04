@@ -130,21 +130,31 @@ pub fn set_fingerprints(
     Ok(())
 }
 
-/// Settings `bastion set` changes; `None` keeps the current value. Pins and
-/// the secret have their own commands.
+/// Settings `bastion set` changes; `None` keeps the current value. The
+/// secret has its own command. New pins ride along with a new address, so a
+/// moved bastion is dialed once, with the keys it now has.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BastionPatch {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub ssh_user: Option<String>,
+    #[serde(default)]
+    pub fingerprints: Option<Vec<HostKeyFingerprint>>,
 }
 
 pub fn set_bastion(cfg: &mut Config, name: &str, patch: BastionPatch) -> Result<()> {
-    if patch.host.is_none() && patch.port.is_none() && patch.ssh_user.is_none() {
+    if patch.host.is_none()
+        && patch.port.is_none()
+        && patch.ssh_user.is_none()
+        && patch.fingerprints.is_none()
+    {
         bail!("nothing to change: pass at least one setting");
     }
     check_not_blank("--host", patch.host.as_deref())?;
     check_not_blank("--ssh-user", patch.ssh_user.as_deref())?;
+    if let Some(fps) = patch.fingerprints {
+        set_fingerprints(cfg, name, fps)?;
+    }
     let b = bastion_mut(cfg, name)?;
     if let Some(h) = patch.host {
         b.host = h;
@@ -374,7 +384,7 @@ impl EnvPatch {
 
 /// An empty or padded database, host or user is stored, then fails much
 /// later (a MySQL connection with an empty default database is never reused).
-fn check_not_blank(flag: &str, v: Option<&str>) -> Result<()> {
+pub fn check_not_blank(flag: &str, v: Option<&str>) -> Result<()> {
     match v {
         Some(v) if v.trim().is_empty() => bail!("{flag} cannot be empty"),
         Some(v) if v.trim() != v => bail!("{flag} cannot start or end with whitespace"),
