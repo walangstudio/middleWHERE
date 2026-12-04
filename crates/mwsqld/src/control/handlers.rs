@@ -17,7 +17,7 @@ use tracing::warn;
 use mw_core::audit::Decision;
 use mw_core::config::Config;
 use mw_core::control::{
-    BastionInputDto, CredInputDto, EnvInputDto, ProbeResultDto, Request, Response,
+    BastionInputDto, CredInputDto, EnvInputDto, ProbeResultDto, Request, Response, SAVED_BUT,
 };
 use mw_core::listing::{bastion_row, cred_row, engine_label, env_row};
 use mw_core::mutate::{
@@ -271,7 +271,7 @@ where
                     action,
                     &bastion,
                     &format!(
-                        "bastion {bastion} change saved, but it presents a host key that is \
+                        "bastion {bastion} change {SAVED_BUT} it presents a host key that is \
                          not pinned ({e:#}). Its envs stay down: verify the real key, then pin it."
                     ),
                 );
@@ -344,7 +344,7 @@ fn saved_unless_down(peer: &PeerIdentity, action: &str, target: &str, down: &[St
         peer,
         action,
         target,
-        &format!("saved, but not working yet: {}", down.join("; ")),
+        &format!("{SAVED_BUT} not working yet: {}", down.join("; ")),
     )
 }
 
@@ -376,7 +376,9 @@ where
         if !daemon.has_env(env_name).await {
             try_serve(daemon, &cfg, env, env_name, &mut down).await;
         } else if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
-            down.push(format!("{env_name} still uses the old credential: {e:#}"));
+            down.push(format!(
+                "{env_name} still uses the old credential (restart mwsqld once fixed): {e:#}"
+            ));
         }
     }
     saved_unless_down(peer, action, &name, &down)
@@ -497,7 +499,7 @@ async fn set_env_req(
             peer,
             "set_env",
             &name,
-            &format!("saved, but {what} (restart mwsqld once fixed): {e:#}"),
+            &format!("{SAVED_BUT} {what} (restart mwsqld once fixed): {e:#}"),
         );
     }
     admin_event(peer, "set_env", &name, Decision::Allow, None).emit();
@@ -857,7 +859,7 @@ fn token_but_not_live(
     // operator that the env isn't serving yet (vs a clean success, note=None).
     let mut dto: mw_core::control::NewEnvOutputDto = out.into();
     dto.note = Some(format!(
-        "{NOT_YET_LIVE} — restart the service to bind this env"
+        "{NOT_YET_LIVE}; restart the service to bind this env"
     ));
     Response::Token(dto)
 }
@@ -876,7 +878,7 @@ fn stopped_after_failed_repin(
     stopped: &[String],
 ) -> Response {
     let msg = format!(
-        "bastion {bastion} change saved, but {} env(s) could not reconnect \
+        "bastion {bastion} change {SAVED_BUT} {} env(s) could not reconnect \
          under it and were STOPPED rather than left on the old, now-untrusted \
          tunnel: {}. Verify the bastion's real host key, then re-add or \
          restart to bring them back.",

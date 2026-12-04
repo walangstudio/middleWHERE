@@ -41,6 +41,7 @@ impl Backend<'_> {
                     host: b.host,
                     port: b.port,
                     pinned: b.pinned_fingerprints,
+                    keys: b.pinned_keys,
                 })
                 .collect()),
             Backend::Channel(sd) => Ok(control_client::rows(sd, &Request::ListBastions)?

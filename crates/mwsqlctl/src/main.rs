@@ -659,7 +659,7 @@ fn main() -> Result<()> {
             } else {
                 ops::parse_fingerprints(&fingerprints)?
             };
-            check_replace(&name, info.pinned, &fps, replace, "pin")?;
+            check_replace(&name, &info, &fps, replace, "pin")?;
             backend.set_fingerprints(&name, fps)?;
             eprintln!("bastion {name:?} host key pinned");
         }
@@ -675,13 +675,7 @@ fn main() -> Result<()> {
                 None
             } else {
                 let fps = ops::parse_fingerprints(&fingerprints)?;
-                check_replace(
-                    &name,
-                    bastion_info(&backend, &name)?.pinned,
-                    &fps,
-                    replace,
-                    "set",
-                )?;
+                check_replace(&name, &bastion_info(&backend, &name)?, &fps, replace, "set")?;
                 Some(fps)
             };
             let patch = mw_core::mutate::BastionPatch {
@@ -991,8 +985,11 @@ fn main() -> Result<()> {
         Cmd::Apply(a) => {
             let text = std::fs::read_to_string(&a.file)
                 .map_err(|e| anyhow!("read {}: {e}", a.file.display()))?;
-            let desired = mwsqlctl::apply::parse(&text)
+            let mut desired = mwsqlctl::apply::parse(&text)
                 .map_err(|e| anyhow!("{}: {e:#}", a.file.display()))?;
+            if let Some(dir) = a.file.parent() {
+                mwsqlctl::apply::resolve_files(&mut desired, dir);
+            }
             let changed = mwsqlctl::apply::apply(
                 &backend,
                 &desired,
@@ -1107,15 +1104,19 @@ fn bastion_info(backend: &Backend, name: &str) -> Result<control_client::Bastion
 }
 
 /// Replacing pins needs `--replace`: a changed host key means the server was
-/// rebuilt, or someone is intercepting the connection.
+/// rebuilt, or someone is intercepting the connection. Giving exactly the
+/// keys already pinned replaces nothing.
 fn check_replace(
     name: &str,
-    pinned: usize,
+    info: &control_client::BastionInfo,
     fps: &[HostKeyFingerprint],
     replace: bool,
     cmd: &str,
 ) -> Result<()> {
-    if pinned == 0 || replace {
+    let given: std::collections::BTreeSet<&String> = fps.iter().map(|f| &f.sha256_b64).collect();
+    let same = info.keys.len() == info.pinned
+        && info.keys.iter().collect::<std::collections::BTreeSet<_>>() == given;
+    if info.pinned == 0 || replace || same {
         return Ok(());
     }
     let list: Vec<String> = fps

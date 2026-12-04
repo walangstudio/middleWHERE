@@ -24,6 +24,10 @@ pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Hard cap on a single frame's CBOR body. Bounds both the CLI's outbound
 /// encode and the daemon's inbound decode allocation.
+/// In an error, marks a change the service saved but could not put live: a
+/// rerun has nothing to redo.
+pub const SAVED_BUT: &str = "saved, but";
+
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------

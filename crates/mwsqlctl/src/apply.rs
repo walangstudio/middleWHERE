@@ -2,7 +2,9 @@
 //! it. Apply diffs the file against the live config and sends the same
 //! requests the edit commands do, so live apply, validation and the audit log
 //! come for free. It is not atomic but converges: after a failure, fix the
-//! cause and run it again.
+//! cause and run it again. A change the service saved but could not put live
+//! counts as applied and apply goes on; it ends with an error naming each
+//! one, since a rerun has nothing to redo: fix the cause, restart mwsqld.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -10,6 +12,7 @@ use std::io::IsTerminal;
 use anyhow::{anyhow, bail, Context, Result};
 
 use mw_core::config::Policy;
+use mw_core::control::SAVED_BUT;
 use mw_core::manifest::{self, Action, Manifest, SecretRef};
 use mw_core::mutate::BastionAuthInput;
 use mw_core::secret::{SecretBytes, SecretStr};
@@ -79,6 +82,23 @@ pub fn parse(text: &str) -> Result<Manifest> {
     })
 }
 
+/// Read a relative `{ file = ... }` against the file's own directory, not the
+/// shell's.
+pub fn resolve_files(m: &mut Manifest, dir: &std::path::Path) {
+    let refs = m
+        .bastions
+        .values_mut()
+        .flat_map(|b| [&mut b.password, &mut b.key, &mut b.passphrase])
+        .chain(m.credentials.values_mut().map(|c| &mut c.password));
+    for r in refs {
+        if let Some(SecretRef::File(p)) = r {
+            if p.is_relative() {
+                *p = dir.join(&*p);
+            }
+        }
+    }
+}
+
 /// Returns whether anything changed.
 pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<bool> {
     let current = backend.export()?;
@@ -135,18 +155,32 @@ pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<b
         }
     }
     let total = plan.changes.len();
+    let mut not_live = Vec::new();
     for (i, c) in plan.changes.into_iter().enumerate() {
-        run(backend, desired, c.action, &mut secrets).with_context(|| {
-            format!(
-                "{} failed; {i} of {total} changes applied. Fix it and run apply again",
-                c.summary
-            )
-        })?;
+        match run(backend, desired, c.action, &mut secrets) {
+            Ok(()) => {}
+            Err(e) if e.root_cause().to_string().contains(SAVED_BUT) => {
+                eprintln!("{}: {e:#}", c.summary);
+                not_live.push(c.summary);
+            }
+            Err(e) => {
+                return Err(e.context(format!(
+                    "{} failed; {i} of {total} changes applied. Fix it and run apply again",
+                    c.summary
+                )))
+            }
+        }
     }
     eprintln!(
         "applied {total} change{}",
         if total == 1 { "" } else { "s" }
     );
+    if !not_live.is_empty() {
+        bail!(
+            "saved, but the service could not put live: {}. Fix the cause above, then restart mwsqld (a rerun has nothing to redo)",
+            not_live.join("; ")
+        );
+    }
     check_served(backend, desired)?;
     Ok(true)
 }
@@ -220,7 +254,7 @@ fn run(backend: &Backend, desired: &Manifest, action: Action, secrets: &mut Secr
                 mw_core::mutate::paste_safe(&n, "<env>")
             );
             match out.note {
-                Some(note) => bail!("env {n}: {note}"),
+                Some(note) => bail!("{SAVED_BUT} not served yet ({note})"),
                 None => Ok(()),
             }
         }
@@ -290,6 +324,29 @@ fn secret_str(r: &SecretRef, what: &str) -> Result<SecretStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_secret_files_are_read_from_the_file_s_directory() {
+        let abs = std::env::temp_dir().join("c.pw");
+        let text = format!(
+            "[credentials.a]
+db_user = \"a\"
+password = {{ file = \"pw/a\" }}
+             [credentials.b]
+db_user = \"b\"
+password = {{ file = {abs:?} }}
+"
+        );
+        let mut m = parse(&text).unwrap();
+        let dir = std::path::Path::new("conf");
+        resolve_files(&mut m, dir);
+        let file = |n: &str| match &m.credentials[n].password {
+            Some(SecretRef::File(p)) => p.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(file("a"), dir.join("pw/a"));
+        assert_eq!(file("b"), abs);
+    }
 
     #[test]
     fn literal_password_in_the_file_is_a_parse_error() {

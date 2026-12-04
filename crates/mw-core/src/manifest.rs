@@ -413,15 +413,25 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
                     what.push(format!("ssh_user {} -> {}", c.ssh_user, d.ssh_user));
                     patch.ssh_user = Some(d.ssh_user.clone());
                 }
-                // A pin stored before 0.6 checked them may not parse.
-                let c_pins = parse_fingerprints(&c.fingerprints).map_err(|e| {
-                    anyhow::anyhow!(
-                        "bastion {name}: a configured host key does not parse ({e}); \
+                // A pin stored before 0.6 checked them may not parse; an
+                // unchanged list is left alone.
+                let same_text = c.fingerprints == d.fingerprints;
+                let c_pins = if same_text {
+                    Vec::new()
+                } else {
+                    parse_fingerprints(&c.fingerprints).map_err(|e| {
+                        anyhow::anyhow!(
+                            "bastion {name}: a configured host key does not parse ({e}); \
                          re-pin it with `mwsqlctl bastion pin {} --fingerprint <key> --replace`",
-                        crate::mutate::paste_safe(name, "<bastion>")
-                    )
-                })?;
-                let d_pins = parse_fingerprints(&d.fingerprints)?;
+                            crate::mutate::paste_safe(name, "<bastion>")
+                        )
+                    })?
+                };
+                let d_pins = if same_text {
+                    Vec::new()
+                } else {
+                    parse_fingerprints(&d.fingerprints)?
+                };
                 // A file may leave an unpinned (pre-0.6) bastion unpinned,
                 // but never unpins one.
                 let repin = !d_pins.is_empty() && !same_pins(&c_pins, &d_pins);
@@ -539,19 +549,12 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
             }
         }
     }
-    // A new env with no listen_port takes the next free port, so it goes
-    // last: it must not take a port another env in the file names.
-    let auto: std::collections::BTreeSet<&String> = desired
-        .envs
-        .iter()
-        .filter(|(n, e)| e.listen_port.is_none() && !current.envs.contains_key(*n))
-        .map(|(n, _)| n)
-        .collect();
-    let (later, now): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|c| {
-        matches!(&c.action,
-            Action::AddEnv(n) | Action::SetEnv(n, _) | Action::SetPolicy(n, _) if auto.contains(n))
+    let rank = env_order(current, desired)?;
+    changes.sort_by_key(|c| match &c.action {
+        Action::AddEnv(n) | Action::SetEnv(n, _) | Action::SetPolicy(n, _) => rank[n.as_str()],
+        _ => 0,
     });
-    p.changes = now.into_iter().chain(later).collect();
+    p.changes = changes;
     let mut unmanaged = |kind: &str, names: Vec<&String>| {
         for n in names {
             p.unmanaged.push(format!("{kind} {n}"));
@@ -582,6 +585,53 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
             .collect(),
     );
     Ok(p)
+}
+
+/// The order the file's envs change in, from 1: an env taking a listen port
+/// another env gives up goes after it. A new env with no listen_port takes
+/// the next free port, so it goes last, after every port the file names.
+fn env_order<'a>(current: &Manifest, desired: &'a Manifest) -> Result<BTreeMap<&'a str, usize>> {
+    let held = |n: &str| current.envs.get(n).and_then(|c| c.listen_port);
+    let mut waits: BTreeMap<&str, Option<&str>> = desired
+        .envs
+        .iter()
+        .map(|(n, e)| {
+            let takes = e.listen_port.filter(|p| Some(*p) != held(n));
+            let from = takes.and_then(|p| {
+                desired
+                    .envs
+                    .keys()
+                    .find(|o| *o != n && held(o) == Some(p))
+                    .map(String::as_str)
+            });
+            (n.as_str(), from)
+        })
+        .collect();
+    let mut rank = BTreeMap::new();
+    loop {
+        let ready: Vec<&str> = waits
+            .iter()
+            .filter(|(_, from)| from.is_none_or(|f| rank.contains_key(f)))
+            .map(|(n, _)| *n)
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for n in ready {
+            waits.remove(n);
+            let auto = desired.envs[n].listen_port.is_none() && !current.envs.contains_key(n);
+            let last = if auto { desired.envs.len() } else { 0 };
+            rank.insert(n, rank.len() + 1 + last);
+        }
+    }
+    if !waits.is_empty() {
+        let names: Vec<&str> = waits.into_keys().collect();
+        bail!(
+            "envs {} trade listen ports, which apply cannot do in one run: move one to an unused port, apply, then apply this file",
+            names.join(", ")
+        );
+    }
+    Ok(rank)
 }
 
 /// Backend port, pool size and the two timeouts, defaults filled in.
@@ -694,12 +744,22 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         if new {
             check_name("bastion", name)?;
         }
-        parse_fingerprints(&b.fingerprints).map_err(|e| anyhow::anyhow!("bastion {name}: {e}"))?;
+        // What a configured object already holds was accepted when it was
+        // set; only new or changed values meet today's rules.
+        let was = current.bastions.get(name);
+        if was.is_none_or(|c| c.fingerprints != b.fingerprints) {
+            parse_fingerprints(&b.fingerprints)
+                .map_err(|e| anyhow::anyhow!("bastion {name}: {e}"))?;
+        }
         if new && b.fingerprints.is_empty() {
             bail!("bastion {name}: list its host-key fingerprints (apply does not trust on first use)");
         }
-        check_not_blank(&format!("bastion {name}: host"), Some(&b.host))?;
-        check_not_blank(&format!("bastion {name}: ssh_user"), Some(&b.ssh_user))?;
+        if was.is_none_or(|c| c.host != b.host) {
+            check_not_blank(&format!("bastion {name}: host"), Some(&b.host))?;
+        }
+        if was.is_none_or(|c| c.ssh_user != b.ssh_user) {
+            check_not_blank(&format!("bastion {name}: ssh_user"), Some(&b.ssh_user))?;
+        }
         match (&b.password, &b.key) {
             (Some(_), Some(_)) => bail!("bastion {name}: give a password or a key, not both"),
             (Some(_), None) if b.passphrase.is_some() => {
@@ -719,7 +779,13 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         if c.password.is_none() && new {
             bail!("credential {name}: a new credential needs a password");
         }
-        check_not_blank(&format!("credential {name}: db_user"), Some(&c.db_user))?;
+        if current
+            .credentials
+            .get(name)
+            .is_none_or(|w| w.db_user != c.db_user)
+        {
+            check_not_blank(&format!("credential {name}: db_user"), Some(&c.db_user))?;
+        }
     }
     // Ports held by envs the file leaves alone are taken too.
     let mut ports: BTreeMap<u16, &str> = current
@@ -737,8 +803,13 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         if !current.envs.contains_key(name) {
             check_name("env", name)?;
         }
-        check_not_blank(&format!("env {name}: backend_host"), Some(&e.backend_host))?;
-        check_not_blank(&format!("env {name}: database"), e.database.as_deref())?;
+        let was = current.envs.get(name);
+        if was.is_none_or(|c| c.backend_host != e.backend_host) {
+            check_not_blank(&format!("env {name}: backend_host"), Some(&e.backend_host))?;
+        }
+        if was.is_none_or(|c| c.database != e.database) {
+            check_not_blank(&format!("env {name}: database"), e.database.as_deref())?;
+        }
         if e.max_pool == Some(0) {
             bail!("env {name}: max_pool must be at least 1");
         }
@@ -943,6 +1014,52 @@ mod tests {
         // Unpinning a pinned bastion is refused, not applied.
         want.bastions.get_mut("jump").unwrap().fingerprints.clear();
         assert_eq!(plan(&current, &want).unwrap().blocked.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_values_from_before_the_rules_plan_nothing() {
+        let mut current = export(&sample());
+        current.bastions.get_mut("jump").unwrap().fingerprints = vec!["ssh-ed25519:x".into()];
+        current.credentials.get_mut("app").unwrap().db_user = "app ".into();
+        let prod = current.envs.get_mut("prod").unwrap();
+        prod.database = Some(" main".into());
+        prod.backend_host = "db ".into();
+        let p = plan(&current, &current.clone()).unwrap();
+        assert!(p.changes.is_empty() && p.blocked.is_empty(), "{p:?}");
+        // A changed value meets the rules.
+        let mut want = current.clone();
+        want.envs.get_mut("prod").unwrap().database = Some("other ".into());
+        assert!(plan(&current, &want).is_err());
+    }
+
+    #[test]
+    fn a_port_given_up_is_taken_after_and_a_swap_is_refused() {
+        let current = export(&sample());
+        let mut want = current.clone();
+        // "a-new" sorts first but takes the port "prod" gives up.
+        let mut new = want.envs["prod"].clone();
+        new.listen_port = Some(6433);
+        want.envs.insert("a-new".into(), new);
+        want.envs.get_mut("prod").unwrap().listen_port = Some(6440);
+        let order: Vec<String> = plan(&current, &want)
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| c.summary)
+            .collect();
+        assert!(order[0].starts_with("~ env prod: listen_port"), "{order:?}");
+        assert_eq!(order[1], "+ env a-new");
+
+        let mut cfg = sample();
+        let mut other = cfg.envs["prod"].clone();
+        other.listen_port = 6434;
+        cfg.envs.insert("qa".into(), other);
+        let current = export(&cfg);
+        let mut want = current.clone();
+        want.envs.get_mut("prod").unwrap().listen_port = Some(6434);
+        want.envs.get_mut("qa").unwrap().listen_port = Some(6433);
+        let err = plan(&current, &want).unwrap_err().to_string();
+        assert!(err.contains("prod, qa trade listen ports"), "{err}");
     }
 
     #[test]

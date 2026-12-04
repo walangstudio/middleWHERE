@@ -43,6 +43,8 @@ pub struct BastionRow {
     pub ssh_user: String,
     pub auth_kind: &'static str,
     pub pinned_fingerprints: usize,
+    /// The pinned keys' SHA-256 hashes (base64).
+    pub pinned_keys: Vec<String>,
 }
 
 pub fn list(state_dir: &Path, ks: &KeystoreChoice) -> Result<Vec<BastionRow>> {
@@ -65,6 +67,11 @@ pub fn rows(cfg: &Config) -> Vec<BastionRow> {
                 BastionAuth::Key { .. } => "key",
             },
             pinned_fingerprints: b.pinned_host_keys.len(),
+            pinned_keys: b
+                .pinned_host_keys
+                .iter()
+                .map(|k| k.sha256_b64.clone())
+                .collect(),
         })
         .collect()
 }

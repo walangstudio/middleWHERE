@@ -610,6 +610,12 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn flagless_falls_back_to_legacy_user_deployment() {
+        // A machine with mwsqld installed has a system config, and then
+        // there is no fallback to test.
+        if default_state_dir().join(CONFIG_FILE_NAME).exists() {
+            eprintln!("skipping: the system state dir has a config");
+            return;
+        }
         let _g = env_lock();
         let tmp = TempDir::new().unwrap();
         let (key, prev) = set_user_dir_env(tmp.path());

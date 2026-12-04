@@ -23,8 +23,13 @@ Upgrade note: the admin control protocol is now v3. Run the same version of
   A literal password in the file is refused, and the error never repeats it.
   A write-allowing policy needs `--i-know-what-im-doing` and a changed host
   key `--replace-host-keys`. New envs get no printed token; `grant` them.
-  An env the service cannot serve (its port is taken, say) fails `apply`,
-  and a rerun keeps failing until it is served. `export -o` writes an
+  A relative `{ file = ... }` is read from the file's own directory. An env
+  that gives up its listen port moves before an env that takes it; two envs
+  trading ports are refused. A change the service saves but cannot put live
+  (a taken port, a bastion that refuses the login) does not stop the rest;
+  `apply` then fails naming it, and a rerun keeps failing while an env is
+  not served. Values configured before 0.6 that today's checks would refuse
+  pass as long as the file leaves them unchanged. `export -o` writes an
   owner-only file.
 - **Edits without re-adding:** `bastion set` (host, port, SSH user, and
   `--fingerprint` so a moved bastion is dialed with its new keys),
@@ -34,7 +39,8 @@ Upgrade note: the admin control protocol is now v3. Run the same version of
   service, and says so when the bastion then refuses the connection (a
   wrong password, say).
 - **`bastion pin` takes several `--fingerprint`s**, one per host-key
-  algorithm, as `bastion add` does.
+  algorithm, as `bastion add` does. Pinning exactly the keys already pinned
+  needs no `--replace`.
 - **`--token-file <path>`** on `grant`, `env add` and `env rotate-token`
   writes the new token to a file and keeps it out of the output. On unix the
   file is made owner-only, and anything but a regular file you own (a
@@ -68,6 +74,8 @@ Upgrade note: the admin control protocol is now v3. Run the same version of
   the socket instead of failing to connect.
 - MySQL statements no longer parse twice when no query timeout is set.
 - `status` connects to the service once instead of twice.
+- A failed live rebuild after a credential change now says to restart
+  mwsqld once the cause is fixed.
 
 ## [0.5.0] - 2026-12-04
 

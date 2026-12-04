@@ -170,6 +170,8 @@ pub struct BastionInfo {
     pub host: String,
     pub port: u16,
     pub pinned: usize,
+    /// The pinned keys' SHA-256 hashes (base64), when the row lists them.
+    pub keys: Vec<String>,
 }
 
 pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
@@ -178,6 +180,15 @@ pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
     let endpoint = f.next()?; // user@host:port
     let _auth = f.next()?;
     let pinned = f.next()?.strip_prefix("pinned=")?.parse().ok()?;
+    let keys = f
+        .next()
+        .and_then(|k| k.strip_prefix("keys="))
+        .map(|k| {
+            k.split(',')
+                .filter_map(|f| f.rsplit_once(':').map(|(_, h)| h.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
     let host_port = endpoint
         .rsplit_once('@')
         .map(|(_, hp)| hp)
@@ -191,6 +202,7 @@ pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
         host: host.to_string(),
         port,
         pinned,
+        keys,
     })
 }
 
@@ -794,8 +806,12 @@ mod tests {
                 host: "db.example.com".into(),
                 port: 2222,
                 pinned: 2,
+                keys: vec![],
             }
         );
+        let info =
+            parse_bastion_row("b	h:22	key	pinned=2	keys=ssh-ed25519:AAA,ssh-rsa:QQQ").unwrap();
+        assert_eq!(info.keys, ["AAA", "QQQ"]);
         // No user@ prefix still yields the host.
         let info = parse_bastion_row("b\thost:22\tpassword\tpinned=0").unwrap();
         assert_eq!(info.host, "host");
