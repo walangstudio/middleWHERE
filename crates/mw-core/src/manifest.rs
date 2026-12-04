@@ -417,7 +417,8 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
                 let c_pins = parse_fingerprints(&c.fingerprints).map_err(|e| {
                     anyhow::anyhow!(
                         "bastion {name}: a configured host key does not parse ({e}); \
-                         re-pin it with `mwsqlctl bastion pin {name} --replace`"
+                         re-pin it with `mwsqlctl bastion pin {} --fingerprint <key> --replace`",
+                        crate::mutate::paste_safe(name, "<bastion>")
                     )
                 })?;
                 let d_pins = parse_fingerprints(&d.fingerprints)?;
@@ -942,6 +943,17 @@ mod tests {
         // Unpinning a pinned bastion is refused, not applied.
         want.bastions.get_mut("jump").unwrap().fingerprints.clear();
         assert_eq!(plan(&current, &want).unwrap().blocked.len(), 1);
+    }
+
+    #[test]
+    fn an_unparsable_configured_pin_names_the_bastion() {
+        let mut current = export(&sample());
+        current.bastions.get_mut("jump").unwrap().fingerprints = vec!["ssh-ed25519:x".into()];
+        let err = plan(&current, &export(&sample())).unwrap_err().to_string();
+        assert!(
+            err.contains("bastion jump") && err.contains("--fingerprint"),
+            "{err}"
+        );
     }
 
     #[test]

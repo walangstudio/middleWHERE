@@ -59,6 +59,9 @@ pub fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
                     ErrorKind::InvalidInput,
                     "it is a symlink; give the real path",
                 )
+            } else if e.raw_os_error() == Some(libc::ENXIO) {
+                // A FIFO with no reader.
+                Error::new(ErrorKind::InvalidInput, "it is not a regular file")
             } else {
                 e
             }
