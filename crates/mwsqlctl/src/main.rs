@@ -252,7 +252,7 @@ enum BastionCmd {
         #[arg(long = "fingerprint")]
         fingerprints: Vec<String>,
         /// Replace keys that are already pinned (see `bastion pin --replace`).
-        #[arg(long)]
+        #[arg(long, requires = "fingerprints")]
         replace: bool,
     },
     /// Replace a bastion's password, or switch it to a key with --key-file.
@@ -1118,20 +1118,27 @@ fn check_replace(
     if pinned == 0 || replace {
         return Ok(());
     }
-    let flags: String = fps
-        .iter()
-        .map(|f| format!(" --fingerprint SHA256:{}", f.sha256_b64))
-        .collect();
     let list: Vec<String> = fps
         .iter()
         .map(|f| format!("SHA256:{}", f.sha256_b64))
         .collect();
-    bail!(
+    let warning = format!(
         "bastion {name:?} already has a pinned host key. A changed key means the server \
          was rebuilt, or someone is intercepting the connection. Confirm {} with the \
-         server's owner, then pin exactly that (not whatever answers next time):\n  \
-         mwsqlctl bastion {cmd} {}{flags} --replace",
-        list.join(", "),
+         server's owner, then pin exactly that (not whatever answers next time)",
+        list.join(", ")
+    );
+    // `set` may also move the bastion: a hint with only the keys would pin
+    // them against the old address, so it points back at the full command.
+    if cmd == "set" {
+        bail!("{warning}: run the same `bastion set` again with --replace");
+    }
+    let flags: String = fps
+        .iter()
+        .map(|f| format!(" --fingerprint SHA256:{}", f.sha256_b64))
+        .collect();
+    bail!(
+        "{warning}:\n  mwsqlctl bastion pin {}{flags} --replace",
         mw_core::mutate::paste_safe(name, "<bastion>"),
     )
 }

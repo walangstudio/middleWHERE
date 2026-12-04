@@ -247,8 +247,10 @@ where
     }
     // Any other dial failure (a wrong password, a dead port) is reported
     // after the rebuild, so `rotate` with a bad secret does not pass quietly.
+    // Dialed whenever an env uses it, served or not: serving one tolerates a
+    // failed login, so it would not say.
     let mut unreachable = None;
-    if let (false, Some(b)) = (live.is_empty(), cfg.bastions.get(&bastion)) {
+    if let (false, Some(b)) = (affected.is_empty(), cfg.bastions.get(&bastion)) {
         if let Err(e) = daemon
             .bastions
             .get_or_open(&bastion, b, daemon.allow_tofu)
@@ -263,6 +265,17 @@ where
                 }
             })
         {
+            if live.is_empty() {
+                return fail_msg(
+                    peer,
+                    action,
+                    &bastion,
+                    &format!(
+                        "bastion {bastion} change saved, but it presents a host key that is \
+                         not pinned ({e:#}). Its envs stay down: verify the real key, then pin it."
+                    ),
+                );
+            }
             let mut stopped = Vec::new();
             for env_name in &live {
                 daemon.apply_rm_env(env_name).await;

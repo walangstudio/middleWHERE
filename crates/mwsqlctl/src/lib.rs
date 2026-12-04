@@ -39,17 +39,38 @@ pub enum TokenSink {
 }
 
 /// Open `path` for writing, readable by its owner only on unix (a file that
-/// already exists is narrowed too; a symlink is refused). On Windows it takes
-/// its directory's ACL. Not truncated: the caller empties it right before
-/// writing, so a failure before then keeps the old contents.
+/// already exists is narrowed too). Refused: a symlink, and anything but a
+/// regular file this user owns, since another owner could still read it. On
+/// Windows it takes its directory's ACL. Not truncated: the caller empties it
+/// right before writing, so a failure before then keeps the old contents.
 pub fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let f = o.open(path)?;
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // O_NONBLOCK: a FIFO planted at the path must not hang the open.
+        o.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let f = o.open(path).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "it is a symlink; give the real path",
+                )
+            } else {
+                e
+            }
+        })?;
+        let md = f.metadata()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if !md.file_type().is_file() || md.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "it exists and is not a regular file you own; remove it or pick another path",
+            ));
+        }
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(f)
     }
@@ -139,14 +160,7 @@ pub fn print_token_block(
     match sink {
         TokenSink::Stdout => println!("{token}"),
         TokenSink::File(p, f) => {
-            write_private(
-                &f,
-                &format!(
-                    "{token}
-"
-                ),
-            )
-            .map_err(|e| {
+            write_private(&f, &format!("{token}\n")).map_err(|e| {
                 anyhow::anyhow!(
                     "write the token to {}: {e}. It is lost: run `mwsqlctl grant {cmd_env}` again",
                     p.display()
@@ -264,6 +278,10 @@ mod tests {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&p, &link).unwrap();
             assert!(open_private(&link).is_err(), "a symlink is refused");
+            let fifo = dir.path().join("fifo");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(open_private(&fifo).is_err(), "a FIFO is refused");
         }
     }
 

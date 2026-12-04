@@ -413,7 +413,13 @@ pub fn plan(current: &Manifest, desired: &Manifest) -> Result<Plan> {
                     what.push(format!("ssh_user {} -> {}", c.ssh_user, d.ssh_user));
                     patch.ssh_user = Some(d.ssh_user.clone());
                 }
-                let c_pins = parse_fingerprints(&c.fingerprints)?;
+                // A pin stored before 0.6 checked them may not parse.
+                let c_pins = parse_fingerprints(&c.fingerprints).map_err(|e| {
+                    anyhow::anyhow!(
+                        "bastion {name}: a configured host key does not parse ({e}); \
+                         re-pin it with `mwsqlctl bastion pin {name} --replace`"
+                    )
+                })?;
                 let d_pins = parse_fingerprints(&d.fingerprints)?;
                 // A file may leave an unpinned (pre-0.6) bastion unpinned,
                 // but never unpins one.
@@ -721,6 +727,11 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         .filter(|(n, _)| !desired.envs.contains_key(*n))
         .filter_map(|(n, e)| Some((e.listen_port?, n.as_str())))
         .collect();
+    // An existing env with no listen_port in the file keeps the one it has.
+    let port_of = |name: &str, e: &EnvSpec| {
+        e.listen_port
+            .or_else(|| current.envs.get(name).and_then(|c| c.listen_port))
+    };
     for (name, e) in &desired.envs {
         if !current.envs.contains_key(name) {
             check_name("env", name)?;
@@ -746,7 +757,7 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         if e.engine == EngineKind::MsSql {
             bail!("env {name}: engine mssql is not supported");
         }
-        if let Some(p) = e.listen_port {
+        if let Some(p) = port_of(name, e) {
             if let Some(other) = ports.insert(p, name) {
                 bail!("envs {other} and {name} both use listen_port {p}");
             }
@@ -1021,6 +1032,16 @@ mod tests {
         let mut want = export(&sample());
         want.envs.get_mut("prod").unwrap().listen_port = Some(6433);
         current.envs.get_mut("prod").unwrap().listen_port = Some(7000);
+        let err = plan(&current, &want).unwrap_err().to_string();
+        assert!(err.contains("6433"), "{err}");
+
+        // An env the file lists without a port keeps its own, so it is taken.
+        let current = export(&sample());
+        let mut want = current.clone();
+        want.envs.get_mut("prod").unwrap().listen_port = None;
+        let mut new = want.envs["prod"].clone();
+        new.listen_port = Some(6433);
+        want.envs.insert("new".into(), new);
         let err = plan(&current, &want).unwrap_err().to_string();
         assert!(err.contains("6433"), "{err}");
     }

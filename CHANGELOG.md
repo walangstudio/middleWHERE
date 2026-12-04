@@ -37,8 +37,9 @@ Upgrade note: the admin control protocol is now v3. Run the same version of
   algorithm, as `bastion add` does.
 - **`--token-file <path>`** on `grant`, `env add` and `env rotate-token`
   writes the new token to a file and keeps it out of the output. On unix the
-  file is owner-only, an existing one included, and a symlink is refused. A
-  grant that fails leaves the file as it was.
+  file is made owner-only, and anything but a regular file you own (a
+  symlink, another user's file, a FIFO) is refused. A grant that fails
+  leaves the file as it was.
 
 ### Changed
 
