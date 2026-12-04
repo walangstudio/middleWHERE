@@ -407,10 +407,11 @@ async fn reconnects_after_the_bastion_drops() {
 /// shared session is kept and the bastion is not redialed.
 #[tokio::test]
 async fn refused_channel_does_not_redial_the_bastion() {
-    let closed_port = {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Bound but not listening: connects are refused, and a parallel test's
+    // echo server cannot be handed the same port.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
     let sshd = sshd_with_key(TEST_HOST_KEY).await;
     let bastion = build_bastion(sshd, vec![fingerprint_of(TEST_HOST_KEY)]).await;
     let slot = BastionRegistry::new()
