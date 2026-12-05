@@ -2,6 +2,8 @@ pub mod audit;
 pub mod config;
 pub mod control;
 pub mod keyring;
+pub mod listing;
+pub mod manifest;
 pub mod mutate;
 pub mod policy;
 pub mod seal;

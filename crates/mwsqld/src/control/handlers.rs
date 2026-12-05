@@ -15,13 +15,15 @@ use anyhow::Result;
 use tracing::warn;
 
 use mw_core::audit::Decision;
-use mw_core::config::{Config, EngineKind};
+use mw_core::config::Config;
 use mw_core::control::{
-    BastionInputDto, CredInputDto, EnvInputDto, ProbeResultDto, Request, Response,
+    BastionInputDto, CredInputDto, EnvInputDto, ProbeResultDto, Request, Response, SAVED_BUT,
 };
+use mw_core::listing::{bastion_row, cred_row, engine_label, env_row};
 use mw_core::mutate::{
     add_bastion, add_cred, add_env, grant_env, merge_import, rm_bastion, rm_cred, rm_env,
-    rotate_cred, set_env, set_fingerprint, set_policy, BastionAddArgs, EnvAddArgs, PolicyTarget,
+    rotate_bastion, rotate_cred, set_bastion, set_cred_user, set_env, set_fingerprints, set_policy,
+    BastionAddArgs, EnvAddArgs, PolicyTarget,
 };
 use mw_core::state::{load_config, with_config};
 
@@ -52,10 +54,30 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
             }
             resp
         }
-        Request::SetFingerprint {
+        Request::SetFingerprints {
             bastion,
-            fingerprint,
-        } => set_fingerprint_req(daemon, peer, bastion, fingerprint).await,
+            fingerprints,
+        } => {
+            let name = bastion.clone();
+            bastion_change(daemon, peer, "set_fingerprints", bastion, move |cfg| {
+                set_fingerprints(cfg, &name, fingerprints)
+            })
+            .await
+        }
+        Request::SetBastion { name, patch } => {
+            let target = name.clone();
+            bastion_change(daemon, peer, "set_bastion", name, move |cfg| {
+                set_bastion(cfg, &target, patch)
+            })
+            .await
+        }
+        Request::RotateBastion { name, auth } => {
+            let target = name.clone();
+            bastion_change(daemon, peer, "rotate_bastion", name, move |cfg| {
+                rotate_bastion(cfg, &target, auth)
+            })
+            .await
+        }
 
         // ---- credential mutations ----
         Request::AddCred(dto) => {
@@ -71,7 +93,18 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
             .await
         }
         Request::RotateCred { name, password } => {
-            rotate_cred_req(daemon, peer, name, password).await
+            let target = name.clone();
+            cred_change(daemon, peer, "rotate_cred", name, move |cfg| {
+                rotate_cred(cfg, &target, password)
+            })
+            .await
+        }
+        Request::SetCredUser { name, backend_user } => {
+            let target = name.clone();
+            cred_change(daemon, peer, "set_cred_user", name, move |cfg| {
+                set_cred_user(cfg, &target, &backend_user)
+            })
+            .await
         }
         Request::RmCred { name } => {
             simple_mutation(daemon, peer, "rm_cred", &name.clone(), move |cfg| {
@@ -93,6 +126,7 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
         Request::Import(cfg) => import_req(daemon, peer, *cfg).await,
 
         // ---- reads ----
+        Request::Export => export(daemon, peer),
         Request::ListBastions => list_bastions(daemon, peer),
         Request::ListCreds => list_creds(daemon, peer),
         Request::ListEnvs => list_envs(daemon, peer),
@@ -160,10 +194,10 @@ async fn add_bastion_req(
     }
 }
 
-/// Pin (or correct) a bastion's host-key fingerprint and make it bite without
-/// a restart: forget the cached SSH session, then rebuild every env that
-/// references the bastion so its next tunnel re-runs the host-key check against
-/// the new pin. Without the evict+rebuild a TOFU-accepted (possibly MITM'd)
+/// Change how a bastion is reached (its pins, address, user or secret) and
+/// make it bite without a restart: forget the cached SSH session, then rebuild
+/// every env that references the bastion so its next tunnel re-runs the
+/// host-key check against the current pins. Without the evict+rebuild a TOFU-accepted (possibly MITM'd)
 /// session would keep serving until the daemon restarted, which is exactly what
 /// pinning exists to stop.
 ///
@@ -177,25 +211,24 @@ async fn add_bastion_req(
 /// that old runtime is the tunnel the operator just declared untrusted. Serving
 /// new connections through it would invert the whole point of re-pinning, so
 /// the env is taken offline instead and the operator is told so plainly.
-async fn set_fingerprint_req(
+async fn bastion_change<F>(
     daemon: &Arc<Daemon>,
     peer: &PeerIdentity,
+    action: &str,
     bastion: String,
-    fingerprint: mw_core::config::HostKeyFingerprint,
-) -> Response {
+    transform: F,
+) -> Response
+where
+    F: FnOnce(&mut Config) -> Result<()> + Send,
+{
     let _guard = daemon.config_write.lock().await;
-    {
-        let bastion_for_tx = bastion.clone();
-        if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
-            set_fingerprint(cfg, &bastion_for_tx, fingerprint)
-        }) {
-            return fail(peer, "set_fingerprint", &bastion, e);
-        }
+    if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, transform) {
+        return fail(peer, action, &bastion, e);
     }
     daemon.bastions.evict(&bastion).await;
     let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
         Ok(c) => c,
-        Err(e) => return fail(peer, "set_fingerprint", &bastion, e),
+        Err(e) => return fail(peer, action, &bastion, e),
     };
     let affected: Vec<String> = cfg
         .envs
@@ -212,7 +245,12 @@ async fn set_fingerprint_req(
             live.push(env_name.clone());
         }
     }
-    if let (false, Some(b)) = (live.is_empty(), cfg.bastions.get(&bastion)) {
+    // Any other dial failure (a wrong password, a dead port) is reported
+    // after the rebuild, so `rotate` with a bad secret does not pass quietly.
+    // Dialed whenever an env uses it, served or not: serving one tolerates a
+    // failed login, so it would not say.
+    let mut unreachable = None;
+    if let (false, Some(b)) = (affected.is_empty(), cfg.bastions.get(&bastion)) {
         if let Err(e) = daemon
             .bastions
             .get_or_open(&bastion, b, daemon.allow_tofu)
@@ -222,21 +260,34 @@ async fn set_fingerprint_req(
                 if mw_net::ssh::is_host_key_rejection(&e) {
                     Err(e)
                 } else {
+                    unreachable = Some(format!("{e:#}"));
                     Ok(())
                 }
             })
         {
+            if live.is_empty() {
+                return fail_msg(
+                    peer,
+                    action,
+                    &bastion,
+                    &format!(
+                        "bastion {bastion} change {SAVED_BUT} it presents a host key that is \
+                         not pinned ({e:#}). Its envs stay down: verify the real key, then pin it."
+                    ),
+                );
+            }
             let mut stopped = Vec::new();
             for env_name in &live {
                 daemon.apply_rm_env(env_name).await;
                 stopped.push(format!("{env_name}: {e:#}"));
             }
-            return stopped_after_failed_repin(peer, &bastion, &stopped);
+            return stopped_after_failed_repin(peer, action, &bastion, &stopped);
         }
     }
     // Rebuild every affected env even if one fails: bailing early would leave
     // the rest still pinned to the old key with nothing to retry them.
     let mut stopped = Vec::new();
+    let mut down = Vec::new();
     for env_name in &affected {
         let Some(env) = cfg.envs.get(env_name) else {
             continue;
@@ -244,7 +295,7 @@ async fn set_fingerprint_req(
         // An env not served (say, stopped by an earlier bad pin) may come up
         // now that the pin is right.
         if !daemon.has_env(env_name).await {
-            try_serve(daemon, &cfg, env, env_name).await;
+            try_serve(daemon, &cfg, env, env_name, &mut down).await;
             continue;
         }
         if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
@@ -253,66 +304,84 @@ async fn set_fingerprint_req(
         }
     }
     if !stopped.is_empty() {
-        return stopped_after_failed_repin(peer, &bastion, &stopped);
+        return stopped_after_failed_repin(peer, action, &bastion, &stopped);
     }
-    admin_event(peer, "set_fingerprint", &bastion, Decision::Allow, None).emit();
-    Response::Ok
+    if let Some(e) = unreachable {
+        down.insert(
+            0,
+            format!("bastion {bastion} did not take the connection ({e}); its envs retry it"),
+        );
+    }
+    saved_unless_down(peer, action, &bastion, &down)
 }
 
 /// Bring up an env the daemon is not serving (its start failed), after a
-/// change that may have fixed it. Best effort: one that still fails (or an
-/// engine the daemon does not serve) stays down, with the reason logged.
+/// change that may have fixed it. One that still fails (or an engine the
+/// daemon does not serve) stays down; its reason is added to `down`.
 async fn try_serve(
     daemon: &Arc<Daemon>,
     cfg: &mw_core::config::Config,
     env: &mw_core::config::Env,
     name: &str,
+    down: &mut Vec<String>,
 ) {
     if let Err(e) = daemon.apply_add_env(cfg, env, name).await {
         warn!(env = name, err = %format!("{e:#}"), "env still not served");
+        down.push(format!(
+            "env {name} is not served (restart mwsqld once fixed): {e:#}"
+        ));
     }
 }
 
-async fn rotate_cred_req(
+/// Ok, unless an env [`try_serve`] tried is still down: the change is saved
+/// either way, but the operator must hear that the env is not serving.
+fn saved_unless_down(peer: &PeerIdentity, action: &str, target: &str, down: &[String]) -> Response {
+    if down.is_empty() {
+        admin_event(peer, action, target, Decision::Allow, None).emit();
+        return Response::Ok;
+    }
+    fail_msg(
+        peer,
+        action,
+        target,
+        &format!("{SAVED_BUT} not working yet: {}", down.join("; ")),
+    )
+}
+
+/// Change a credential (its password or backend user). The change only
+/// reaches live sessions once each env that uses it rebuilds its backend pool,
+/// so every affected env is rebuilt.
+async fn cred_change<F>(
     daemon: &Arc<Daemon>,
     peer: &PeerIdentity,
+    action: &str,
     name: String,
-    password: mw_core::secret::SecretStr,
-) -> Response {
+    transform: F,
+) -> Response
+where
+    F: FnOnce(&mut Config) -> Result<()> + Send,
+{
     let _guard = daemon.config_write.lock().await;
-    {
-        let name_for_tx = name.clone();
-        if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
-            rotate_cred(cfg, &name_for_tx, password)
-        }) {
-            return fail(peer, "rotate_cred", &name, e);
-        }
+    if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, transform) {
+        return fail(peer, action, &name, e);
     }
-    // The new password only reaches live sessions once each env that uses this
-    // credential rebuilds its backend pool. Reload the sealed config and rebuild
-    // every affected env.
     let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
         Ok(c) => c,
-        Err(e) => return fail(peer, "rotate_cred", &name, e),
+        Err(e) => return fail(peer, action, &name, e),
     };
-    let affected: Vec<String> = cfg
-        .envs
-        .iter()
-        .filter(|(_, e)| e.credential == name)
-        .map(|(n, _)| n.clone())
-        .collect();
-    for env_name in &affected {
-        let Some(env) = cfg.envs.get(env_name) else {
-            continue;
-        };
+    // Every env is tried: stopping at the first failure would leave the rest
+    // on the old credential with nothing to retry them.
+    let mut down = Vec::new();
+    for (env_name, env) in cfg.envs.iter().filter(|(_, e)| e.credential == name) {
         if !daemon.has_env(env_name).await {
-            try_serve(daemon, &cfg, env, env_name).await;
+            try_serve(daemon, &cfg, env, env_name, &mut down).await;
         } else if let Err(e) = daemon.apply_rebuild_backend(&cfg, env, env_name).await {
-            return persisted_but_apply_failed(peer, "rotate_cred", &name, env_name, e);
+            down.push(format!(
+                "{env_name} still uses the old credential (restart mwsqld once fixed): {e:#}"
+            ));
         }
     }
-    admin_event(peer, "rotate_cred", &name, Decision::Allow, None).emit();
-    Response::Ok
+    saved_unless_down(peer, action, &name, &down)
 }
 
 async fn add_env_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, dto: EnvInputDto) -> Response {
@@ -430,7 +499,7 @@ async fn set_env_req(
             peer,
             "set_env",
             &name,
-            &format!("saved, but {what} (restart mwsqld once fixed): {e:#}"),
+            &format!("{SAVED_BUT} {what} (restart mwsqld once fixed): {e:#}"),
         );
     }
     admin_event(peer, "set_env", &name, Decision::Allow, None).emit();
@@ -493,10 +562,10 @@ async fn set_policy_req(
     target: PolicyTarget,
     confirm_unsafe: bool,
 ) -> Response {
-    // Enforce the read-write confirmation daemon-side, mirroring the old CLI
-    // gate: a client that omits confirm_unsafe cannot flip an env to read-write.
-    if target == PolicyTarget::ReadWrite && !confirm_unsafe {
-        let reason = "switching an env to read-write requires explicit confirmation".to_string();
+    // Enforce the write confirmation daemon-side, mirroring the CLI gate: a
+    // client that omits confirm_unsafe cannot let an env write.
+    if target.allows_writes() && !confirm_unsafe {
+        let reason = "a policy that allows writes requires explicit confirmation".to_string();
         admin_event(
             peer,
             "set_policy",
@@ -579,25 +648,11 @@ fn list_bastions(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
         Ok(c) => c,
         Err(e) => return fail(peer, "list_bastions", "", e),
     };
-    // Secret-free: name, ssh endpoint, auth kind, count of pinned fingerprints.
+    // Secret-free: name, ssh endpoint, auth kind, pinned fingerprints.
     let rows = cfg
         .bastions
         .iter()
-        .map(|(name, b)| {
-            let auth = match &b.auth {
-                mw_core::config::BastionAuth::Password { .. } => "password",
-                mw_core::config::BastionAuth::Key { .. } => "key",
-            };
-            format!(
-                "{}\t{}@{}:{}\t{}\tpinned={}",
-                name,
-                b.ssh_user,
-                b.host,
-                b.port,
-                auth,
-                b.pinned_host_keys.len()
-            )
-        })
+        .map(|(n, b)| bastion_row(n, b))
         .collect();
     admin_event(peer, "list_bastions", "", Decision::Allow, None).emit();
     Response::Rows(rows)
@@ -612,7 +667,7 @@ fn list_creds(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
     let rows = cfg
         .credentials
         .iter()
-        .map(|(name, c)| format!("{}\t{}", name, c.backend_user))
+        .map(|(n, c)| cred_row(n, c))
         .collect();
     admin_event(peer, "list_creds", "", Decision::Allow, None).emit();
     Response::Rows(rows)
@@ -623,25 +678,18 @@ fn list_envs(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
         Ok(c) => c,
         Err(e) => return fail(peer, "list_envs", "", e),
     };
-    let rows = cfg
-        .envs
-        .iter()
-        .map(|(name, e)| {
-            format!(
-                "{}\t{}:{}\t{}\t{}\tbastion={}\tcred={}\tport={}",
-                name,
-                e.backend_host,
-                e.backend_port,
-                engine_label(e.engine),
-                policy_label(&e.policy),
-                e.bastion.as_deref().unwrap_or("-"),
-                e.credential,
-                e.listen_port
-            )
-        })
-        .collect();
+    let rows = cfg.envs.iter().map(|(n, e)| env_row(n, e)).collect();
     admin_event(peer, "list_envs", "", Decision::Allow, None).emit();
     Response::Rows(rows)
+}
+
+fn export(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
+    let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
+        Ok(c) => c,
+        Err(e) => return fail(peer, "export", "", e),
+    };
+    admin_event(peer, "export", "", Decision::Allow, None).emit();
+    Response::Manifest(Box::new(mw_core::manifest::export(&cfg)))
 }
 
 async fn status(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
@@ -690,22 +738,6 @@ async fn status(daemon: &Arc<Daemon>, peer: &PeerIdentity) -> Response {
     }
     admin_event(peer, "status", "", Decision::Allow, None).emit();
     Response::Rows(rows)
-}
-
-fn engine_label(e: EngineKind) -> &'static str {
-    match e {
-        EngineKind::MySql => "mysql",
-        EngineKind::Postgres => "postgres",
-        EngineKind::MsSql => "mssql",
-    }
-}
-
-fn policy_label(p: &mw_core::config::Policy) -> &'static str {
-    match p {
-        mw_core::config::Policy::ReadOnly => "read-only",
-        mw_core::config::Policy::ReadWrite => "read-write",
-        mw_core::config::Policy::Custom { .. } => "custom",
-    }
 }
 
 /// Tail the daemon's own audit JSONL. The CLI cannot read the (root-owned) audit
@@ -827,7 +859,7 @@ fn token_but_not_live(
     // operator that the env isn't serving yet (vs a clean success, note=None).
     let mut dto: mw_core::control::NewEnvOutputDto = out.into();
     dto.note = Some(format!(
-        "{NOT_YET_LIVE} — restart the service to bind this env"
+        "{NOT_YET_LIVE}; restart the service to bind this env"
     ));
     Response::Token(dto)
 }
@@ -839,23 +871,21 @@ fn token_but_not_live(
 /// through the tunnel whose host key was just rejected. Says that outright -
 /// "could not be applied" would read as a warning when the gateway has actually
 /// taken an env offline, and the operator needs to know which ones and why.
-fn stopped_after_failed_repin(peer: &PeerIdentity, bastion: &str, stopped: &[String]) -> Response {
+fn stopped_after_failed_repin(
+    peer: &PeerIdentity,
+    action: &str,
+    bastion: &str,
+    stopped: &[String],
+) -> Response {
     let msg = format!(
-        "new fingerprint saved for bastion {bastion}, but {} env(s) could not \
-         reconnect under it and were STOPPED rather than left on the old, \
-         now-untrusted tunnel: {}. Verify the bastion's real host key, then \
-         re-add or restart to bring them back.",
+        "bastion {bastion} change {SAVED_BUT} {} env(s) could not reconnect \
+         under it and were STOPPED rather than left on the old, now-untrusted \
+         tunnel: {}. Verify the bastion's real host key, then re-add or \
+         restart to bring them back.",
         stopped.len(),
         stopped.join("; ")
     );
-    admin_event(
-        peer,
-        "set_fingerprint",
-        bastion,
-        Decision::Error,
-        Some(msg.clone()),
-    )
-    .emit();
+    admin_event(peer, action, bastion, Decision::Error, Some(msg.clone())).emit();
     warn!("{msg}");
     Response::Error(msg)
 }
@@ -878,6 +908,7 @@ fn persisted_but_apply_failed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mw_core::config::EngineKind;
     use mw_core::config::{ClientAuth, HostKeyFingerprint, Policy};
     use mw_core::control::PROTOCOL_VERSION;
     use mw_core::mutate::BastionAuthInput;
@@ -1264,6 +1295,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_holds_no_secret() {
+        let (daemon, _tmp) = empty_daemon().await;
+        let mut b = bastion_dto("b");
+        b.auth = BastionAuthInput::Password(SecretStr::new("ssh-secret"));
+        dispatch(&daemon, &peer(), Request::AddBastion(b)).await;
+        let mut c = cred_dto("c");
+        c.password = SecretStr::new("db-secret");
+        dispatch(&daemon, &peer(), Request::AddCred(c)).await;
+        let m = match dispatch(&daemon, &peer(), Request::Export).await {
+            Response::Manifest(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let text = format!("{m:?}");
+        assert!(m.bastions.contains_key("b") && m.credentials.contains_key("c"));
+        for secret in ["ssh-secret", "db-secret"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bastion_and_credential_edits_persist() {
+        let (daemon, _tmp) = empty_daemon().await;
+        dispatch(&daemon, &peer(), Request::AddBastion(bastion_dto("b"))).await;
+        dispatch(&daemon, &peer(), Request::AddCred(cred_dto("c"))).await;
+        for req in [
+            Request::SetBastion {
+                name: "b".into(),
+                patch: mw_core::mutate::BastionPatch {
+                    host: Some("h2".into()),
+                    port: Some(2222),
+                    ..Default::default()
+                },
+            },
+            Request::RotateBastion {
+                name: "b".into(),
+                auth: BastionAuthInput::Password(SecretStr::new("pw2")),
+            },
+            Request::SetCredUser {
+                name: "c".into(),
+                backend_user: "u2".into(),
+            },
+        ] {
+            let resp = dispatch(&daemon, &peer(), req).await;
+            assert!(matches!(resp, Response::Ok), "{resp:?}");
+        }
+        let cfg = load_config(&daemon.state_dir, &daemon.ks).unwrap();
+        let b = &cfg.bastions["b"];
+        assert_eq!(
+            (b.host.as_str(), b.port, b.ssh_user.as_str()),
+            ("h2", 2222, "u")
+        );
+        match &b.auth {
+            mw_core::config::BastionAuth::Password { password } => {
+                assert_eq!(password.expose(), "pw2")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(cfg.credentials["c"].backend_user, "u2");
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::SetCredUser {
+                name: "nope".into(),
+                backend_user: "u".into(),
+            },
+        )
+        .await;
+        assert!(matches!(resp, Response::Error(_)), "{resp:?}");
+    }
+
+    #[tokio::test]
     async fn set_fingerprint_persists_new_pin_for_unreferenced_bastion() {
         let (daemon, _tmp) = empty_daemon().await;
         let resp = dispatch(&daemon, &peer(), Request::AddBastion(bastion_dto("b"))).await;
@@ -1275,12 +1377,12 @@ mod tests {
         let resp = dispatch(
             &daemon,
             &peer(),
-            Request::SetFingerprint {
+            Request::SetFingerprints {
                 bastion: "b".into(),
-                fingerprint: HostKeyFingerprint {
+                fingerprints: vec![HostKeyFingerprint {
                     algo: "ssh-ed25519".into(),
                     sha256_b64: "AAAA".into(),
-                },
+                }],
             },
         )
         .await;
@@ -1298,7 +1400,7 @@ mod tests {
     /// that are not implemented. Re-pinning its bastion has nothing to rebuild
     /// for it, and must not report a healthy re-pin as a failure that sends the
     /// operator off to restart a working daemon. Drop the `has_env` guard in
-    /// `set_fingerprint_req` and this fails with "no such env".
+    /// `bastion_change` and this fails with "no such env".
     #[tokio::test]
     async fn set_fingerprint_ignores_an_env_that_was_never_brought_up() {
         let (daemon, _tmp) = empty_daemon().await;
@@ -1318,12 +1420,12 @@ mod tests {
         let resp = dispatch(
             &daemon,
             &peer(),
-            Request::SetFingerprint {
+            Request::SetFingerprints {
                 bastion: "b".into(),
-                fingerprint: HostKeyFingerprint {
+                fingerprints: vec![HostKeyFingerprint {
                     algo: "ssh-ed25519".into(),
                     sha256_b64: "BBBB".into(),
-                },
+                }],
             },
         )
         .await;
@@ -1408,7 +1510,7 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
 
     /// The security-critical path: a re-pin whose reconnect FAILS must take the
     /// env offline, never leave it serving through the tunnel the operator just
-    /// declared untrusted. Revert the `apply_rm_env` in `set_fingerprint_req`
+    /// declared untrusted. Revert the `apply_rm_env` in `bastion_change`
     /// and this fails with the env still live.
     #[tokio::test]
     async fn failed_repin_stops_the_env_instead_of_serving_the_old_tunnel() {
@@ -1463,12 +1565,12 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
         let resp = dispatch(
             &daemon,
             &peer(),
-            Request::SetFingerprint {
+            Request::SetFingerprints {
                 bastion: "b".into(),
-                fingerprint: HostKeyFingerprint {
+                fingerprints: vec![HostKeyFingerprint {
                     algo: "ssh-ed25519".into(),
                     sha256_b64: "definitely-not-the-real-key".into(),
-                },
+                }],
             },
         )
         .await;
@@ -1486,9 +1588,9 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
         let resp = dispatch(
             &daemon,
             &peer(),
-            Request::SetFingerprint {
+            Request::SetFingerprints {
                 bastion: "b".into(),
-                fingerprint: sshd::fingerprint(),
+                fingerprints: vec![sshd::fingerprint()],
             },
         )
         .await;

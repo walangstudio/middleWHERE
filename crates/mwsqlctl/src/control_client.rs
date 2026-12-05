@@ -153,7 +153,7 @@ pub fn policy_target(read_only: bool, read_write: bool) -> Result<PolicyTarget> 
     match (read_only, read_write) {
         (true, false) => Ok(PolicyTarget::ReadOnly),
         (false, true) => Ok(PolicyTarget::ReadWrite),
-        _ => bail!("specify exactly one of --read-only / --read-write"),
+        _ => bail!("specify exactly one of --read-only, --read-write or --custom"),
     }
 }
 
@@ -170,6 +170,8 @@ pub struct BastionInfo {
     pub host: String,
     pub port: u16,
     pub pinned: usize,
+    /// The pinned keys' SHA-256 hashes (base64), when the row lists them.
+    pub keys: Vec<String>,
 }
 
 pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
@@ -178,6 +180,15 @@ pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
     let endpoint = f.next()?; // user@host:port
     let _auth = f.next()?;
     let pinned = f.next()?.strip_prefix("pinned=")?.parse().ok()?;
+    let keys = f
+        .next()
+        .and_then(|k| k.strip_prefix("keys="))
+        .map(|k| {
+            k.split(',')
+                .filter_map(|f| f.rsplit_once(':').map(|(_, h)| h.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
     let host_port = endpoint
         .rsplit_once('@')
         .map(|(_, hp)| hp)
@@ -191,12 +202,35 @@ pub fn parse_bastion_row(row: &str) -> Option<BastionInfo> {
         host: host.to_string(),
         port,
         pinned,
+        keys,
     })
 }
 
 /// A credential name, parsed from a `ListCreds` row (`name\tuser`).
 pub fn parse_cred_name(row: &str) -> Option<String> {
     row.split('\t').next().map(|s| s.to_string())
+}
+
+/// `policy --custom dml,ddl`: the statement classes to allow; `none` allows
+/// reads only.
+pub fn custom_policy(list: &str) -> Result<PolicyTarget> {
+    let (mut allow_dml, mut allow_ddl, mut allow_admin) = (false, false, false);
+    for part in list.split(',').map(str::trim) {
+        match part {
+            "dml" => allow_dml = true,
+            "ddl" => allow_ddl = true,
+            "admin" => allow_admin = true,
+            "none" if list.trim() == "none" => {}
+            other => {
+                bail!("--custom takes dml, ddl and admin, comma-separated, or none (got {other:?})")
+            }
+        }
+    }
+    Ok(PolicyTarget::Custom {
+        allow_dml,
+        allow_ddl,
+        allow_admin,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -772,8 +806,12 @@ mod tests {
                 host: "db.example.com".into(),
                 port: 2222,
                 pinned: 2,
+                keys: vec![],
             }
         );
+        let info =
+            parse_bastion_row("b	h:22	key	pinned=2	keys=ssh-ed25519:AAA,ssh-rsa:QQQ").unwrap();
+        assert_eq!(info.keys, ["AAA", "QQQ"]);
         // No user@ prefix still yields the host.
         let info = parse_bastion_row("b\thost:22\tpassword\tpinned=0").unwrap();
         assert_eq!(info.host, "host");

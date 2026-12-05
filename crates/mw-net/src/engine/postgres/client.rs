@@ -130,17 +130,31 @@ impl PgManager {
     /// request is sent, and one still in flight could cancel a later
     /// statement instead. It uses no backend session slot.
     pub async fn cancel(&self, token: &tokio_postgres::CancelToken) -> std::io::Result<()> {
-        use tokio::io::AsyncReadExt;
-        let mut s =
-            tokio::net::TcpStream::connect((self.opts.host.as_str(), self.opts.port)).await?;
-        token
-            .cancel_query_raw(&mut s, NoTls)
-            .await
-            .map_err(std::io::Error::other)?;
-        let mut eof = [0u8; 1];
-        let _ = s.read(&mut eof).await;
-        Ok(())
+        // A host that is a directory is a unix socket, as for the connection.
+        #[cfg(unix)]
+        if self.opts.host.starts_with('/') {
+            let path = format!("{}/.s.PGSQL.{}", self.opts.host, self.opts.port);
+            return send_cancel(tokio::net::UnixStream::connect(path).await?, token).await;
+        }
+        let s = tokio::net::TcpStream::connect((self.opts.host.as_str(), self.opts.port)).await?;
+        send_cancel(s, token).await
     }
+}
+
+/// Send the CancelRequest, then wait for the server to close the stream: it
+/// has acted on the cancel by then.
+async fn send_cancel<S>(mut s: S, token: &tokio_postgres::CancelToken) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    token
+        .cancel_query_raw(&mut s, NoTls)
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut eof = [0u8; 1];
+    let _ = s.read(&mut eof).await;
+    Ok(())
 }
 
 async fn pin_session(client: &Client) -> Result<(), tokio_postgres::Error> {

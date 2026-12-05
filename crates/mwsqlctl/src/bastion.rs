@@ -19,16 +19,15 @@ pub fn add(state_dir: &Path, ks: &KeystoreChoice, args: BastionAddArgs<'_>) -> R
     with_config(state_dir, ks, |cfg| mw_core::mutate::add_bastion(cfg, args))
 }
 
-/// Replace a bastion's pinned host keys with a single fingerprint. Used by the
-/// wizard to pin an unpinned bastion in place, without re-entering its secret.
-pub fn set_fingerprint(
+/// Replace a bastion's pinned host keys, without re-entering its secret.
+pub fn set_fingerprints(
     state_dir: &Path,
     ks: &KeystoreChoice,
     name: &str,
-    fingerprint: HostKeyFingerprint,
+    fingerprints: Vec<HostKeyFingerprint>,
 ) -> Result<()> {
     with_config(state_dir, ks, |cfg| {
-        mw_core::mutate::set_fingerprint(cfg, name, fingerprint)
+        mw_core::mutate::set_fingerprints(cfg, name, fingerprints)
     })
 }
 
@@ -44,6 +43,8 @@ pub struct BastionRow {
     pub ssh_user: String,
     pub auth_kind: &'static str,
     pub pinned_fingerprints: usize,
+    /// The pinned keys' SHA-256 hashes (base64).
+    pub pinned_keys: Vec<String>,
 }
 
 pub fn list(state_dir: &Path, ks: &KeystoreChoice) -> Result<Vec<BastionRow>> {
@@ -66,6 +67,11 @@ pub fn rows(cfg: &Config) -> Vec<BastionRow> {
                 BastionAuth::Key { .. } => "key",
             },
             pinned_fingerprints: b.pinned_host_keys.len(),
+            pinned_keys: b
+                .pinned_host_keys
+                .iter()
+                .map(|k| k.sha256_b64.clone())
+                .collect(),
         })
         .collect()
 }

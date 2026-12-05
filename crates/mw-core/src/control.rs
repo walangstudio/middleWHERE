@@ -14,15 +14,20 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::config::{Config, EngineKind, HostKeyFingerprint, Policy};
-use crate::mutate::{BastionAuthInput, EnvPatch, NewEnvOutput, PolicyTarget};
+use crate::manifest::Manifest;
+use crate::mutate::{BastionAuthInput, BastionPatch, EnvPatch, NewEnvOutput, PolicyTarget};
 use crate::secret::SecretStr;
 
 /// Bumped whenever the wire format changes incompatibly. The CLI sends it in
 /// [`Request::Hello`]; the daemon rejects a mismatch before doing any work.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Hard cap on a single frame's CBOR body. Bounds both the CLI's outbound
 /// encode and the daemon's inbound decode allocation.
+/// In an error, marks a change the service saved but could not put live: a
+/// rerun has nothing to redo.
+pub const SAVED_BUT: &str = "saved, but";
+
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -78,14 +83,27 @@ pub enum Request {
     RmBastion {
         name: String,
     },
-    SetFingerprint {
+    /// Replace the bastion's pins with these.
+    SetFingerprints {
         bastion: String,
-        fingerprint: HostKeyFingerprint,
+        fingerprints: Vec<HostKeyFingerprint>,
+    },
+    SetBastion {
+        name: String,
+        patch: BastionPatch,
+    },
+    RotateBastion {
+        name: String,
+        auth: BastionAuthInput,
     },
     AddCred(CredInputDto),
     RotateCred {
         name: String,
         password: SecretStr,
+    },
+    SetCredUser {
+        name: String,
+        backend_user: String,
     },
     RmCred {
         name: String,
@@ -110,6 +128,8 @@ pub enum Request {
     /// the daemon merges it. Boxed to keep the enum's other variants small.
     Import(Box<Config>),
     // --- reads ---
+    /// The config as a secret-free [`Manifest`].
+    Export,
     ListBastions,
     ListCreds,
     ListEnvs,
@@ -168,6 +188,7 @@ pub enum Response {
     Rows(Vec<String>),
     AuditLines(Vec<String>),
     ProbeResults(Vec<ProbeResultDto>),
+    Manifest(Box<Manifest>),
     /// The request was well-formed but refused by authorization/policy.
     Denied(String),
     /// The mutation or read failed; carries a human-readable message.
@@ -250,13 +271,31 @@ mod tests {
                 }],
             }),
             Request::RmBastion { name: "b".into() },
-            Request::SetFingerprint {
+            Request::SetFingerprints {
                 bastion: "b".into(),
-                fingerprint: HostKeyFingerprint {
+                fingerprints: vec![HostKeyFingerprint {
                     algo: "ssh-rsa".into(),
                     sha256_b64: "BBBB".into(),
+                }],
+            },
+            Request::SetBastion {
+                name: "b".into(),
+                patch: BastionPatch {
+                    host: Some("h2".into()),
+                    port: None,
+                    ssh_user: Some("u2".into()),
+                    fingerprints: None,
                 },
             },
+            Request::RotateBastion {
+                name: "b".into(),
+                auth: BastionAuthInput::Password(SecretStr::new("new-ssh-pw")),
+            },
+            Request::SetCredUser {
+                name: "c".into(),
+                backend_user: "u2".into(),
+            },
+            Request::Export,
             Request::AddCred(CredInputDto {
                 name: "c".into(),
                 backend_user: "dbuser".into(),
@@ -334,18 +373,15 @@ mod tests {
                     assert_eq!(a, b)
                 }
                 (
-                    Request::SetFingerprint {
-                        bastion: a,
-                        fingerprint: fa,
+                    Request::RotateBastion {
+                        auth: BastionAuthInput::Password(a),
+                        ..
                     },
-                    Request::SetFingerprint {
-                        bastion: b,
-                        fingerprint: fb,
+                    Request::RotateBastion {
+                        auth: BastionAuthInput::Password(b),
+                        ..
                     },
-                ) => {
-                    assert_eq!(a, b);
-                    assert_eq!(fa.sha256_b64, fb.sha256_b64);
-                }
+                ) => assert_eq!(a.expose(), b.expose()),
                 (Request::AddCred(a), Request::AddCred(b)) => {
                     assert_eq!(a.name, b.name);
                     assert_eq!(a.backend_user, b.backend_user);
@@ -403,6 +439,8 @@ mod tests {
                     assert_eq!(a, b);
                     assert_eq!(aa, ab);
                 }
+                // No secret in these: Debug shows every field.
+                (a, b) if format!("{a:?}") == format!("{b:?}") => {}
                 _ => panic!("request variant changed across round-trip"),
             }
         }
@@ -426,6 +464,39 @@ mod tests {
                 supported: true,
                 reason: String::new(),
             }]),
+            Response::Manifest(Box::new(crate::manifest::export(&{
+                // Populated, so the untagged secret refs and policies cross the wire.
+                let mut cfg = Config::default();
+                cfg.envs.insert(
+                    "e".into(),
+                    crate::config::Env {
+                        backend_host: "db".into(),
+                        backend_port: 3306,
+                        default_database: None,
+                        bastion: None,
+                        credential: "c".into(),
+                        policy: crate::config::Policy::Custom {
+                            allow_dml: true,
+                            allow_ddl: false,
+                            allow_admin: false,
+                        },
+                        client_auth: crate::config::ClientAuth::NativePassword {
+                            double_sha1: [0; 20],
+                        },
+                        listen_port: 6033,
+                        pool: crate::config::PoolSettings::default(),
+                        engine: crate::config::EngineKind::MySql,
+                    },
+                );
+                cfg.credentials.insert(
+                    "c".into(),
+                    crate::config::Credential {
+                        backend_user: "u".into(),
+                        backend_password: SecretStr::new("p"),
+                    },
+                );
+                cfg
+            }))),
             Response::Denied("peer not root".into()),
             Response::Error("boom".into()),
         ]
@@ -452,6 +523,7 @@ mod tests {
                     assert_eq!(a[0].ok, b[0].ok);
                     assert_eq!(a[0].supported, b[0].supported);
                 }
+                (Response::Manifest(a), Response::Manifest(b)) => assert_eq!(a, b),
                 (Response::Denied(a), Response::Denied(b)) => assert_eq!(a, b),
                 (Response::Error(a), Response::Error(b)) => assert_eq!(a, b),
                 _ => panic!("response variant changed across round-trip"),

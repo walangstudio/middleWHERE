@@ -52,7 +52,7 @@ pub fn list(state_dir: &Path, ks: &KeystoreChoice) -> Result<Vec<CredRow>> {
 }
 
 /// Build the credential rows from an already-unsealed config. See
-/// [`crate::bastion::rows`] — lets the wizard unseal once for all three lists.
+/// [`crate::bastion::rows`].
 pub fn rows(cfg: &Config) -> Vec<CredRow> {
     cfg.credentials
         .iter()

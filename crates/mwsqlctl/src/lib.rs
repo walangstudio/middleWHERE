@@ -6,7 +6,9 @@
 //! `--offline` path); [`control_client`] speaks to a running daemon over the
 //! local control channel so service-mode config commands need no elevation.
 
+pub mod apply;
 pub mod audit_tail;
+pub mod backend;
 pub mod bastion;
 pub mod control_client;
 pub mod cred;
@@ -25,31 +27,111 @@ pub mod wizard;
 
 use mw_core::config::EngineKind;
 
+/// Where a freshly minted token goes besides the banner.
+pub enum TokenSink {
+    /// One line on stdout, so `token=$(mwsqlctl grant ...)` captures only it.
+    Stdout,
+    /// `--token-file`: opened before the token was minted, so a bad path
+    /// fails before the old token dies.
+    File(std::path::PathBuf, std::fs::File),
+    /// Interactive callers (the wizard): the banner is enough.
+    Banner,
+}
+
+/// Open `path` for writing, readable by its owner only on unix (a file that
+/// already exists is narrowed too). Refused: a symlink, and anything but a
+/// regular file this user owns, since another owner could still read it. On
+/// Windows it takes its directory's ACL. Not truncated: the caller empties it
+/// right before writing, so a failure before then keeps the old contents.
+pub fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // O_NONBLOCK: a FIFO planted at the path must not hang the open.
+        o.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let f = o.open(path).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "it is a symlink; give the real path",
+                )
+            } else if e.raw_os_error() == Some(libc::ENXIO) {
+                // A FIFO with no reader.
+                Error::new(ErrorKind::InvalidInput, "it is not a regular file")
+            } else {
+                e
+            }
+        })?;
+        let md = f.metadata()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if !md.file_type().is_file() || md.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "it exists and is not a regular file you own; remove it or pick another path",
+            ));
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    o.open(path)
+}
+
+/// Replace the whole contents of a file from [`open_private`].
+pub fn write_private(mut f: &std::fs::File, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    f.set_len(0)?;
+    f.write_all(text.as_bytes())?;
+    f.flush()
+}
+
+pub fn open_token_file(path: &std::path::Path) -> anyhow::Result<TokenSink> {
+    let f = open_private(path)
+        .map_err(|e| anyhow::anyhow!("open --token-file {}: {e}", path.display()))?;
+    Ok(TokenSink::File(path.to_path_buf(), f))
+}
+
 /// Print the per-env client token as an unmissable block. The token is shown
 /// **once** (only its hash is stored), so it must be impossible to scroll past
-/// unnoticed. Used by `env add`, `grant`, and the wizard so the operator always
-/// sees the same prominent output. Includes a DBeaver-style field list and a
-/// paste-ready engine URI so a non-technical operator never has to translate a
-/// terse one-liner into a client's connection dialog. The whole banner goes to
-/// stderr; stdout carries exactly one line — the bare token — so
-/// `token=$(mwsqlctl grant …)` captures only the secret. On Windows from a
-/// non-elevated shell this triggers a one-time UAC prompt and then mirrors the
-/// bare token back to the (redirected) stdout, so the capture still works — it
-/// just needs stdin to be a terminal.
+/// unnoticed. Includes a DBeaver-style field list and a paste-ready engine URI
+/// so a non-technical operator never has to translate a terse one-liner into a
+/// client's connection dialog. The banner goes to stderr, and shows the token
+/// only when stderr is a terminal: in CI, stderr is the job log. The token
+/// itself goes to `sink`.
 pub fn print_token_block(
     env: &str,
     port: u16,
     token: &str,
     engine: EngineKind,
     database: Option<&str>,
-    token_to_stdout: bool,
-) {
+    sink: TokenSink,
+) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    let where_to = match &sink {
+        TokenSink::File(p, _) => format!("(written to {})", p.display()),
+        _ => "(on stdout)".to_string(),
+    };
+    // The banner is the only copy for `Banner`, so it always shows the token.
+    let visible = match sink {
+        TokenSink::Banner => true,
+        TokenSink::File(..) => false,
+        TokenSink::Stdout => std::io::stderr().is_terminal(),
+    };
+    let (shown, in_fields) = if visible {
+        (token, token)
+    } else {
+        (where_to.as_str(), "<token>")
+    };
     let bar = "=".repeat(70);
     eprintln!("\n{bar}");
     eprintln!("  CLIENT TOKEN  —  SAVE NOW (shown only once)");
     eprintln!("{bar}");
     eprintln!("  env:     {env}");
-    eprintln!("  token:   {token}");
+    eprintln!("  token:   {shown}");
     // `mwsql` wraps the MySQL client; Postgres users have psql.
     let cmd_env = mw_core::mutate::paste_safe(env, "<env>");
     match engine {
@@ -70,36 +152,49 @@ pub fn print_token_block(
         database.unwrap_or("(none — pick in client)")
     );
     eprintln!("    Username:  {env}");
-    eprintln!("    Password:  {token}");
+    eprintln!("    Password:  {in_fields}");
     eprintln!("    SSL:       off / disable");
-    if let Some(uri) = engine_uri(engine, env, token, port, database) {
+    if let Some(uri) = engine_uri(engine, env, in_fields, port, database) {
         eprintln!();
         eprintln!("  paste-ready URL (embeds the token — treat it like the password):");
         eprintln!("    {uri}");
     }
     eprintln!("{bar}\n");
-    // The bare token on stdout is for scripts (`TOKEN=$(mwsqlctl env add ...)`);
-    // interactively it just repeats the block.
-    if token_to_stdout {
-        println!("{token}");
+    match sink {
+        TokenSink::Stdout => println!("{token}"),
+        TokenSink::File(p, f) => {
+            write_private(&f, &format!("{token}\n")).map_err(|e| {
+                anyhow::anyhow!(
+                    "write the token to {}: {e}. It is lost: run `mwsqlctl grant {cmd_env}` again",
+                    p.display()
+                )
+            })?;
+        }
+        TokenSink::Banner => {}
     }
+    Ok(())
 }
 
 /// Render a freshly minted env token from a control-channel [`NewEnvOutputDto`]:
 /// the standard token block, then — via [`render_token_note`] — the daemon's
 /// persisted-but-not-live WARNING when present. The single render point for
-/// `env add`, `grant`, and the wizard, so every path surfaces the note the same
-/// way.
-pub fn render_new_env(env: &str, out: &mw_core::control::NewEnvOutputDto, token_to_stdout: bool) {
-    print_token_block(
+/// `env add`, `grant`, `rotate-token` and the wizard, so every path surfaces
+/// the note the same way.
+pub fn render_new_env(
+    env: &str,
+    out: &mw_core::control::NewEnvOutputDto,
+    sink: TokenSink,
+) -> anyhow::Result<()> {
+    let printed = print_token_block(
         env,
         out.listen_port,
         out.token.expose(),
         out.engine,
         out.database.as_deref(),
-        token_to_stdout,
+        sink,
     );
     render_token_note(&out.note);
+    printed
 }
 
 /// Print the daemon's persisted-but-not-live warning to stderr when present
@@ -163,6 +258,35 @@ pub fn is_privileged() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_file_keeps_old_contents_until_written_and_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tok");
+        std::fs::write(&p, "old-token-and-more\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let f = open_private(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old-token-and-more\n");
+        write_private(&f, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(open_private(&link).is_err(), "a symlink is refused");
+            let fifo = dir.path().join("fifo");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(open_private(&fifo).is_err(), "a FIFO is refused");
+        }
+    }
 
     #[test]
     fn postgres_uri_has_sslmode_disable_and_db_path() {

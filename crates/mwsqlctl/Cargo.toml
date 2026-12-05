@@ -32,6 +32,10 @@ sha2.workspace = true
 # a transitive dep, so this adds no new supply chain.
 url = "2"
 percent-encoding = "2"
+# `export` / `apply`. Already in the lock (winresource uses it).
+toml = "1"
+# Inline `{ env = "..." }` tables in `export`. Already in the lock.
+toml_edit = "0.25"
 
 # Root detection (euid) + sudo re-exec for the service-mode wizard on every unix.
 [target.'cfg(unix)'.dependencies]

@@ -5,6 +5,78 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.0] - 2026-12-04
+
+The config as a file, edits for everything, and safer token handling.
+
+Upgrade note: the admin control protocol is now v3. Run the same version of
+`mwsqlctl` and `mwsqld`, and restart the service after upgrading.
+
+### Added
+
+- **`mwsqlctl export` and `apply`.** `export` writes the config as TOML with
+  no secret in it: each password or key is `{ env = "VAR" }` or
+  `{ file = "path" }`, and tokens are never included. `apply -f <file>` makes
+  a deployment match: it adds what is missing, changes what differs, and
+  never removes anything. `--dry-run` shows the changes and reads no secret.
+  Secrets for new bastions and credentials are read before the first change.
+  A literal password in the file is refused, and the error never repeats it.
+  A write-allowing policy needs `--i-know-what-im-doing` and a changed host
+  key `--replace-host-keys`. New envs get no printed token; `grant` them.
+  A relative `{ file = ... }` is read from the file's own directory. An env
+  that gives up its listen port moves before an env that takes it; two envs
+  trading ports are refused. A change the service saves but cannot put live
+  (a taken port, a bastion that refuses the login) does not stop the rest;
+  `apply` then fails naming it, and a rerun keeps failing while an env is
+  not served. Values configured before 0.6 that today's checks would refuse
+  pass as long as the file leaves them unchanged. `export -o` writes an
+  owner-only file.
+- **Edits without re-adding:** `bastion set` (host, port, SSH user, and
+  `--fingerprint` so a moved bastion is dialed with its new keys),
+  `bastion rotate` (password, or a key with `--key-file`), `cred set --db-user`,
+  `env set --no-bastion` and `--no-database`, and `policy --custom
+  dml,ddl,admin` (or `none`). Each reconnects the affected envs on the running
+  service, and says so when the bastion then refuses the connection (a
+  wrong password, say).
+- **`bastion pin` takes several `--fingerprint`s**, one per host-key
+  algorithm, as `bastion add` does. Pinning exactly the keys already pinned
+  needs no `--replace`.
+- **`--token-file <path>`** on `grant`, `env add` and `env rotate-token`
+  writes the new token to a file and keeps it out of the output. On unix the
+  file is made owner-only, and anything but a regular file you own (a
+  symlink, another user's file, a FIFO) is refused. A grant that fails
+  leaves the file as it was.
+
+### Changed
+
+- **The token banner leaves the token out when stderr is not a terminal**,
+  so a CI job log no longer records it. stdout still carries it for
+  `TOKEN=$(mwsqlctl grant ...)`. The wizard does the same.
+- **`grant`, `env rotate-token` and `env rm` ask first.** Pass `--yes` in a
+  script; with no terminal and no `--yes` they refuse.
+- **`env list` shows every setting** (database, pool, idle and query
+  timeouts), `bastion list` shows the pinned keys, and both are printed the
+  same with or without the service.
+- A database, host or user with surrounding whitespace is refused instead of
+  stored, and `bastion rotate` refuses an empty password.
+- A rebuild failure after `cred rotate` or `cred set` no longer stops the
+  rebuild of the credential's other envs.
+
+### Fixed
+
+- After `bastion pin` or `cred rotate`, an env that still cannot be served is
+  reported instead of only logged.
+- A connection returned while its pool was being replaced no longer stays
+  open in the old pool.
+- A Postgres prepare that failed to get a connection no longer marks the
+  next connection as unusable.
+- A Postgres query timeout against a unix-socket backend now cancels over
+  the socket instead of failing to connect.
+- MySQL statements no longer parse twice when no query timeout is set.
+- `status` connects to the service once instead of twice.
+- A failed live rebuild after a credential change now says to restart
+  mwsqld once the cause is fixed.
+
 ## [0.5.0] - 2026-12-04
 
 Easier credential setup, faster sessions, query timeouts, and the rest of the

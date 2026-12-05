@@ -16,16 +16,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use mw_core::config::{EngineKind, HostKeyFingerprint, Policy};
-use mw_core::control::{CredInputDto, NewEnvOutputDto, Request, Response};
+use mw_core::control::{NewEnvOutputDto, Request};
 use mw_core::secret::SecretStr;
 use mw_core::state::resolve_cli_target;
 
+use crate::backend::Backend;
 use crate::ops::{self, Target};
 use crate::prompt::{
     confirm, prompt_optional_port, prompt_optional_text, prompt_port, prompt_text, select_index,
     select_owned,
 };
-use crate::{bastion, control_client, cred, envs, service};
+use crate::{control_client, service};
 
 /// The raw flags the wizard resolves its mode from.
 pub struct WizardOpts {
@@ -35,202 +36,6 @@ pub struct WizardOpts {
     /// Which service this configures (cosmetic in channel mode — the control
     /// socket is keyed on the fixed daemon name).
     pub service_name: String,
-}
-
-/// Where the wizard applies config: the running daemon over the control channel
-/// (service mode), or the sealed config file in-process (`--user`).
-enum Backend<'a> {
-    Direct(Target<'a>),
-    Channel(&'a Path),
-}
-
-impl Backend<'_> {
-    fn bastion_infos(&self) -> Result<Vec<control_client::BastionInfo>> {
-        match self {
-            Backend::Direct(t) => Ok(bastion::list(t.state_dir, t.ks)?
-                .into_iter()
-                .map(|b| control_client::BastionInfo {
-                    name: b.name,
-                    host: b.host,
-                    port: b.port,
-                    pinned: b.pinned_fingerprints,
-                })
-                .collect()),
-            Backend::Channel(sd) => Ok(control_client::rows(sd, &Request::ListBastions)?
-                .iter()
-                .filter_map(|r| control_client::parse_bastion_row(r))
-                .collect()),
-        }
-    }
-
-    fn cred_names(&self) -> Result<Vec<String>> {
-        match self {
-            Backend::Direct(t) => Ok(cred::list(t.state_dir, t.ks)?
-                .into_iter()
-                .map(|c| c.name)
-                .collect()),
-            Backend::Channel(sd) => Ok(control_client::rows(sd, &Request::ListCreds)?
-                .iter()
-                .filter_map(|r| control_client::parse_cred_name(r))
-                .collect()),
-        }
-    }
-
-    fn add_bastion(&self, input: ops::BastionInput) -> Result<()> {
-        match self {
-            Backend::Direct(t) => ops::add_bastion(*t, input),
-            Backend::Channel(sd) => {
-                let auth = ops::resolve_bastion_auth(&input)?;
-                let dto = control_client::bastion_dto(&input, auth)?;
-                control_client::checked_call(sd, &Request::AddBastion(dto)).map(|_| ())
-            }
-        }
-    }
-
-    /// `password` None prompts for it (masked).
-    fn add_credential(&self, name: &str, user: &str, password: Option<SecretStr>) -> Result<()> {
-        let password = match password {
-            Some(pw) => pw,
-            None => SecretStr::new(ops::read_secret("backend password: ", false)?),
-        };
-        match self {
-            Backend::Direct(t) => cred::add(t.state_dir, t.ks, name, user, password),
-            Backend::Channel(sd) => control_client::checked_call(
-                sd,
-                &Request::AddCred(CredInputDto {
-                    name: name.to_string(),
-                    backend_user: user.to_string(),
-                    password,
-                }),
-            )
-            .map(|_| ()),
-        }
-    }
-
-    fn rotate_credential(&self, name: &str, password: SecretStr) -> Result<()> {
-        match self {
-            Backend::Direct(t) => cred::rotate(t.state_dir, t.ks, name, password),
-            Backend::Channel(sd) => control_client::checked_call(
-                sd,
-                &Request::RotateCred {
-                    name: name.to_string(),
-                    password,
-                },
-            )
-            .map(|_| ()),
-        }
-    }
-
-    fn rm_credential(&self, name: &str) -> Result<()> {
-        match self {
-            Backend::Direct(t) => cred::rm(t.state_dir, t.ks, name),
-            Backend::Channel(sd) => control_client::checked_call(
-                sd,
-                &Request::RmCred {
-                    name: name.to_string(),
-                },
-            )
-            .map(|_| ()),
-        }
-    }
-
-    /// Returns the control-channel DTO so the daemon's persisted-but-not-live
-    /// `note` survives to the render (the direct path has no live apply, so its
-    /// `From` conversion sets `note = None`).
-    fn add_env(&self, input: ops::EnvInput) -> Result<NewEnvOutputDto> {
-        match self {
-            Backend::Direct(t) => Ok(ops::add_env(*t, input)?.into()),
-            Backend::Channel(sd) => {
-                let dto = control_client::env_dto(&input);
-                match control_client::checked_call(sd, &Request::AddEnv(dto))? {
-                    Response::Token(d) => Ok(d),
-                    other => bail!("unexpected response from the service: {other:?}"),
-                }
-            }
-        }
-    }
-
-    fn rm_env(&self, name: &str) -> Result<()> {
-        match self {
-            Backend::Direct(t) => envs::rm(t.state_dir, t.ks, name),
-            Backend::Channel(sd) => control_client::checked_call(
-                sd,
-                &Request::RmEnv {
-                    name: name.to_string(),
-                },
-            )
-            .map(|_| ()),
-        }
-    }
-
-    fn set_fingerprint(&self, name: &str, fp: HostKeyFingerprint) -> Result<()> {
-        match self {
-            Backend::Direct(t) => bastion::set_fingerprint(t.state_dir, t.ks, name, fp),
-            Backend::Channel(sd) => control_client::checked_call(
-                sd,
-                &Request::SetFingerprint {
-                    bastion: name.to_string(),
-                    fingerprint: fp,
-                },
-            )
-            .map(|_| ()),
-        }
-    }
-
-    fn validate(&self, env: &str) -> crate::probe::Validation {
-        use crate::probe::Validation;
-        match self {
-            Backend::Direct(t) => crate::probe::validate(t.state_dir, t.ks, Some(env)),
-            Backend::Channel(sd) => {
-                match control_client::checked_call(
-                    sd,
-                    &Request::Probe {
-                        env: Some(env.to_string()),
-                        all: false,
-                    },
-                ) {
-                    Ok(Response::ProbeResults(rs)) => match rs.into_iter().next() {
-                        Some(r) if r.ok => Validation::Ok,
-                        Some(r) if !r.supported => Validation::Skipped(r.reason),
-                        Some(r) => Validation::Failed(if r.reason.is_empty() {
-                            "connection failed".to_string()
-                        } else {
-                            r.reason
-                        }),
-                        None => Validation::Skipped("no environments configured".to_string()),
-                    },
-                    Ok(_) => {
-                        Validation::Skipped("unexpected response from the service".to_string())
-                    }
-                    Err(e) => Validation::Skipped(format!("probe could not run: {e}")),
-                }
-            }
-        }
-    }
-
-    fn show_current(&self) -> Result<()> {
-        match self {
-            Backend::Direct(t) => show_current_direct(*t),
-            Backend::Channel(sd) => {
-                let bastions = control_client::rows(sd, &Request::ListBastions)?;
-                let creds = control_client::rows(sd, &Request::ListCreds)?;
-                let envs = control_client::rows(sd, &Request::ListEnvs)?;
-                println!("  bastions ({}):", bastions.len());
-                for b in &bastions {
-                    println!("    {b}");
-                }
-                println!("  credentials ({}):", creds.len());
-                for c in &creds {
-                    println!("    {c}");
-                }
-                println!("  envs ({}):", envs.len());
-                for e in &envs {
-                    println!("    {e}");
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
 pub fn run(opts: WizardOpts) -> Result<()> {
@@ -363,37 +168,24 @@ enum Existing {
 fn existing_config_action(backend: &Backend) -> Result<Existing> {
     loop {
         match select_index("What now?", &["Add more", "Show current", "Quit"])? {
-            1 => backend.show_current()?,
+            1 => show_current(backend)?,
             2 => return Ok(Existing::Quit),
             _ => return Ok(Existing::AddMore),
         }
     }
 }
 
-fn show_current_direct(t: Target) -> Result<()> {
-    // Unseal the config once (one OS-keychain unlock in --user mode) and build
-    // all three lists from it, rather than unsealing per list.
-    let cfg = mw_core::state::load_config(t.state_dir, t.ks)?;
-    let bastions = bastion::rows(&cfg);
-    let creds = cred::rows(&cfg);
-    let envs = envs::rows(&cfg);
-    println!("  bastions ({}):", bastions.len());
-    for b in &bastions {
-        println!(
-            "    {} {}:{} user={} auth={}",
-            b.name, b.host, b.port, b.ssh_user, b.auth_kind
-        );
-    }
-    println!("  credentials ({}):", creds.len());
-    for c in &creds {
-        println!("    {} user={}", c.name, c.backend_user);
-    }
-    println!("  envs ({}):", envs.len());
-    for e in &envs {
-        println!(
-            "    {} {} engine={} cred={} policy={} port={}",
-            e.name, e.backend, e.engine, e.credential, e.policy, e.listen_port
-        );
+fn show_current(backend: &Backend) -> Result<()> {
+    let [bastions, creds, envs] = backend.list_rows()?;
+    for (label, rows) in [
+        ("bastions", bastions),
+        ("credentials", creds),
+        ("envs", envs),
+    ] {
+        println!("  {label} ({}):", rows.len());
+        for r in &rows {
+            println!("    {r}");
+        }
     }
     Ok(())
 }
@@ -553,7 +345,16 @@ fn add_envs_loop(b: &Backend) -> Result<bool> {
                     break;
                 }
             };
-            let print_block = |o: &NewEnvOutputDto| crate::render_new_env(&name, o, false);
+            let print_block = |o: &NewEnvOutputDto| {
+                // A redirected stderr (`wizard 2>log`) must not record the
+                // token: then it goes to stdout only. Neither write fails.
+                let sink = if std::io::stderr().is_terminal() {
+                    crate::TokenSink::Banner
+                } else {
+                    crate::TokenSink::Stdout
+                };
+                let _ = crate::render_new_env(&name, o, sink);
+            };
             // Validate the live connection; on failure the operator picks
             // what to fix, and the check runs again.
             loop {
@@ -779,7 +580,7 @@ fn ensure_bastion_pinned(b: &Backend, bastion: Option<&str>) -> Result<()> {
     }
     println!("  bastion {name} has no pinned host key, so connections through it are refused.");
     if let Some(fp) = trust_host_key(&info.host, info.port)? {
-        b.set_fingerprint(name, fp)?;
+        b.set_fingerprints(name, vec![fp])?;
         println!("  pinned {name}");
     } else {
         println!("{}", unpinned_bastion_warning(name));
