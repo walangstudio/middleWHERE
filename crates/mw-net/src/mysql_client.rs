@@ -2,7 +2,8 @@
 //!
 //! Each env in the sealed config owns one [`BackendPool`]. The pool is lazy —
 //! the first query opens the first connection. Recycle calls `SELECT 1` to
-//! verify health when an idle conn is checked out.
+//! verify health when an idle conn is checked out, unless it was in use
+//! seconds ago.
 
 use std::time::Duration;
 
@@ -82,43 +83,38 @@ pub enum BackendError {
 const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 
 /// Make the backend lex like the firewall: utf8mb4 client charset, and none of
-/// [`LEXER_MODES`], whatever the server or `init_connect` configured.
-/// Re-reads the result and refuses the connection if it didn't take. Clients
-/// can't change these back: `sql_mode` and the charset variables are off the
-/// SET allowlist.
-async fn pin_session(conn: &mut Conn) -> Result<(), BackendError> {
+/// [`LEXER_MODES`], whatever the server or `init_connect` configured. One
+/// round trip: the server drops the modes itself, and the same batch reads
+/// the result back. Refuses the connection if it didn't take. Clients can't
+/// change these back: `sql_mode` and the charset variables are off the SET
+/// allowlist. Returns the selected database.
+async fn pin_session(conn: &mut Conn) -> Result<Option<String>, BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
     // a known start, whatever init_connect or the server default says.
-    conn.query_drop("SET NAMES utf8mb4, autocommit = 1").await?;
-    let mode: String = conn
-        .query_first("SELECT @@SESSION.sql_mode")
-        .await?
-        .unwrap_or_default();
-    let kept: Vec<&str> = mode
-        .split(',')
-        .filter(|m| !m.is_empty() && !LEXER_MODES.contains(&m.to_ascii_uppercase().as_str()))
-        .collect();
-    // Mode names are [A-Z_]; anything else would not be safe to inline.
-    if kept
-        .iter()
-        .any(|m| !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    {
-        return Err(BackendError::Setup(format!("unexpected sql_mode {mode:?}")));
-    }
-    conn.query_drop(format!("SET SESSION sql_mode = '{}'", kept.join(",")))
-        .await?;
-    let (mode, charset): (String, String) = conn
-        .query_first("SELECT @@SESSION.sql_mode, @@SESSION.character_set_client")
-        .await?
-        .unwrap_or_default();
+    const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, sql_mode = TRIM(BOTH ',' FROM \
+        REPLACE(REPLACE(REPLACE(CONCAT(',', UPPER(@@SESSION.sql_mode), ','), \
+        ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ',')); \
+        SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
+    let mut batch = conn.query_iter(PIN).await?;
+    batch.collect::<mysql_async::Row>().await?;
+    let read: Vec<(Option<String>, Option<String>, Option<String>)> =
+        batch.collect_and_drop().await?;
+    let Some((mode, charset, db)) = read.into_iter().next() else {
+        return Err(BackendError::Setup("session settings not read back".into()));
+    };
+    let (mode, charset) = (mode.unwrap_or_default(), charset.unwrap_or_default());
     let upper = mode.to_ascii_uppercase();
     if upper.split(',').any(|m| LEXER_MODES.contains(&m)) || charset != "utf8mb4" {
         return Err(BackendError::Setup(format!(
             "backend kept sql_mode {mode:?} / charset {charset:?}"
         )));
     }
-    Ok(())
+    Ok(db)
 }
+
+/// A connection checked out this recently skips the liveness ping. Its last
+/// session reset it on return, so it was live then.
+const RECENTLY_USED: Duration = Duration::from_secs(5);
 
 /// Server errors sent right before the server closes the connection:
 /// shutdown, killed connection (MariaDB) or session, offline mode, idle
@@ -139,7 +135,13 @@ impl Manager for BackendManager {
         conn
     }
 
-    async fn recycle(&self, conn: &mut Conn, _: &Metrics) -> RecycleResult<BackendError> {
+    async fn recycle(&self, conn: &mut Conn, m: &Metrics) -> RecycleResult<BackendError> {
+        // Checked out under 5s ago, and reset on return: skip the round trip.
+        // ponytail: one that died since (backend restart, KILL) fails the
+        // next session's first statement instead of being replaced here.
+        if m.last_used() < RECENTLY_USED {
+            return Ok(());
+        }
         conn.query_drop("SELECT 1")
             .await
             .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
@@ -149,29 +151,37 @@ impl Manager for BackendManager {
 impl BackendManager {
     /// Make a session's connection fit for the next session: reset it, pin
     /// the lexer settings again (the reset restores the server's), and select
-    /// the env's database (the reset keeps the session's). With no default
-    /// database, a connection the session moved to one is refused.
+    /// the env's database (the reset keeps the session's). Two round trips.
+    /// With no default database, a session that picked one costs a third:
+    /// only COM_CHANGE_USER clears it.
     pub async fn reset_for_reuse(&self, conn: &mut Conn) -> Result<(), BackendError> {
         if !conn.reset().await? {
             return Err(BackendError::Setup(
                 "server has no COM_RESET_CONNECTION".into(),
             ));
         }
-        pin_session(conn).await?;
+        let db = pin_session(conn).await?;
         match &self.opts.database {
-            Some(db) => {
-                let sql = crate::router::use_statement(db)
-                    .ok_or_else(|| BackendError::Setup(format!("bad database {db:?}")))?;
+            Some(want) if db.as_deref() != Some(want.as_str()) => {
+                let sql = crate::router::use_statement(want)
+                    .ok_or_else(|| BackendError::Setup(format!("bad database {want:?}")))?;
                 conn.query_drop(sql).await?;
             }
-            None => {
-                let db: Option<Option<String>> = conn.query_first("SELECT DATABASE()").await?;
-                if db.flatten().is_some() {
-                    return Err(BackendError::Setup("session selected a database".into()));
+            Some(_) => {}
+            None if db.is_some() => {
+                conn.change_user(Default::default()).await?;
+                if pin_session(conn).await?.is_some() {
+                    return Err(BackendError::Setup("session kept a database".into()));
                 }
             }
+            None => {}
         }
         Ok(())
+    }
+
+    /// The database every connection is on when a session checks it out.
+    pub fn database(&self) -> Option<&str> {
+        self.opts.database.as_deref()
     }
 
     /// Stop the statement running on backend connection `id`, from a second
@@ -212,6 +222,8 @@ pub type BackendPool = Pool<BackendManager>;
 pub fn build_pool(opts: BackendOpts, max_size: u32) -> BackendPool {
     Pool::builder(BackendManager::new(opts))
         .max_size(max_size as usize)
+        // The connection returned last: the one most likely to skip the ping.
+        .queue_mode(deadpool::managed::QueueMode::Lifo)
         .runtime(deadpool::Runtime::Tokio1)
         .wait_timeout(Some(Duration::from_secs(30)))
         .create_timeout(Some(Duration::from_secs(15)))
