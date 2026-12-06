@@ -5,6 +5,27 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.1] - 2026-12-05
+
+Short sessions over a bastion are several times faster.
+
+### Fixed
+
+- **Session setup cost too many backend round trips.** Pinning the lexer
+  settings is one round trip instead of four, so a reused connection is
+  reset in two. A connection checked out within 5 seconds of its last use
+  skips the liveness `SELECT 1`, and the pool hands out the one returned
+  last. The `mysql` CLI's `select @@version_comment limit 1` is answered by
+  the proxy. A handshake database equal to the env's default needs no `USE`.
+  A connection that died in those 5 seconds (backend restart, `KILL`) fails
+  the next session's first statement once, where the ping replaced it.
+  At a 300 ms round trip, `mysql -D <default db> -e ...` went from about
+  3.9 s to 0.45 s, and 10 parallel sessions at `max_pool = 3` from 27 s to
+  4.5 s.
+- **A session that picked a database closed its connection** when the env
+  has no default database: every later session paid a full connect. The
+  connection is now cleared with `COM_CHANGE_USER` and reused.
+
 ## [0.6.0] - 2026-12-04
 
 The config as a file, edits for everything, and safer token handling.

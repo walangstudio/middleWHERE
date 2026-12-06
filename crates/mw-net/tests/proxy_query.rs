@@ -680,3 +680,50 @@ async fn empty_handshake_database_means_none() {
     let mut s = raw_client(addr, Some(b"")).await;
     assert_ne!(command(&mut s, 0x03, b"SELECT 1").await[0], 0xFF);
 }
+
+/// With no default database, a session that picked one still hands its
+/// connection on, with no database selected. The `mysql` CLI's banner probe
+/// is answered by the proxy.
+#[tokio::test]
+async fn picked_database_is_cleared_for_the_next_session() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    // The same URL without its database: drop the path, keep any options.
+    let (base, query) = url.split_once('?').unwrap_or((&url, ""));
+    let base = match mysql_async::Opts::from_url(&url).unwrap().db_name() {
+        Some(db) => base.strip_suffix(db).unwrap_or(base),
+        None => base,
+    };
+    let no_db = if query.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{query}")
+    };
+    let addr = spawn_proxy(&no_db, 1).await;
+
+    let mut a = client(addr).await;
+    let banner: String = a
+        .query_first("SELECT @@version_comment LIMIT 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(banner, "middleWHERE");
+    let a_id: u32 = a
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    a.query_drop("USE mysql").await.unwrap();
+    a.disconnect().await.unwrap();
+
+    let mut b = client(addr).await;
+    let (id, db): (u32, Option<String>) = b
+        .query_first("SELECT CONNECTION_ID(), DATABASE()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, a_id, "the next session reuses the connection");
+    assert_eq!(db, None, "USE leaked");
+}

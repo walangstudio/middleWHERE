@@ -161,6 +161,22 @@ where
                 )
                 .await?;
             }
+            0x03 if pkt[1..].eq_ignore_ascii_case(VERSION_COMMENT_PROBE) => {
+                let started = Instant::now();
+                for p in version_comment_result(status_flags(&backend.txn)) {
+                    write_packet(stream, &mut seq, &p).await?;
+                }
+                AuditEvent::new(
+                    env_name,
+                    client_user,
+                    &String::from_utf8_lossy(&pkt[1..]),
+                    AuditDecision::Allow,
+                    None,
+                    Some(1),
+                    started.elapsed(),
+                )
+                .emit();
+            }
             0x03 => {
                 let sql_bytes = &pkt[1..];
                 let sql = String::from_utf8_lossy(sql_bytes);
@@ -301,6 +317,14 @@ where
     // leave later statements on the env's default database.
     let replaces_pending = pending_db.is_some() && policy::is_use(sql, &policy::MYSQL_PROFILE);
     if !replaces_pending {
+        // Until the pending database is selected, the connection is on the
+        // env's default: naming that one needs no USE.
+        if pending_db
+            .as_deref()
+            .is_some_and(|db| Some(db) == manager.database())
+        {
+            *pending_db = None;
+        }
         if let Some(db) = pending_db.as_deref() {
             if !select_handshake_db(stream, seq, env_name, client_user, conn, db, sql).await? {
                 return Ok(());
@@ -619,6 +643,27 @@ where
             Ok(Ok(Some(0)))
         }
     }
+}
+
+/// Sent by the `mysql` CLI on every connect, before the user's statement.
+/// Answered here: a round trip to the backend for a banner it shouldn't see.
+const VERSION_COMMENT_PROBE: &[u8] = b"select @@version_comment limit 1";
+
+fn version_comment_result(status: u16) -> [Vec<u8>; 5] {
+    let col = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING)
+        .with_name(b"@@version_comment")
+        .with_character_set(255)
+        .with_column_length(44);
+    let mut row = Vec::new();
+    write_lenenc_int(&mut row, b"middleWHERE".len() as u64);
+    row.extend_from_slice(b"middleWHERE");
+    [
+        wire::column_count_packet(1),
+        wire::column_def_packet(&col),
+        wire::eof_packet(status),
+        row,
+        wire::eof_packet(status),
+    ]
 }
 
 fn status_flags(t: &TxnState) -> u16 {
