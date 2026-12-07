@@ -47,8 +47,13 @@ pub fn cred_row(name: &str, c: &Credential) -> String {
 
 /// Every setting except the token hash.
 pub fn env_row(name: &str, e: &Env) -> String {
+    let reset = match (e.engine, e.pool.reset_on_release) {
+        (EngineKind::MySql, true) => "\treset_on_release=on",
+        (EngineKind::MySql, false) => "\treset_on_release=off",
+        _ => "",
+    };
     format!(
-        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s",
+        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s{reset}",
         e.backend_host,
         e.backend_port,
         engine_label(e.engine),

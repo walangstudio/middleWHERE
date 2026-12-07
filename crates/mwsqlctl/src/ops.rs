@@ -226,6 +226,7 @@ pub struct EnvInput {
     pub policy: Policy,
     pub listen_port: Option<u16>,
     pub max_pool: Option<u32>,
+    pub reset_on_release: bool,
 }
 
 pub fn add_env(t: Target, input: EnvInput) -> Result<envs::NewEnvOutput> {
@@ -243,6 +244,7 @@ pub fn add_env(t: Target, input: EnvInput) -> Result<envs::NewEnvOutput> {
             policy: input.policy,
             listen_port: input.listen_port,
             max_pool: input.max_pool,
+            reset_on_release: input.reset_on_release,
             engine,
         },
     )
@@ -590,6 +592,7 @@ mod tests {
                 policy: Policy::ReadOnly,
                 listen_port: None,
                 max_pool: None,
+                reset_on_release: false,
             },
         )
         .unwrap();

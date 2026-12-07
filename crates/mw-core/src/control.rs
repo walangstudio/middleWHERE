@@ -20,7 +20,7 @@ use crate::secret::SecretStr;
 
 /// Bumped whenever the wire format changes incompatibly. The CLI sends it in
 /// [`Request::Hello`]; the daemon rejects a mismatch before doing any work.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Hard cap on a single frame's CBOR body. Bounds both the CLI's outbound
 /// encode and the daemon's inbound decode allocation.
@@ -62,6 +62,7 @@ pub struct EnvInputDto {
     pub policy: Policy,
     pub listen_port: Option<u16>,
     pub max_pool: Option<u32>,
+    pub reset_on_release: bool,
 }
 
 /// A backend credential to add: name + backend user + resolved password.
@@ -317,6 +318,7 @@ mod tests {
                 policy: Policy::ReadOnly,
                 listen_port: Some(6040),
                 max_pool: Some(8),
+                reset_on_release: true,
             }),
             Request::RmEnv { name: "e".into() },
             Request::Grant { env: "e".into() },
@@ -407,6 +409,7 @@ mod tests {
                     assert_eq!(a.backend_port, b.backend_port);
                     assert_eq!(a.listen_port, b.listen_port);
                     assert_eq!(a.max_pool, b.max_pool);
+                    assert_eq!(a.reset_on_release, b.reset_on_release);
                     assert_eq!(a.database, b.database);
                 }
                 (Request::RmEnv { name: a }, Request::RmEnv { name: b }) => assert_eq!(a, b),

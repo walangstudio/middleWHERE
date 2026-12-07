@@ -20,6 +20,9 @@ pub struct BackendOpts {
     pub user: String,
     pub password: SecretStr,
     pub database: Option<String>,
+    /// MySQL: reset every session's connection, not only one that may have
+    /// left state behind.
+    pub reset_on_release: bool,
 }
 
 impl BackendOpts {
@@ -30,6 +33,7 @@ impl BackendOpts {
             user: cred.backend_user.clone(),
             password: cred.backend_password.clone(),
             database: env.default_database.clone(),
+            reset_on_release: env.pool.reset_on_release,
         }
     }
 
@@ -88,17 +92,46 @@ const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 /// the result back. Refuses the connection if it didn't take. Clients can't
 /// change these back: `sql_mode` and the charset variables are off the SET
 /// allowlist. Returns the selected database.
-async fn pin_session(conn: &mut Conn) -> Result<Option<String>, BackendError> {
+///
+/// Without `reset_on_release`, profiling is turned off and its history
+/// dropped too: a connection returned unreset would otherwise show its
+/// `SHOW PROFILES` to the next session. `profiling = 0` alone keeps the
+/// history. That runs last, in the same round trip, so a server without
+/// profiling (unknown variable) still gets the pins above.
+async fn pin_session(
+    conn: &mut Conn,
+    reset_on_release: bool,
+) -> Result<Option<String>, BackendError> {
+    let tail = (!reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0");
+    pin_session_then(conn, tail).await
+}
+
+/// [`pin_session`], with `tail` run last in the same batch. A `tail` naming a
+/// variable the server lacks (1193) is skipped; any other error fails.
+async fn pin_session_then(
+    conn: &mut Conn,
+    tail: Option<&str>,
+) -> Result<Option<String>, BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
     // a known start, whatever init_connect or the server default says.
-    const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, sql_mode = TRIM(BOTH ',' FROM \
+    const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, \
+        sql_mode = TRIM(BOTH ',' FROM \
         REPLACE(REPLACE(REPLACE(CONCAT(',', UPPER(@@SESSION.sql_mode), ','), \
         ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ',')); \
         SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
-    let mut batch = conn.query_iter(PIN).await?;
+    let sql = match tail {
+        Some(t) => format!("{PIN}; {t}"),
+        None => PIN.to_owned(),
+    };
+    let mut batch = conn.query_iter(sql).await?;
     batch.collect::<mysql_async::Row>().await?;
-    let read: Vec<(Option<String>, Option<String>, Option<String>)> =
-        batch.collect_and_drop().await?;
+    let read: Vec<(Option<String>, Option<String>, Option<String>)> = batch.collect().await?;
+    // The tail's error is queued when the SELECT ends and returned here; the
+    // server sends nothing after it, so the connection is in sync either way.
+    batch
+        .drop_result()
+        .await
+        .or_else(|e| if unknown_variable(&e) { Ok(()) } else { Err(e) })?;
     let Some((mode, charset, db)) = read.into_iter().next() else {
         return Err(BackendError::Setup("session settings not read back".into()));
     };
@@ -113,7 +146,8 @@ async fn pin_session(conn: &mut Conn) -> Result<Option<String>, BackendError> {
 }
 
 /// A connection checked out this recently skips the liveness ping. Its last
-/// session reset it on return, so it was live then.
+/// session ended with it working: reset on return, or a clean session's last
+/// statement succeeded on it.
 const RECENTLY_USED: Duration = Duration::from_secs(5);
 
 /// Server errors sent right before the server closes the connection:
@@ -121,6 +155,11 @@ const RECENTLY_USED: Duration = Duration::from_secs(5);
 /// timeout.
 pub fn hangs_up(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(se) if matches!(se.code, 1053 | 1927 | 3032 | 3169 | 4031))
+}
+
+/// ER_UNKNOWN_SYSTEM_VARIABLE: the server has no such variable to pin.
+fn unknown_variable(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(se) if se.code == 1193)
 }
 
 impl Manager for BackendManager {
@@ -136,7 +175,7 @@ impl Manager for BackendManager {
     }
 
     async fn recycle(&self, conn: &mut Conn, m: &Metrics) -> RecycleResult<BackendError> {
-        // Checked out under 5s ago, and reset on return: skip the round trip.
+        // Checked out under 5s ago, and live when returned: skip the round trip.
         // ponytail: one that died since (backend restart, KILL) fails the
         // next session's first statement instead of being replaced here.
         if m.last_used() < RECENTLY_USED {
@@ -160,7 +199,7 @@ impl BackendManager {
                 "server has no COM_RESET_CONNECTION".into(),
             ));
         }
-        let db = pin_session(conn).await?;
+        let db = pin_session(conn, self.opts.reset_on_release).await?;
         match &self.opts.database {
             Some(want) if db.as_deref() != Some(want.as_str()) => {
                 let sql = crate::router::use_statement(want)
@@ -170,13 +209,22 @@ impl BackendManager {
             Some(_) => {}
             None if db.is_some() => {
                 conn.change_user(Default::default()).await?;
-                if pin_session(conn).await?.is_some() {
+                if pin_session(conn, self.opts.reset_on_release)
+                    .await?
+                    .is_some()
+                {
                     return Err(BackendError::Setup("session kept a database".into()));
                 }
             }
             None => {}
         }
         Ok(())
+    }
+
+    /// Whether every session runs [`Self::reset_for_reuse`], not only one
+    /// that may have left state behind.
+    pub fn reset_on_release(&self) -> bool {
+        self.opts.reset_on_release
     }
 
     /// The database every connection is on when a session checks it out.
@@ -195,7 +243,7 @@ impl BackendManager {
 
     async fn connect(&self) -> Result<Conn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
-        pin_session(&mut conn).await?;
+        pin_session(&mut conn, self.opts.reset_on_release).await?;
         // Option<String>: query_first panics on a value it can't convert, and
         // a proxy may answer NULL or "ON".
         match conn
@@ -251,6 +299,55 @@ mod tests {
         // Deadlock, duplicate key: the connection is still good.
         for code in [1213, 1062] {
             assert!(!hangs_up(&server(code)), "{code}");
+        }
+    }
+
+    /// Real server: a tail naming no such variable is skipped and leaves the
+    /// connection usable; a tail failing otherwise fails the pin.
+    #[tokio::test]
+    async fn pin_tail_skips_only_an_unknown_variable() {
+        let Ok(url) = std::env::var("MYSQL_TEST_URL") else {
+            eprintln!("skipping: MYSQL_TEST_URL not set");
+            return;
+        };
+        let opts = mysql_async::Opts::from_url(&url).expect("valid MYSQL_TEST_URL");
+        let want_db = opts.db_name().map(str::to_owned);
+        let mut conn = Conn::new(opts).await.unwrap();
+
+        let db = pin_session_then(&mut conn, Some("SET mw_no_such_variable = 0"))
+            .await
+            .unwrap();
+        assert_eq!(db, want_db);
+        let charset: Option<String> = conn
+            .query_first("SELECT @@SESSION.character_set_client")
+            .await
+            .unwrap();
+        assert_eq!(charset.as_deref(), Some("utf8mb4"));
+
+        let err = pin_session_then(&mut conn, Some("SET SESSION autocommit = 'bogus'"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Mysql(mysql_async::Error::Server(se)) if se.code == 1231),
+            "{err:?}"
+        );
+        let one: Option<i64> = conn.query_first("SELECT 1").await.unwrap();
+        assert_eq!(one, Some(1));
+    }
+
+    #[test]
+    fn only_an_unknown_variable_skips_the_profiling_pin() {
+        let server = |code| {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: String::new(),
+                state: "HY000".into(),
+            })
+        };
+        assert!(unknown_variable(&server(1193)));
+        // Access denied, read-only variable, wrong value: still a failed pin.
+        for code in [1227, 1238, 1231] {
+            assert!(!unknown_variable(&server(code)), "{code}");
         }
     }
 }

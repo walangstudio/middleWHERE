@@ -23,6 +23,7 @@ fn dead_pool() -> mw_net::mysql_client::BackendPool {
             user: "x".into(),
             password: SecretStr::new("x"),
             database: None,
+            reset_on_release: false,
         },
         1,
     )
@@ -314,4 +315,96 @@ async fn idle_session_is_closed_after_timeout() {
         .await
         .expect("idle session was not closed")
         .unwrap();
+}
+
+/// A tracing writer into a shared buffer.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The `mysql` CLI's `select $$` probe is answered by the proxy with the
+/// server's own ERR (1054, 42S22), as the reply to the command (sequence 1),
+/// audited as an error, without a WARN and without touching the pool.
+#[tokio::test]
+async fn dollar_probe_is_answered_locally() {
+    let logs = Captured::default();
+    let sink = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    // A current-thread runtime: the spawned session logs on this thread.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let auth = ClientAuth::NativePassword {
+        double_sha1: double_sha1(b"tk"),
+    };
+    let pool = dead_pool();
+    let served = pool.clone();
+    let (mut server, mut client) = pair().await;
+    let server_task = tokio::spawn(async move {
+        let session = handshake(&mut server, "stage_w9", &auth, 1).await.unwrap();
+        serve_session(
+            &mut server,
+            "stage_w9",
+            &session.client_username_seen,
+            &served,
+            &Policy::ReadOnly,
+            mw_net::idle::SessionLimits::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    });
+    let (reply, _) = client_handshake_send(
+        &mut client,
+        b"stage_w9",
+        b"tk",
+        b"mysql_native_password",
+        None,
+    )
+    .await;
+    assert!(testing::is_ok_packet(&reply));
+
+    for probe in [&b"select $$"[..], b"SELECT $$"] {
+        let mut seq = SequenceCounter::default();
+        let mut cmd = vec![0x03];
+        cmd.extend_from_slice(probe);
+        write_packet(&mut client, &mut seq, &cmd).await.unwrap();
+        // read_packet checks the sequence id: the reply is packet 1.
+        let reply = read_packet(&mut client, &mut seq).await.unwrap();
+        let mut want = vec![0xFF, 0x1E, 0x04, b'#'];
+        want.extend_from_slice(b"42S22Unknown column '$$' in 'field list'");
+        assert_eq!(reply, want);
+    }
+    let mut seq = SequenceCounter::default();
+    write_packet(&mut client, &mut seq, &[0x01]).await.unwrap();
+    server_task.await.unwrap();
+
+    assert_eq!(
+        pool.status().size,
+        0,
+        "no backend connection was checked out"
+    );
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let audited: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("middlewhere::audit"))
+        .collect();
+    assert_eq!(audited.len(), 2, "{logs}");
+    for line in audited {
+        assert!(line.contains(r#""decision":"error""#), "{line}");
+        assert!(line.contains("$$"), "{line}");
+    }
+    assert!(!logs.contains("WARN"), "{logs}");
 }

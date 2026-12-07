@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-402%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-418%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.6.1; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.2; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.6.1'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.2'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -324,9 +324,21 @@ cancel ends the session. Off (0) by default; `import` sets 3600, the old
 proxy's cap.
 
 A session that ends outside a transaction hands its backend connection back
-reset (`COM_RESET_CONNECTION` / the parts of `DISCARD ALL`), so the next
-session skips the connect and login. Idle pooled connections close after
-`--idle-timeout-secs`.
+to the pool, so the next session skips the connect and login. Idle pooled
+connections close after `--idle-timeout-secs`.
+
+A session that may have left state behind gets its connection reset first
+(`COM_RESET_CONNECTION` / the parts of `DISCARD ALL`). On MySQL, a session
+that only read does not: `SELECT`, `SHOW`, `EXPLAIN` (not `EXPLAIN ANALYZE`,
+which runs the query) or `DESCRIBE` calling only common built-in functions,
+with no warning, no error and no `USE`. Its
+connection goes back with no backend traffic, so over a busy bastion the
+next session does not wait behind a reset. What can still reach the next
+session on that connection: whatever a view or stored function reached from
+such a `SELECT` leaves behind (a `GET_LOCK`, a user variable), the session
+status counters, and `FOUND_ROWS()` / `ROW_COUNT()`. If an env's views or
+functions do that, reset every session: `env set <env> --reset-on-release`
+(`--reset-on-release=off` to undo), or `env add --reset-on-release`.
 
 Every env starts read-only. Allow writes at creation with
 `--policy read-write`, or flip it later:
@@ -341,7 +353,7 @@ List what is configured. Secrets are never printed:
 
 ```sh
 mwsqlctl env list        # every setting: backend, engine, policy, database, bastion,
-                         # credential, port, pool, idle and query timeouts
+                         # credential, port, pool, idle and query timeouts, reset_on_release (MySQL)
 mwsqlctl cred list       # name and backend username only
 mwsqlctl bastion list    # name, ssh endpoint, auth kind, pinned host keys
 ```

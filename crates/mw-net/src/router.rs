@@ -43,6 +43,7 @@ const ER_WRONG_DB_NAME: u16 = 1102;
 const ER_BAD_DB: u16 = 1049;
 const ER_QUERY_TIMEOUT: u16 = 3024;
 const ER_QUERY_INTERRUPTED: u16 = 1317;
+const ER_BAD_FIELD: u16 = 1054;
 
 /// `USE` for `db`, or None if MySQL would reject the name anyway: empty,
 /// over 64 characters, or containing NUL. A backtick is doubled, which keeps
@@ -78,6 +79,8 @@ where
         pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
         query_timeout: limits.query,
         reusable: true,
+        // Every session is reset, as if each one left state behind.
+        dirty: pool.manager().reset_on_release(),
     };
     let result = session_loop(
         stream,
@@ -99,8 +102,22 @@ where
         && !backend.txn.in_txn
         && !manager.retired.load(std::sync::atomic::Ordering::Relaxed)
     {
+        let dirty = backend.dirty;
         if let Some(conn) = backend.conn.current() {
-            match tokio::time::timeout(RESET_TIMEOUT, manager.reset_for_reuse(conn)).await {
+            // A clean session's connection goes back with no traffic: over a
+            // bastion, a reset delays the next session sharing the link.
+            // ponytail: what a view or stored function a clean-looking SELECT
+            // reaches leaves behind, the session status counters, FOUND_ROWS()
+            // and ROW_COUNT() carry over. `reset_on_release` opts an env out;
+            // track the server's session state changes to close it.
+            let reset = async {
+                if dirty {
+                    manager.reset_for_reuse(conn).await
+                } else {
+                    Ok(())
+                }
+            };
+            match tokio::time::timeout(RESET_TIMEOUT, reset).await {
                 // Checked again: the pool may have been retired while the
                 // reset ran. Nothing awaits between this check and the return.
                 Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -177,6 +194,25 @@ where
                 )
                 .emit();
             }
+            0x03 if pkt[1..].eq_ignore_ascii_case(DOLLAR_PROBE) => {
+                let started = Instant::now();
+                write_packet(
+                    stream,
+                    &mut seq,
+                    &err_packet(ER_BAD_FIELD, b"42S22", DOLLAR_PROBE_ERR),
+                )
+                .await?;
+                AuditEvent::new(
+                    env_name,
+                    client_user,
+                    &String::from_utf8_lossy(&pkt[1..]),
+                    AuditDecision::Error,
+                    Some(DOLLAR_PROBE_ERR.into()),
+                    None,
+                    started.elapsed(),
+                )
+                .emit();
+            }
             0x03 => {
                 let sql_bytes = &pkt[1..];
                 let sql = String::from_utf8_lossy(sql_bytes);
@@ -232,6 +268,11 @@ struct Pinned<'a> {
     /// Cleared once a KILL QUERY was sent: if it reached the connection after
     /// the statement ended, the next session must not inherit it.
     reusable: bool,
+    /// The connection needs a reset before the next session: a statement
+    /// may have changed session state (see [`policy::check`]),
+    /// failed or warned (`SHOW WARNINGS` would show it). Always set with
+    /// reset_on_release.
+    dirty: bool,
 }
 
 async fn handle_com_query<S>(
@@ -247,7 +288,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let started = Instant::now();
-    let (decision, effects) = policy::check(sql, pol, &policy::MYSQL_PROFILE);
+    let (decision, effects, clean) = policy::check(sql, pol, &policy::MYSQL_PROFILE);
     if let Some(reason) = decision.reason() {
         // Back off to a char boundary: slicing inside a multibyte char
         // panics, and a panic aborts the daemon.
@@ -282,6 +323,7 @@ where
         pending_db,
         query_timeout,
         reusable,
+        dirty,
     } = backend;
     // Read at error time: the first connect is what records the setting.
     let manager = conn.manager();
@@ -326,6 +368,7 @@ where
             *pending_db = None;
         }
         if let Some(db) = pending_db.as_deref() {
+            *dirty = true;
             if !select_handshake_db(stream, seq, env_name, client_user, conn, db, sql).await? {
                 return Ok(());
             }
@@ -337,6 +380,8 @@ where
     // this statement leaves behind (e.g. IN_TRANS after BEGIN).
     let mut on_success = *txn;
     on_success.apply(&effects, true, &policy::MYSQL_PROFILE);
+    // Stays set on every way out but a clean success, below.
+    let was_dirty = std::mem::replace(dirty, true);
     let id = conn.id();
     let expired = std::sync::atomic::AtomicBool::new(false);
     let ran = with_deadline(
@@ -439,6 +484,7 @@ where
         Ok(rows) => {
             let row_count = rows.unwrap_or(0);
             *txn = on_success;
+            *dirty = was_dirty || conn.get_warnings() > 0 || !clean;
             if replaces_pending {
                 *pending_db = None;
             }
@@ -648,6 +694,11 @@ where
 /// Sent by the `mysql` CLI on every connect, before the user's statement.
 /// Answered here: a round trip to the backend for a banner it shouldn't see.
 const VERSION_COMMENT_PROBE: &[u8] = b"select @@version_comment limit 1";
+
+/// Also sent by the `mysql` CLI on every connect, to learn whether `$$`
+/// quotes strings. The server's answer, which tells it they don't.
+const DOLLAR_PROBE: &[u8] = b"select $$";
+const DOLLAR_PROBE_ERR: &str = "Unknown column '$$' in 'field list'";
 
 fn version_comment_result(status: u16) -> [Vec<u8>; 5] {
     let col = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING)

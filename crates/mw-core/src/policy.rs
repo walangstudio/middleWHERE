@@ -17,7 +17,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace, Word};
 
 use crate::config::Policy;
 
@@ -331,31 +331,218 @@ pub fn is_query(sql: &str, profile: &PolicyProfile) -> bool {
     })
 }
 
+/// MySQL built-ins that only compute a value. Called as `name(`, a bare name
+/// runs the built-in even when a stored function has the same name.
+// ponytail: common ones only; an unlisted pure function just costs a reset.
+const MYSQL_PURE_FUNCS: &[&str] = &[
+    "abs",
+    "avg",
+    "ceil",
+    "ceiling",
+    "char_length",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "connection_id",
+    "count",
+    "curdate",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "curtime",
+    "database",
+    "date",
+    "date_add",
+    "date_format",
+    "date_sub",
+    "datediff",
+    "day",
+    "floor",
+    "format",
+    "from_unixtime",
+    "greatest",
+    "group_concat",
+    "hex",
+    "hour",
+    "if",
+    "ifnull",
+    "instr",
+    "json_extract",
+    "json_unquote",
+    "lcase",
+    "least",
+    "left",
+    "length",
+    "locate",
+    "lower",
+    "lpad",
+    "ltrim",
+    "max",
+    "md5",
+    "min",
+    "minute",
+    "mod",
+    "month",
+    "now",
+    "nullif",
+    "replace",
+    "right",
+    "round",
+    "rpad",
+    "rtrim",
+    "second",
+    "sha1",
+    "sha2",
+    "str_to_date",
+    "substr",
+    "substring",
+    "sum",
+    "timestampdiff",
+    "trim",
+    "ucase",
+    "unix_timestamp",
+    "upper",
+    "utc_timestamp",
+    "version",
+    "year",
+];
+
+/// Words a `(` may follow after a space or comment without calling anything.
+const MYSQL_GROUPING_WORDS: &[&str] = &[
+    "all", "and", "any", "as", "between", "by", "case", "distinct", "else", "exists", "from",
+    "having", "in", "is", "join", "like", "not", "on", "or", "over", "select", "some", "then",
+    "union", "using", "when", "where", "with", "xor",
+];
+
+/// Whether `stmts` leave a MySQL session as they found it: reads only (a
+/// query, SHOW, EXPLAIN without ANALYZE), no locking read, no table function,
+/// and no function outside [`MYSQL_PURE_FUNCS`] (a stored function can set
+/// variables, take locks or create temp tables). A view's body is not seen.
+fn leaves_no_state(stmts: &[Statement]) -> bool {
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            use Statement::*;
+            match s {
+                Query(q) if !matches!(*q.body, SetExpr::Insert(_) | SetExpr::Update(_)) => {
+                    ControlFlow::Continue(())
+                }
+                Explain { analyze: false, .. }
+                | ExplainTable { .. }
+                | ShowCreate { .. }
+                | ShowColumns { .. }
+                | ShowTables { .. }
+                | ShowFunctions { .. }
+                | ShowStatus { .. }
+                | ShowVariables { .. }
+                | ShowVariable { .. }
+                | ShowDatabases { .. }
+                | ShowSchemas { .. }
+                | ShowCollation { .. } => ControlFlow::Continue(()),
+                _ => ControlFlow::Break(()),
+            }
+        }
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if q.locks.is_empty() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<()> {
+            match tf {
+                TableFactor::Table { args: Some(_), .. } | TableFactor::Function { .. } => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Function(f) => match f.name.0.as_slice() {
+                    [name]
+                        if name.quote_style.is_none()
+                            && MYSQL_PURE_FUNCS
+                                .contains(&name.value.to_ascii_lowercase().as_str()) =>
+                    {
+                        ControlFlow::Continue(())
+                    }
+                    _ => ControlFlow::Break(()),
+                },
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    !stmts.is_empty() && stmts.iter().all(|s| s.visit(&mut Finder).is_continue())
+}
+
+/// A `(` after a space or comment that follows a word other than one of
+/// [`MYSQL_GROUPING_WORDS`]: `name (`, `name/**/(` or `` `name` (``.
+fn spaced_call(tokens: &[Token]) -> bool {
+    let mut word = None;
+    let mut gap = false;
+    for t in tokens {
+        match t {
+            Token::Whitespace(_) => {
+                gap = true;
+                continue;
+            }
+            Token::LParen if gap => {
+                if let Some(w) = word {
+                    let w: &Word = w;
+                    if w.quote_style.is_some()
+                        || !MYSQL_GROUPING_WORDS.contains(&w.value.to_ascii_lowercase().as_str())
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        word = match t {
+            Token::Word(w) => Some(w),
+            _ => None,
+        };
+        gap = false;
+    }
+    false
+}
+
 pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision {
     check(sql, policy, profile).0
 }
 
 /// [`evaluate`], plus what each statement does to the session's
-/// transaction, in order, from the same parse.
-pub fn check(sql: &str, policy: &Policy, profile: &PolicyProfile) -> (Decision, Vec<TxnEffect>) {
+/// transaction, in order, and whether allowed `sql` leaves a MySQL session
+/// as it found it, from the same parse. A `name (` with a space or comment
+/// before the parenthesis counts as a stored function: with IGNORE_SPACE
+/// off, MySQL resolves `COUNT (1)` to one.
+pub fn check(
+    sql: &str,
+    policy: &Policy,
+    profile: &PolicyProfile,
+) -> (Decision, Vec<TxnEffect>, bool) {
     // sqlparser cannot tell "not SQL" from "valid MySQL it doesn't model"
     // (DO, GRANT, XA, HANDLER, ...); both are denied, so don't claim either.
     const UNPARSED: Decision = Decision::Deny("statement not supported");
     // Tokenize once: the comment check reads the tokens, the parser reuses them.
     let Ok(tokens) = Tokenizer::new(profile.dialect, sql).tokenize() else {
-        return (UNPARSED, Vec::new());
+        return (UNPARSED, Vec::new(), false);
     };
     if (profile.hidden_code)(&tokens) {
         return (
             Decision::Deny("executable or nested comment not allowed"),
             Vec::new(),
+            false,
         );
     }
+    let spaced = spaced_call(&tokens);
     let Ok(stmts) = Parser::new(profile.dialect)
         .with_tokens(tokens)
         .parse_statements()
     else {
-        return (UNPARSED, Vec::new());
+        return (UNPARSED, Vec::new(), false);
     };
     let effects: Vec<TxnEffect> = stmts.iter().map(txn_effect).collect();
     // The transaction status reported to the client is tracked per
@@ -372,9 +559,12 @@ pub fn check(sql: &str, policy: &Policy, profile: &PolicyProfile) -> (Decision, 
         return (
             Decision::Deny("transaction control must be sent as its own statement"),
             effects,
+            false,
         );
     }
-    (decide(&stmts, policy, profile), effects)
+    let decision = decide(&stmts, policy, profile);
+    let clean = decision.is_allow() && !spaced && leaves_no_state(&stmts);
+    (decision, effects, clean)
 }
 
 fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Decision {
@@ -1069,6 +1259,65 @@ use db",
         }
     }
 
+    #[test]
+    fn leaves_no_state_only_for_plain_reads() {
+        let leaves_no_state = |sql| check(sql, &Policy::ReadWrite, &MYSQL_PROFILE).2;
+        for sql in [
+            "SELECT 1",
+            "select count(*), max(id), CONCAT(a, b) from t where d > NOW() group by a",
+            "SELECT * FROM (SELECT 1 AS x) s JOIN t ON t.id = s.x",
+            "SELECT a FROM t WHERE id IN (1, 2) AND (b = 1 OR c = 2)",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT CONNECTION_ID()",
+            "SELECT /* why */ 1 -- note",
+            "SHOW TABLES",
+            "SHOW WARNINGS",
+            "EXPLAIN SELECT * FROM t",
+            "DESCRIBE t",
+            "SELECT @@session.sql_mode",
+        ] {
+            assert!(leaves_no_state(sql), "{sql}");
+        }
+        for sql in [
+            "USE db",
+            "SET NAMES utf8mb4",
+            "SET SESSION group_concat_max_len = 5",
+            "BEGIN",
+            "SELECT GET_LOCK('x', 1)",
+            "SELECT my_stored_fn(1)",
+            "SELECT LAST_INSERT_ID(5)",
+            "SELECT FOUND_ROWS()",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t WHERE id IN (SELECT f(id) FROM u)",
+            "EXPLAIN ANALYZE SELECT 1",
+            "CREATE TEMPORARY TABLE x (a INT)",
+            "INSERT INTO t VALUES (1)",
+            "SELECT @x := 1",
+            // With IGNORE_SPACE off, each of these may call a stored function.
+            "SELECT COUNT (1)",
+            "SELECT COUNT/**/(1)",
+            "SELECT COUNT\n(1)",
+            "SELECT `count`(1)",
+            "SELECT `count` (1)",
+            "SELECT db.count(1)",
+            "SELECT db.concat('a')",
+            "",
+            "not sql",
+            // Denied: never sent, so never clean.
+            "SELECT 1; SELECT 2",
+        ] {
+            assert!(!leaves_no_state(sql), "{sql}");
+        }
+        // An unreset connection pins these off: a client can't turn them on.
+        for sql in [
+            "SET profiling = 1",
+            "SET SESSION profiling_history_size = 100",
+        ] {
+            assert!(!evaluate(sql, &Policy::ReadOnly).is_allow(), "{sql}");
+            assert!(!leaves_no_state(sql), "{sql}");
+        }
+    }
+
     /// Deny reasons name what was actually refused.
     #[test]
     fn deny_reasons_are_accurate() {
@@ -1359,7 +1608,7 @@ use db",
     }
     impl Run for TxnState {
         fn after(&mut self, sql: &str, ok: bool, profile: &PolicyProfile) {
-            let (_, effects) = check(sql, &Policy::ReadWrite, profile);
+            let (_, effects, _) = check(sql, &Policy::ReadWrite, profile);
             self.apply(&effects, ok, profile);
         }
     }
@@ -1437,7 +1686,7 @@ use db",
         assert!(!m.in_txn, "a failed DDL already committed");
 
         let mut p = TxnState::default();
-        let (_, effects) = check("BEGIN; SELECT 1", &Policy::ReadWrite, &PG_PROFILE);
+        let (_, effects, _) = check("BEGIN; SELECT 1", &Policy::ReadWrite, &PG_PROFILE);
         p.apply(&effects, true, &PG_PROFILE);
         assert!(p.in_txn, "every statement of a batch counts");
     }

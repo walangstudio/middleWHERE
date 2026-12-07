@@ -882,7 +882,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     execute: Option<&[(i32, i16)]>,
 ) -> Result<bool, EngineError> {
     let started = std::time::Instant::now();
-    let (decision, effects) = policy::check(sql, pol, &policy::PG_PROFILE);
+    let (decision, effects, _) = policy::check(sql, pol, &policy::PG_PROFILE);
     if let Decision::Deny(reason) = decision {
         info!(env = env_name, reason, "pg policy DENY");
         AuditEvent::new(

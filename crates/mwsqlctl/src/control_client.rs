@@ -144,6 +144,7 @@ pub fn env_dto(input: &ops::EnvInput) -> EnvInputDto {
         policy: input.policy.clone(),
         listen_port: input.listen_port,
         max_pool: input.max_pool,
+        reset_on_release: input.reset_on_release,
     }
 }
 
@@ -729,6 +730,7 @@ mod tests {
             policy: Policy::ReadOnly,
             listen_port: Some(6055),
             max_pool: Some(12),
+            reset_on_release: true,
         };
         let dto = env_dto(&input);
         assert_eq!(dto.name, "stage");
@@ -740,6 +742,7 @@ mod tests {
         assert_eq!(dto.credential, "ro");
         assert_eq!(dto.listen_port, Some(6055));
         assert_eq!(dto.max_pool, Some(12));
+        assert!(dto.reset_on_release);
     }
 
     #[test]
