@@ -282,6 +282,7 @@ pub struct EnvAddArgs<'a> {
     pub policy: Policy,
     pub listen_port: Option<u16>,
     pub max_pool: Option<u32>,
+    pub reset_on_release: bool,
     pub engine: EngineKind,
 }
 
@@ -298,6 +299,9 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
     }
     check_not_blank("--backend-host", Some(args.backend_host))?;
     check_not_blank("--database", args.default_database)?;
+    if args.reset_on_release && args.engine != EngineKind::MySql {
+        bail!("--reset-on-release applies to mysql envs only");
+    }
     if !cfg.credentials.contains_key(args.credential) {
         bail!("credential {:?} not found", args.credential);
     }
@@ -320,6 +324,7 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
         check_max_pool(n)?;
         pool.max_size = n;
     }
+    pool.reset_on_release = args.reset_on_release;
 
     let token = generate_token();
     let token_for_return = SecretStr::new(token.expose());
@@ -355,6 +360,7 @@ pub struct EnvPatch {
     pub max_pool: Option<u32>,
     pub idle_timeout_secs: Option<u32>,
     pub query_timeout_secs: Option<u32>,
+    pub reset_on_release: Option<bool>,
     pub database: Option<String>,
     pub backend_host: Option<String>,
     pub backend_port: Option<u16>,
@@ -372,6 +378,7 @@ impl EnvPatch {
             && self.max_pool.is_none()
             && self.idle_timeout_secs.is_none()
             && self.query_timeout_secs.is_none()
+            && self.reset_on_release.is_none()
             && self.database.is_none()
             && self.backend_host.is_none()
             && self.backend_port.is_none()
@@ -439,6 +446,9 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
         .envs
         .get_mut(name)
         .ok_or_else(|| anyhow!("env {name:?} not found"))?;
+    if patch.reset_on_release.is_some() && env.engine != EngineKind::MySql {
+        bail!("--reset-on-release applies to mysql envs only");
+    }
     if let Some(p) = patch.listen_port {
         env.listen_port = p;
     }
@@ -450,6 +460,9 @@ pub fn set_env(cfg: &mut Config, name: &str, patch: EnvPatch) -> Result<()> {
     }
     if let Some(s) = patch.query_timeout_secs {
         env.pool.query_timeout_secs = s;
+    }
+    if let Some(f) = patch.reset_on_release {
+        env.pool.reset_on_release = f;
     }
     if let Some(d) = patch.database {
         env.default_database = Some(d);
@@ -729,7 +742,60 @@ mod tests {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: EngineKind::MySql,
+        }
+    }
+
+    /// Off unless asked for; `env set` changes it only when given.
+    #[test]
+    fn reset_on_release_is_off_by_default_and_set_only_when_given() {
+        let mut cfg = cfg_with_cred();
+        add_env(&mut cfg, env_args("off", "c")).unwrap();
+        assert!(!cfg.envs["off"].pool.reset_on_release);
+        let mut args = env_args("on", "c");
+        args.reset_on_release = true;
+        add_env(&mut cfg, args).unwrap();
+        assert!(cfg.envs["on"].pool.reset_on_release);
+
+        let set = |cfg: &mut Config, f| {
+            let patch = EnvPatch {
+                reset_on_release: f,
+                max_pool: Some(3),
+                ..Default::default()
+            };
+            set_env(cfg, "on", patch).unwrap();
+            cfg.envs["on"].pool.reset_on_release
+        };
+        assert!(set(&mut cfg, None), "omitted keeps it");
+        assert!(!set(&mut cfg, Some(false)));
+        assert!(!set(&mut cfg, None));
+        assert!(set(&mut cfg, Some(true)));
+        let only = EnvPatch {
+            reset_on_release: Some(false),
+            ..Default::default()
+        };
+        assert!(!only.is_empty(), "a patch of just this is a change");
+    }
+
+    #[test]
+    fn reset_on_release_is_mysql_only() {
+        let mut cfg = cfg_with_cred();
+        let mut args = env_args("pg", "c");
+        args.engine = EngineKind::Postgres;
+        args.reset_on_release = true;
+        let err = add_env(&mut cfg, args).unwrap_err().to_string();
+        assert!(err.contains("mysql envs only"), "{err}");
+        let mut args = env_args("pg", "c");
+        args.engine = EngineKind::Postgres;
+        add_env(&mut cfg, args).unwrap();
+        for f in [true, false] {
+            let patch = EnvPatch {
+                reset_on_release: Some(f),
+                ..Default::default()
+            };
+            let err = set_env(&mut cfg, "pg", patch).unwrap_err().to_string();
+            assert!(err.contains("mysql envs only"), "{err}");
         }
     }
 

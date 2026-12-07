@@ -155,6 +155,9 @@ impl BastionSession {
         let config = Arc::new(client::Config {
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
             keepalive_max: KEEPALIVE_MAX,
+            // Every channel shares this socket: Nagle delays one session's
+            // small packets behind another's.
+            nodelay: true,
             ..Default::default()
         });
         let captured = Arc::new(RwLock::new(None));

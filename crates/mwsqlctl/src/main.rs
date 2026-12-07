@@ -375,6 +375,12 @@ struct EnvSetArgs {
     /// MySQL cancel briefly uses one more backend login.
     #[arg(long)]
     query_timeout_secs: Option<u32>,
+    /// MySQL: reset every session's connection before the next session, as
+    /// before 0.6.2 (`--reset-on-release` or `=on`/`=off`). Off (the default),
+    /// a session that only read hands it back unreset; see README.
+    #[arg(long, value_name = "on|off", num_args = 0..=1, require_equals = true,
+          default_missing_value = "on", value_parser = clap::builder::BoolishValueParser::new())]
+    reset_on_release: Option<bool>,
     #[arg(long)]
     database: Option<String>,
     /// Drop the default database: the client picks one.
@@ -427,6 +433,10 @@ struct EnvAddArgs {
     listen_port: Option<u16>,
     #[arg(long)]
     max_pool: Option<u32>,
+    /// MySQL: reset every session's connection, not only one that may have
+    /// left state behind. See `env set --reset-on-release`.
+    #[arg(long)]
+    reset_on_release: bool,
     /// Skip the post-add connectivity probe. By default `env add` validates the
     /// new connection and exits non-zero if it can't reach the backend.
     #[arg(long)]
@@ -817,6 +827,7 @@ fn main() -> Result<()> {
                 policy: a.policy.into(),
                 listen_port: a.listen_port,
                 max_pool: a.max_pool,
+                reset_on_release: a.reset_on_release,
             };
             let added: anyhow::Result<NewEnvOutputDto> = if use_channel {
                 let dto = control_client::env_dto(&input);
@@ -861,6 +872,7 @@ fn main() -> Result<()> {
                 max_pool: a.max_pool,
                 idle_timeout_secs: a.idle_timeout_secs,
                 query_timeout_secs: a.query_timeout_secs,
+                reset_on_release: a.reset_on_release,
                 database: a.database,
                 backend_host: a.backend_host,
                 backend_port: a.backend_port,
@@ -1354,6 +1366,53 @@ mod tests {
             }
             _ => panic!("expected cred add"),
         }
+    }
+
+    #[test]
+    fn reset_on_release_flag_parses() {
+        let set = |extra: &[&str]| {
+            let args = [&["mwsqlctl", "env", "set", "e"], extra].concat();
+            match Cli::try_parse_from(args).unwrap().cmd {
+                Cmd::Env(EnvCmd::Set(a)) => a.reset_on_release,
+                _ => panic!("expected env set"),
+            }
+        };
+        assert_eq!(set(&["--max-pool", "2"]), None);
+        assert_eq!(set(&["--reset-on-release"]), Some(true));
+        assert_eq!(set(&["--reset-on-release=on"]), Some(true));
+        assert_eq!(set(&["--reset-on-release=off"]), Some(false));
+        let cli =
+            Cli::try_parse_from(["mwsqlctl", "env", "set", "--reset-on-release", "e"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Env(EnvCmd::Set(a)) if a.name == "e" && a.reset_on_release == Some(true)),
+            "a value needs `=`, so the env name is not taken for one"
+        );
+        assert!(
+            Cli::try_parse_from(["mwsqlctl", "env", "set", "e", "--reset-on-release=maybe"])
+                .is_err()
+        );
+
+        let add = |extra: &[&str]| {
+            let base = [
+                "mwsqlctl",
+                "env",
+                "add",
+                "e",
+                "--backend-host",
+                "h",
+                "--credential",
+                "c",
+            ];
+            match Cli::try_parse_from([&base[..], extra].concat())
+                .unwrap()
+                .cmd
+            {
+                Cmd::Env(EnvCmd::Add(a)) => a.reset_on_release,
+                _ => panic!("expected env add"),
+            }
+        };
+        assert!(!add(&[]));
+        assert!(add(&["--reset-on-release"]));
     }
 
     #[test]

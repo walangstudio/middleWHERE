@@ -246,6 +246,7 @@ fn run(backend: &Backend, desired: &Manifest, action: Action, secrets: &mut Secr
                 policy: Policy::ReadOnly,
                 listen_port: e.listen_port,
                 max_pool: e.max_pool,
+                reset_on_release: e.reset_on_release.unwrap_or(false),
             })?;
             // The minted token is dropped: tokens never pass through apply.
             eprintln!(

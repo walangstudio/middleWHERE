@@ -266,6 +266,11 @@ pub struct PoolSettings {
     /// Cancel a statement on the backend after this long (0 = never).
     #[serde(default)]
     pub query_timeout_secs: u32,
+    /// MySQL: reset every session's connection before the next session.
+    /// Off, a session that only read hands it back unreset, and some session
+    /// state can carry over; see the CHANGELOG for 0.6.2.
+    #[serde(default)]
+    pub reset_on_release: bool,
 }
 
 impl Default for PoolSettings {
@@ -274,6 +279,7 @@ impl Default for PoolSettings {
             max_size: 16,
             idle_timeout_secs: 300,
             query_timeout_secs: 0,
+            reset_on_release: false,
         }
     }
 }
@@ -454,6 +460,39 @@ mod migrate_tests {
         let back = migrate(v).expect("v2 passes through");
         assert_eq!(back.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(back.envs["e"].engine, EngineKind::MySql);
+    }
+
+    /// A config sealed before 0.6.2 has no `reset_on_release`: it loads as
+    /// off, so clean sessions skip the reset.
+    #[test]
+    fn config_without_reset_on_release_loads_with_it_off() {
+        let mut cfg = one_env_config();
+        cfg.envs.get_mut("e").unwrap().pool.reset_on_release = true;
+        let mut v = ciborium::Value::serialized(&cfg).unwrap();
+        let ciborium::Value::Map(top) = &mut v else {
+            panic!("config is a map")
+        };
+        let (_, ciborium::Value::Map(envs)) = top
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some("envs"))
+            .unwrap()
+        else {
+            panic!("envs is a map")
+        };
+        let ciborium::Value::Map(env) = &mut envs[0].1 else {
+            panic!("env is a map")
+        };
+        let (_, ciborium::Value::Map(pool)) = env
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some("pool"))
+            .unwrap()
+        else {
+            panic!("pool is a map")
+        };
+        let before = pool.len();
+        pool.retain(|(k, _)| k.as_text() != Some("reset_on_release"));
+        assert_eq!(pool.len(), before - 1);
+        assert!(!migrate(v).unwrap().envs["e"].pool.reset_on_release);
     }
 
     #[test]

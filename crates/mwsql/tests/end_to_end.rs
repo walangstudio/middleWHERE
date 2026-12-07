@@ -55,6 +55,7 @@ async fn client_chain() {
             policy: Policy::ReadOnly,
             listen_port: Some(listen_port),
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )

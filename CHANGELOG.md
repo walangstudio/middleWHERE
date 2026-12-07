@@ -5,6 +5,55 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.2] - 2026-12-07
+
+Back-to-back sessions over a bastion no longer wait for a reset between
+them.
+
+Upgrade note: the admin control protocol is now v4. Run the same version of
+`mwsqlctl` and `mwsqld`, and restart the service after upgrading. Every
+existing MySQL env, and every new one, skips the reset after a session that
+only read (see Changed). Some session state can then reach the next session
+on that connection. To keep the 0.6.1 behaviour, a reset after every
+session, run `mwsqlctl env set <env> --reset-on-release` for each env, or
+put `reset_on_release = true` in its `apply` file.
+
+### Added
+
+- **Per-env `reset_on_release` (MySQL, off by default).** `env add
+  --reset-on-release`, `env set <env> --reset-on-release` (`=off` to undo),
+  or `reset_on_release = true` in an `apply` file. On, every session's
+  connection is reset before the next session, as in 0.6.1. Changing it
+  replaces the env's pool. Postgres envs refuse it.
+
+### Changed
+
+- **A MySQL session that only read hands its connection back unreset.**
+  No reset and no pin, so no backend traffic: over a bastion whose channels
+  slow each other down, the next session no longer queues behind the reset.
+  Only read, here: `SELECT`, `SHOW`, `EXPLAIN` without `ANALYZE` or
+  `DESCRIBE`, no locking read, no table function, only common built-in
+  functions called as `name(`, no warning, no error, no handshake database
+  other than the env's and no `USE` or `COM_INIT_DB`. Anything else in the
+  session gets the usual reset, and a timed-out statement still closes the
+  connection. Such pools also pin `profiling = 0` and
+  `profiling_history_size = 0`. What can carry over to the next session on
+  that connection (same env, same backend login): whatever a view or stored
+  function reached from a clean-looking `SELECT` leaves behind (a
+  `GET_LOCK`, a user variable, a temporary table), the session status
+  counters, and `FOUND_ROWS()` / `ROW_COUNT()`. Turn on `reset_on_release`
+  for an env where that matters.
+- The `mysql` CLI's `select $$` probe is answered by the proxy with the
+  server's own error (1054). One round trip less per CLI session, and no
+  WARN in the log for it.
+- The SSH connection to a bastion sends small packets at once (TCP_NODELAY)
+  instead of batching them. 10 parallel sessions at `max_pool = 3` went from
+  about 10.8 s to 7.9 s.
+- `env list` appends `reset_on_release=` to MySQL env lines, so
+  `query_timeout=` is no longer the last field. 0.6.0 already moved `port=`
+  off the end. Scripts should match fields on the `key=` prefix, not by
+  position.
+
 ## [0.6.1] - 2026-12-05
 
 Short sessions over a bastion are several times faster.

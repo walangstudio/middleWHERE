@@ -127,6 +127,8 @@ pub struct EnvSpec {
     pub idle_timeout_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_on_release: Option<bool>,
 }
 
 /// `"read-only"`, `"read-write"`, or a table of what is allowed.
@@ -307,6 +309,8 @@ pub fn export(cfg: &Config) -> Manifest {
                 max_pool: Some(e.pool.max_size),
                 idle_timeout_secs: Some(e.pool.idle_timeout_secs),
                 query_timeout_secs: Some(e.pool.query_timeout_secs),
+                reset_on_release: (e.engine == EngineKind::MySql)
+                    .then_some(e.pool.reset_on_release),
             };
             (name.clone(), spec)
         })
@@ -705,6 +709,14 @@ fn env_diff(c: &EnvSpec, d: &EnvSpec) -> (EnvPatch, Vec<String>) {
         what.push(format!("query_timeout_secs {c_query} -> {d_query}"));
         patch.query_timeout_secs = Some(d_query);
     }
+    let (c_reset, d_reset) = (
+        c.reset_on_release.unwrap_or(false),
+        d.reset_on_release.unwrap_or(false),
+    );
+    if c_reset != d_reset {
+        what.push(format!("reset_on_release {c_reset} -> {d_reset}"));
+        patch.reset_on_release = Some(d_reset);
+    }
     (patch, what)
 }
 
@@ -812,6 +824,9 @@ fn check_file(current: &Manifest, desired: &Manifest) -> Result<()> {
         }
         if e.max_pool == Some(0) {
             bail!("env {name}: max_pool must be at least 1");
+        }
+        if e.reset_on_release.is_some() && e.engine != EngineKind::MySql {
+            bail!("env {name}: reset_on_release applies to mysql envs only");
         }
         let has_cred = desired.credentials.contains_key(&e.credential)
             || current.credentials.contains_key(&e.credential);
@@ -958,6 +973,46 @@ mod tests {
         assert!(matches!(actions[6], Action::SetPolicy(n, PolicyTarget::ReadWrite) if n == "new"));
         assert!(p.allows_writes());
         assert!(p.replaces_pins(&current));
+    }
+
+    /// Absent means off. A new env gets it from `env add`, not a later set.
+    #[test]
+    fn reset_on_release_round_trips_and_plans() {
+        let mut cfg = sample();
+        assert_eq!(export(&cfg).envs["prod"].reset_on_release, None, "postgres");
+        let mut pg = export(&cfg);
+        pg.envs.get_mut("prod").unwrap().reset_on_release = Some(false);
+        let err = plan(&export(&cfg), &pg).unwrap_err().to_string();
+        assert!(err.contains("mysql envs only"), "{err}");
+
+        let prod = cfg.envs.get_mut("prod").unwrap();
+        prod.engine = EngineKind::MySql;
+        prod.pool.reset_on_release = true;
+        let current = export(&cfg);
+        assert_eq!(current.envs["prod"].reset_on_release, Some(true));
+
+        let mut want = current.clone();
+        want.envs.get_mut("prod").unwrap().reset_on_release = None;
+        want.envs.insert(
+            "new".into(),
+            EnvSpec {
+                listen_port: None,
+                reset_on_release: Some(true),
+                ..want.envs["prod"].clone()
+            },
+        );
+        let p = plan(&current, &want).unwrap();
+        let actions: Vec<&Action> = p.changes.iter().map(|c| &c.action).collect();
+        assert!(
+            matches!(actions[0], Action::SetEnv(n, patch) if n == "prod" && patch.reset_on_release == Some(false)),
+            "{actions:?}"
+        );
+        assert!(matches!(actions[1], Action::AddEnv(n) if n == "new"));
+        assert_eq!(actions.len(), 2, "{actions:?}");
+
+        let mut same = current.clone();
+        same.envs.get_mut("prod").unwrap().reset_on_release = Some(true);
+        assert!(plan(&current, &same).unwrap().changes.is_empty());
     }
 
     #[test]

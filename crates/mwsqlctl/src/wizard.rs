@@ -513,6 +513,7 @@ fn prompt_env_input(creds: &[String], bastions: &[String]) -> Result<PendingEnv>
             policy,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
         },
         new_login,
         created_cred: None,

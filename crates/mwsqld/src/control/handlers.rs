@@ -408,6 +408,7 @@ async fn add_env_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, dto: EnvInputDto
                     policy: dto.policy.clone(),
                     listen_port: dto.listen_port,
                     max_pool: dto.max_pool,
+                    reset_on_release: dto.reset_on_release,
                     engine: dto.engine,
                 },
             )
@@ -972,6 +973,7 @@ mod tests {
             policy: Policy::ReadOnly,
             listen_port: Some(0),
             max_pool: None,
+            reset_on_release: false,
         }
     }
 
@@ -1113,6 +1115,73 @@ mod tests {
         .await;
         assert!(matches!(&resp, Response::Ok), "{resp:?}");
         assert_eq!(daemon.env_count().await, 1, "the env is served again");
+    }
+
+    /// Online: `env add --reset-on-release` and `env set` with it omitted, on and
+    /// off persist, and each set replaces the live pool with one built for
+    /// the new value, retiring the old.
+    #[tokio::test]
+    async fn reset_on_release_add_and_set_live() {
+        use mw_net::engine::mysql::MySqlBackend;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (daemon, _tmp) = empty_daemon().await;
+        let resp = dispatch(&daemon, &peer(), Request::AddCred(cred_dto("c"))).await;
+        assert!(matches!(&resp, Response::Ok), "{resp:?}");
+        let mut dto = env_dto("e", "c");
+        dto.reset_on_release = true;
+        let resp = dispatch(&daemon, &peer(), Request::AddEnv(dto)).await;
+        assert!(matches!(&resp, Response::Token(_)), "{resp:?}");
+
+        let live = || async {
+            daemon.envs.lock().await["e"]
+                .current
+                .borrow()
+                .backend
+                .clone()
+        };
+        let pool_flag = |b: &Arc<dyn mw_net::engine::Backend>| {
+            let pool = &b.as_any().downcast_ref::<MySqlBackend>().unwrap().0;
+            pool.manager().reset_on_release()
+        };
+        let saved = || {
+            load_config(&daemon.state_dir, &daemon.ks).unwrap().envs["e"]
+                .pool
+                .reset_on_release
+        };
+        assert!(saved());
+        assert!(pool_flag(&live().await));
+
+        for (patch, want) in [
+            (None, true),
+            (Some(false), false),
+            (None, false),
+            (Some(true), true),
+        ] {
+            let before = live().await;
+            let resp = dispatch(
+                &daemon,
+                &peer(),
+                Request::SetEnv {
+                    name: "e".into(),
+                    patch: mw_core::mutate::EnvPatch {
+                        reset_on_release: patch,
+                        idle_timeout_secs: Some(60),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+            assert!(matches!(&resp, Response::Ok), "{patch:?}: {resp:?}");
+            assert_eq!(saved(), want, "{patch:?}");
+            let after = live().await;
+            assert!(!Arc::ptr_eq(&before, &after), "{patch:?}: pool replaced");
+            assert_eq!(pool_flag(&after), want, "{patch:?}");
+            let old = &before.as_any().downcast_ref::<MySqlBackend>().unwrap().0;
+            assert!(
+                old.manager().retired.load(Relaxed),
+                "{patch:?}: old pool retired"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1545,6 +1614,7 @@ JDYL6e9lp+0W8APHgUQyAAAACXRlc3Qtb25seQECAwQ=
                     policy: Policy::ReadOnly,
                     listen_port: Some(0),
                     max_pool: None,
+                    reset_on_release: false,
                     engine: EngineKind::MySql,
                 },
             )?;

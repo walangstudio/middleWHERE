@@ -161,6 +161,7 @@ fn cred_rm_rejected_when_env_references_it() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -199,6 +200,7 @@ fn bastion_rm_rejected_when_env_references_it() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -225,6 +227,7 @@ fn env_add_assigns_unique_ports_and_returns_a_token() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -242,6 +245,7 @@ fn env_add_assigns_unique_ports_and_returns_a_token() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -283,6 +287,7 @@ fn env_add_rejects_invalid_refs() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -303,6 +308,7 @@ fn env_add_rejects_invalid_refs() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -327,6 +333,7 @@ fn env_rotate_token_invalidates_old() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -361,6 +368,7 @@ fn policy_read_write_requires_confirmation() {
             policy: Policy::ReadOnly,
             listen_port: None,
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -424,6 +432,7 @@ fn grant_rotates_token_and_reports_port() {
             policy: Policy::ReadOnly,
             listen_port: Some(6055),
             max_pool: None,
+            reset_on_release: false,
             engine: Default::default(),
         },
     )
@@ -469,4 +478,90 @@ fn backup_present_after_first_mutation() {
     assert!(!tmp.path().join(mw_core::state::CONFIG_BACKUP_NAME).exists());
     cred::add(tmp.path(), &ks, "c", "u", SecretStr::new("p")).unwrap();
     assert!(tmp.path().join(mw_core::state::CONFIG_BACKUP_NAME).exists());
+}
+
+/// Offline (no service): `env add --reset-on-release`, `env set` with it
+/// omitted, on and off, `env list`, and an export/apply round trip that
+/// creates an env with it on. Postgres envs reject it and don't show it.
+#[test]
+fn reset_on_release_offline() {
+    use mwsqlctl::apply::{apply, export_toml, parse, ApplyOpts};
+    use mwsqlctl::backend::Backend;
+    use mwsqlctl::ops::{EnvInput, Target};
+
+    let (tmp, ks) = fresh_state();
+    cred::add(tmp.path(), &ks, "c", "u", SecretStr::new("p")).unwrap();
+    let backend = Backend::Direct(Target {
+        state_dir: tmp.path(),
+        ks: &ks,
+    });
+    let input = |name: &str, port, reset_on_release| EnvInput {
+        name: name.into(),
+        backend_host: "h".into(),
+        backend_port: None,
+        engine: Default::default(),
+        database: None,
+        bastion: None,
+        credential: "c".into(),
+        policy: Policy::ReadOnly,
+        listen_port: Some(port),
+        max_pool: None,
+        reset_on_release,
+    };
+    backend.add_env(input("on", 6101, true)).unwrap();
+    backend.add_env(input("off", 6102, false)).unwrap();
+    let reset = |name: &str| load(tmp.path(), &ks).envs[name].pool.reset_on_release;
+    assert!(reset("on") && !reset("off"));
+
+    let set = |f| {
+        let patch = mw_core::mutate::EnvPatch {
+            reset_on_release: f,
+            idle_timeout_secs: Some(60),
+            ..Default::default()
+        };
+        backend.set_env("on", patch).unwrap();
+        reset("on")
+    };
+    assert!(set(None), "omitted keeps it");
+    assert!(!set(Some(false)));
+    assert!(!set(None));
+    assert!(set(Some(true)));
+
+    let pg = |reset_on_release| EnvInput {
+        engine: mw_core::config::EngineKind::Postgres,
+        ..input("pg", 6104, reset_on_release)
+    };
+    let err = backend.add_env(pg(true)).unwrap_err().to_string();
+    assert!(err.contains("mysql envs only"), "{err}");
+    backend.add_env(pg(false)).unwrap();
+
+    let rows = backend.rows(2).unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r.starts_with("pg\t") && !r.contains("reset_on_release")));
+    assert!(rows
+        .iter()
+        .any(|r| r.starts_with("on\t") && r.ends_with("\treset_on_release=on")));
+    assert!(rows
+        .iter()
+        .any(|r| r.starts_with("off\t") && r.ends_with("\treset_on_release=off")));
+
+    let text = export_toml(&backend).unwrap();
+    assert!(text.contains("reset_on_release = true"), "{text}");
+    let text = format!(
+        "{text}\n[envs.new]\nengine = \"mysql\"\nbackend_host = \"h\"\ncredential = \"c\"\n\
+         listen_port = 6103\nreset_on_release = true\n"
+    );
+    let opts = || ApplyOpts {
+        dry_run: false,
+        confirm_writes: false,
+        replace_host_keys: false,
+    };
+    assert!(apply(&backend, &parse(&text).unwrap(), opts()).unwrap());
+    assert!(reset("new"), "apply's env add carries it");
+    let again = parse(&export_toml(&backend).unwrap()).unwrap();
+    assert!(
+        !apply(&backend, &again, opts()).unwrap(),
+        "round trip is stable"
+    );
 }
