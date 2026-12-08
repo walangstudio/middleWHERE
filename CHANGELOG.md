@@ -51,6 +51,8 @@ versions are fixes only.
   - macOS: `dscl . -read /Groups/middlewhere-admins GroupMembership`,
     `sudo dscl . -delete /Groups/middlewhere-admins GroupMembership <user>`
   - Windows: `net localgroup middlewhere-admins`, `net localgroup middlewhere-admins <user> /delete`
+- A MySQL statement refused for a comment, an `@` variable or a number now gets a
+  message that says which of them it was and what to write instead.
 - **`init` and `install-service` refuse an `mwsqld` that anyone but root (Windows:
   administrators) can replace**, or whose path the service files cannot hold, and
   print what to do. On Windows `init` also refuses to start an existing service

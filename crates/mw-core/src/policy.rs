@@ -36,7 +36,7 @@ pub struct PolicyProfile {
     safe_set_vars: &'static [&'static str],
     /// Text the backend executes but sqlparser reads as a comment. Checked on
     /// the tokens before parsing; the AST can't see it.
-    hidden_code: fn(&[Token]) -> bool,
+    hidden_code: fn(&[Token]) -> Option<&'static str>,
     /// Client charsets the session may switch to. See [`MYSQL_CHARSETS`].
     safe_charsets: &'static [&'static str],
     /// `x.f` and `(x).f` call the function `f` when `x` has no such column.
@@ -70,28 +70,40 @@ pub struct PolicyProfile {
 /// - `INTO@a`: a keyword and a variable to MySQL;
 /// - `1.5INTO`: a number and a keyword to MySQL;
 /// - `1e5L`: the L is sqlparser's number suffix, to MySQL it starts a word.
-fn mysql_hidden_code(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| match t {
+fn mysql_hidden_code(tokens: &[Token]) -> Option<&'static str> {
+    tokens.iter().enumerate().find_map(|(i, t)| match t {
         Token::Whitespace(Whitespace::MultiLineComment(c)) => {
-            c.starts_with('!')
-                || c.starts_with("M!")
-                || c.contains("/*")
-                || (c.starts_with('+') && c.to_ascii_lowercase().contains("set_var"))
+            if c.starts_with('!') || c.starts_with("M!") {
+                Some("a /*! comment that MySQL runs is not allowed")
+            } else if c.contains("/*") {
+                Some("a comment inside a comment is not allowed")
+            } else if c.starts_with('+') && c.to_ascii_lowercase().contains("set_var") {
+                Some("the SET_VAR hint is not allowed")
+            } else {
+                None
+            }
         }
         Token::Whitespace(Whitespace::SingleLineComment { prefix, comment }) => {
-            prefix == "--"
+            let code = prefix == "--"
                 && comment
                     .chars()
                     .next()
                     // ASCII only: MySQL ignores Unicode spaces here.
-                    .is_some_and(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+                    .is_some_and(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control());
+            code.then_some("a -- comment needs a space after the --")
         }
         Token::Word(w) if w.quote_style.is_none() => {
             let before = i.checked_sub(1).map(|i| &tokens[i]);
-            !is_mysql_word(&w.value, before)
+            if is_mysql_word(&w.value, before) {
+                None
+            } else if w.value.contains('@') {
+                Some("write an @ variable as a plain name with a space around it")
+            } else {
+                Some("put a space between a number and the word after it")
+            }
         }
-        Token::Number(_, long) => *long,
-        _ => false,
+        Token::Number(_, true) => Some("put a space between a number and the word after it"),
+        _ => None,
     })
 }
 
@@ -116,8 +128,8 @@ fn is_mysql_word(word: &str, before: Option<&Token>) -> bool {
 }
 
 /// Postgres gets [`crate::pg_text::canonical`] text, which holds no comments.
-fn no_hidden_code(_: &[Token]) -> bool {
-    false
+fn no_hidden_code(_: &[Token]) -> Option<&'static str> {
+    None
 }
 
 /// Functions that read the filesystem or shell out. Denied anywhere in any
@@ -578,12 +590,8 @@ pub fn check(
     let Ok(tokens) = Tokenizer::new(profile.dialect, sql).tokenize() else {
         return (UNPARSED, Vec::new(), Leaves::MaybeState);
     };
-    if (profile.hidden_code)(&tokens) {
-        return (
-            Decision::Deny("ambiguous comment, @ variable or number not allowed"),
-            Vec::new(),
-            Leaves::MaybeState,
-        );
+    if let Some(reason) = (profile.hidden_code)(&tokens) {
+        return (Decision::Deny(reason), Vec::new(), Leaves::MaybeState);
     }
     let spaced = spaced_call(&tokens);
     let (allow_dml, ..) = policy.allowed();
@@ -1710,6 +1718,26 @@ mod tests {
     fn mysql_nested_comment_denied() {
         // MySQL ends the comment at the first `*/` and runs LOAD_FILE.
         deny("SELECT 1 /* /* */ , LOAD_FILE('/etc/passwd') # */");
+    }
+
+    #[test]
+    fn hidden_code_refusals_say_what_to_change() {
+        for (sql, says) in [
+            ("SELECT 1 /*!50000 , 2 */", "/*!"),
+            ("SELECT 1 /*M!100000 , 2 */", "/*!"),
+            ("SELECT 1 /* /* */ */", "inside a comment"),
+            ("SELECT /*+ SET_VAR(sort_buffer_size=1) */ 1", "SET_VAR"),
+            ("SELECT 1 --1", "after the --"),
+            ("SELECT @;", "@ variable"),
+            ("SELECT 1 INTO@a", "@ variable"),
+            ("SELECT 1.5INTO", "number"),
+            ("SELECT 1e5L", "number"),
+        ] {
+            match evaluate(sql, &Policy::ReadWrite) {
+                Decision::Deny(reason) => assert!(reason.contains(says), "{sql}: {reason}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
     }
 
     #[test]
