@@ -375,7 +375,7 @@ fn policy_read_write_requires_confirmation() {
     .unwrap();
     let err =
         policy::set(tmp.path(), &ks, "e", policy::PolicyTarget::ReadWrite, false).unwrap_err();
-    assert!(err.to_string().contains("--i-know-what-im-doing"));
+    assert!(err.to_string().contains("--yolo"));
 
     policy::set(tmp.path(), &ks, "e", policy::PolicyTarget::ReadWrite, true).unwrap();
     let cfg = load(tmp.path(), &ks);

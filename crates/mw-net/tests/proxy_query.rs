@@ -703,6 +703,20 @@ async fn empty_handshake_database_means_none() {
     assert_ne!(command(&mut s, 0x03, b"SELECT 1").await[0], 0xFF);
 }
 
+/// The same URL without its database: drop the path, keep any options.
+fn without_db(url: &str) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let base = match mysql_async::Opts::from_url(url).unwrap().db_name() {
+        Some(db) => base.strip_suffix(db).unwrap_or(base),
+        None => base,
+    };
+    if query.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{query}")
+    }
+}
+
 /// With no default database, a session that picked one still hands its
 /// connection on, with no database selected. The `mysql` CLI's banner probe
 /// is answered by the proxy.
@@ -712,18 +726,7 @@ async fn picked_database_is_cleared_for_the_next_session() {
         eprintln!("skipping: MYSQL_TEST_URL not set");
         return;
     };
-    // The same URL without its database: drop the path, keep any options.
-    let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-    let base = match mysql_async::Opts::from_url(&url).unwrap().db_name() {
-        Some(db) => base.strip_suffix(db).unwrap_or(base),
-        None => base,
-    };
-    let no_db = if query.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{query}")
-    };
-    let addr = spawn_proxy(&no_db, 1).await;
+    let addr = spawn_proxy(&without_db(&url), 1).await;
 
     let mut a = client(addr).await;
     let banner: String = a
@@ -835,10 +838,10 @@ fn is_reset_and_pin(traffic: &[(u64, String, String)]) -> bool {
         && traffic.iter().any(|e| e.2.starts_with("SET NAMES utf8mb4"))
 }
 
-/// By default (no reset_on_release), a session that only read hands its connection back
-/// with no backend traffic at all: no COM_RESET_CONNECTION, no pin. Anything
-/// that may have left state (a SET, SET NAMES, a warning, an error, a
-/// handshake or COM_INIT_DB database) still gets both, even when the session
+/// By default (no reset_on_release), a session that only read or picked a
+/// database hands its connection back with no backend traffic at all: no
+/// COM_RESET_CONNECTION, no pin. Anything that may have left other state (a
+/// SET, SET NAMES, a warning, an error) still gets both, even when the session
 /// ended on a clean statement, and the next session sees none of it. A
 /// timed-out statement still retires the connection.
 #[tokio::test]
@@ -893,7 +896,6 @@ async fn clean_session_skips_the_reset() {
         ("SET NAMES utf8mb4", None, false),
         ("SELECT CAST('x' AS SIGNED)", None, true),
         ("SELECT * FROM mw_no_such_table", Some(1146), false),
-        ("USE mw_fast_db", None, false),
     ] {
         let mut c = client(addr).await;
         assert_eq!(conn_id(&mut c).await, id, "{dirty}: reused");
@@ -951,7 +953,7 @@ async fn clean_session_skips_the_reset() {
     .await
     .unwrap();
     let traffic = release_traffic(&mut admin, &pool, c, id).await;
-    assert!(is_reset_and_pin(&traffic), "handshake db: {traffic:?}");
+    assert!(traffic.is_empty(), "handshake db: {traffic:?}");
 
     // COM_INIT_DB.
     let last = backend_log(&mut admin, id).await.last().unwrap().0;
@@ -964,7 +966,10 @@ async fn clean_session_skips_the_reset() {
         .into_iter()
         .filter(|e| e.0 > last)
         .collect();
-    assert!(is_reset_and_pin(&traffic), "COM_INIT_DB: {traffic:?}");
+    assert!(
+        traffic.len() == 1 && traffic[0].2 == "USE `mw_fast_db`",
+        "COM_INIT_DB: {traffic:?}"
+    );
 
     // A timeout still closes the connection.
     let limits = mw_net::idle::SessionLimits {
@@ -1207,5 +1212,891 @@ async fn unreset_connection_pins_profiling_off() {
         (profiling, history),
         (0, 0),
         "profiling history carried over"
+    );
+}
+
+/// Run a one-column, one-row query on a raw client. None is SQL NULL.
+async fn raw_value(s: &mut tokio::net::TcpStream, sql: &str) -> Option<String> {
+    let mut seq = SequenceCounter::default();
+    write_packet(s, &mut seq, &[b"\x03", sql.as_bytes()].concat())
+        .await
+        .unwrap();
+    let first = read_packet(s, &mut seq).await.unwrap();
+    assert_eq!(first, [1], "{sql}: expected one column");
+    // Column definition, EOF, the row, EOF.
+    let mut p = Vec::new();
+    for _ in 0..4 {
+        p.push(read_packet(s, &mut seq).await.unwrap());
+    }
+    let row = &p[2];
+    (row[0] != 0xFB).then(|| String::from_utf8(row[1..].to_vec()).unwrap())
+}
+
+/// One session of a raw client, so that the test picks its first command (a
+/// driver sends its own): `cmds` as (command byte, body, expected ERR code or
+/// 0 for OK), then its DATABASE() and CONNECTION_ID(). Returns them once the
+/// connection is back in the pool (max_pool 1).
+async fn raw_session(
+    addr: std::net::SocketAddr,
+    pool: &BackendPool,
+    db: Option<&str>,
+    cmds: &[(u8, &str, u16)],
+) -> (Option<String>, u32) {
+    let mut s = raw_client(addr, db.map(str::as_bytes)).await;
+    for (cmd, body, err) in cmds {
+        let reply = command(&mut s, *cmd, body.as_bytes()).await;
+        match err {
+            0 => assert_eq!(reply[0], 0x00, "{body}: {reply:?}"),
+            code => assert_eq!(err_code(&reply), *code, "{body}"),
+        }
+    }
+    let on = raw_value(&mut s, "SELECT DATABASE()").await;
+    let id = raw_value(&mut s, "SELECT CONNECTION_ID()").await.unwrap();
+    drop(s);
+    returned(pool).await;
+    (on, id.parse().unwrap())
+}
+
+/// [`raw_session`] on connection `id`, and how many `USE`s and how many pins
+/// (one per reset or COM_CHANGE_USER) the backend ran for it, release included.
+async fn counted_session(
+    admin: &mut Conn,
+    addr: std::net::SocketAddr,
+    pool: &BackendPool,
+    id: u32,
+    db: Option<&str>,
+    cmds: &[(u8, &str, u16)],
+) -> (Option<String>, usize, usize) {
+    let last = backend_log(admin, id).await.last().unwrap().0;
+    let (on, got) = raw_session(addr, pool, db, cmds).await;
+    assert_eq!(got, id, "{db:?} {cmds:?}: the connection is reused");
+    let log = backend_log(admin, id).await;
+    let count = |what: &str| {
+        log.iter()
+            .filter(|e| e.0 > last && e.2.starts_with(what))
+            .count()
+    };
+    (on, count("USE "), count("SET NAMES utf8mb4"))
+}
+
+/// Make the pooled connection's last `USE` too old to skip the next one.
+async fn age_database(pool: &BackendPool) {
+    pool.get().await.unwrap().db_checked = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(61))
+        .expect("the machine has been up for a minute");
+}
+
+const TRACK_DBS: &str = "CREATE DATABASE IF NOT EXISTS mw_td_a; \
+    CREATE DATABASE IF NOT EXISTS mw_td_b; \
+    CREATE DATABASE IF NOT EXISTS `mw_td``q`";
+
+/// A session that only picked a database leaves the connection on it, with no
+/// traffic. The next one is moved only if it wants another database, and never
+/// runs anything on the one it found.
+#[tokio::test]
+async fn picked_database_stays_until_a_session_wants_another() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    admin.query_drop(TRACK_DBS).await.unwrap();
+    let limits = mw_net::idle::SessionLimits::default();
+    let (a, b, q) = (Some("mw_td_a"), Some("mw_td_b"), Some("mw_td`q"));
+
+    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits, false).await;
+    let (on, id) = raw_session(addr, &pool, None, &[]).await;
+    assert_eq!(on, None);
+    let use_b = [(0x03, "USE mw_td_b", 0)];
+    let use_q = [(0x03, "USE `mw_td``q`", 0)];
+    let init_a = [(0x02, "mw_td_a", 0)];
+    for (db, cmds, want, uses, pins) in [
+        (a, &[][..], a, 1, 0),
+        (a, &[], a, 0, 0),
+        (b, &[], b, 1, 0),
+        // Only COM_CHANGE_USER leaves a database for none.
+        (None, &[], None, 0, 1),
+        (None, &[], None, 0, 0),
+        (None, &init_a, a, 1, 0),
+        (a, &[], a, 0, 0),
+        (None, &use_b, b, 1, 0),
+        (b, &[], b, 0, 0),
+        (None, &use_q, q, 1, 0),
+        (q, &[], q, 0, 0),
+    ] {
+        let got = counted_session(&mut admin, addr, &pool, id, db, cmds).await;
+        assert_eq!(
+            (got.0.as_deref(), got.1, got.2),
+            (want, uses, pins),
+            "{db:?} {cmds:?}"
+        );
+    }
+    // A failed first USE does not leave the session on the database it found,
+    // and a session that also left other state is still reset. Not counted:
+    // performance_schema keeps 10 statements per connection.
+    for (cmds, want) in [
+        (&[(0x02, "mw_no_such_db", 1049)][..], None),
+        (
+            &[
+                (0x03, "BEGIN", 0),
+                (0x03, "USE mw_td_b", 0),
+                (0x03, "ROLLBACK", 0),
+            ],
+            b,
+        ),
+        (
+            &[
+                (0x03, "USE mw_td_a", 0),
+                (0x03, "SET time_zone = '+05:00'", 0),
+            ],
+            a,
+        ),
+        // The USE does not hide the SET before it.
+        (
+            &[
+                (0x03, "SET time_zone = '+05:00'", 0),
+                (0x03, "USE mw_td_a", 0),
+            ],
+            a,
+        ),
+    ] {
+        raw_session(addr, &pool, a, &[]).await;
+        let got = raw_session(addr, &pool, None, cmds).await;
+        assert_eq!((got.0.as_deref(), got.1), (want, id), "{cmds:?}");
+        let mut s = raw_client(addr, None).await;
+        let tz = raw_value(&mut s, "SELECT @@session.time_zone").await;
+        assert_ne!(tz.as_deref(), Some("+05:00"), "time_zone leaked");
+        assert_eq!(raw_value(&mut s, "SELECT DATABASE()").await, None);
+        drop(s);
+        returned(&pool).await;
+    }
+
+    // With a default database, a session that names none is on it.
+    let default_db: String = admin
+        .query_first("SELECT DATABASE()")
+        .await
+        .unwrap()
+        .unwrap();
+    let default = Some(default_db.as_str());
+    let (addr, pool) = spawn_proxy_pool(&url, 1, limits, false).await;
+    let (on, id) = raw_session(addr, &pool, None, &[]).await;
+    assert_eq!(on.as_deref(), default);
+    for (db, want, uses) in [
+        (a, a, 1),
+        (None, default, 1),
+        (None, default, 0),
+        (b, b, 1),
+        (default, default, 1),
+    ] {
+        let got = counted_session(&mut admin, addr, &pool, id, db, &[]).await;
+        assert_eq!((got.0.as_deref(), got.1, got.2), (want, uses, 0), "{db:?}");
+    }
+    raw_session(addr, &pool, a, &[]).await;
+    let got = raw_session(addr, &pool, None, &[(0x02, "mw_no_such_db", 1049)]).await;
+    assert_eq!((got.0.as_deref(), got.1), (default, id), "failed first USE");
+
+    // reset_on_release: reset and back on the default after every session.
+    let (addr, pool) = spawn_proxy_pool(&url, 1, limits, true).await;
+    let (_, id) = raw_session(addr, &pool, None, &[]).await;
+    let got = counted_session(&mut admin, addr, &pool, id, a, &[]).await;
+    assert_eq!((got.0.as_deref(), got.1, got.2), (a, 2, 1));
+    let got = counted_session(&mut admin, addr, &pool, id, None, &[]).await;
+    assert_eq!((got.0.as_deref(), got.1, got.2), (default, 0, 1));
+}
+
+/// On a connection left on another session's database: an unknown handshake
+/// database runs nothing there, an open transaction across a USE still closes
+/// the connection, and one that died is replaced.
+#[tokio::test]
+async fn connection_left_on_a_database_is_not_trusted() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    admin.query_drop(TRACK_DBS).await.unwrap();
+    admin
+        .query_drop(
+            "DROP TABLE IF EXISTS mw_td_a.leaked; \
+             CREATE TABLE IF NOT EXISTS mw_td_a.tx (x INT) ENGINE=InnoDB; \
+             DELETE FROM mw_td_a.tx",
+        )
+        .await
+        .unwrap();
+    let limits = mw_net::idle::SessionLimits::default();
+    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits, false).await;
+    let a = Some("mw_td_a");
+    let (_, id) = raw_session(addr, &pool, a, &[]).await;
+
+    let mut s = raw_client(addr, Some(b"mw_no_such_db")).await;
+    let create = b"CREATE TABLE leaked (x INT)";
+    assert_eq!(err_code(&command(&mut s, 0x03, create).await), 1049);
+    assert_eq!(
+        err_code(&command(&mut s, 0x02, b"mw_also_missing").await),
+        1049
+    );
+    assert_eq!(err_code(&command(&mut s, 0x03, create).await), 1049);
+    drop(s);
+    returned(&pool).await;
+    let leaked: Option<String> = admin
+        .query_first(
+            "SELECT TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = 'mw_td_a' AND TABLE_NAME = 'leaked'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaked, None, "a refused statement ran");
+
+    assert_eq!(raw_session(addr, &pool, a, &[]).await.1, id);
+    let mut s = raw_client(addr, None).await;
+    for (cmd, body) in [
+        (0x03, "SET autocommit = 0"),
+        (0x03, "INSERT INTO mw_td_a.tx VALUES (1)"),
+        (0x02, "mw_td_b"),
+    ] {
+        let reply = command(&mut s, cmd, body.as_bytes()).await;
+        assert_eq!(reply[0], 0x00, "{body}: {reply:?}");
+    }
+    drop(s);
+    let (on, second) = raw_session(addr, &pool, None, &[]).await;
+    assert_ne!(second, id, "a connection in a transaction was reused");
+    assert_eq!(on, None);
+    let n: i64 = admin
+        .query_first("SELECT COUNT(*) FROM mw_td_a.tx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "the uncommitted write was kept");
+
+    assert_eq!(raw_session(addr, &pool, a, &[]).await.1, second);
+    admin.query_drop(format!("KILL {second}")).await.unwrap();
+    let (on, third) = raw_session(addr, &pool, None, &[]).await;
+    assert_ne!(third, second);
+    assert_eq!(on, None);
+}
+
+/// A backend login that `init_connect` moves to a database: the proxy goes by
+/// the database it reads back, not the configured one. (init_connect skips
+/// admin logins, hence a plain user.)
+#[tokio::test]
+async fn init_connect_database_is_tracked() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let _globals = SERVER_GLOBALS.lock().await;
+    let opts = mysql_async::Opts::from_url(&url).unwrap();
+    let mut admin = Conn::new(opts.clone()).await.unwrap();
+    admin.query_drop(TRACK_DBS).await.unwrap();
+    let saved: String = admin
+        .query_first("SELECT @@GLOBAL.init_connect")
+        .await
+        .unwrap()
+        .unwrap();
+    admin
+        .query_drop(
+            "CREATE DATABASE IF NOT EXISTS mw_td_d; \
+             CREATE USER IF NOT EXISTS 'mw_ic'@'%' IDENTIFIED BY 'mw-ic-pw'; \
+             GRANT SELECT ON mw_td_a.* TO 'mw_ic'@'%'; \
+             GRANT SELECT ON mw_td_b.* TO 'mw_ic'@'%'; \
+             GRANT SELECT ON mw_td_d.* TO 'mw_ic'@'%'; \
+             SET GLOBAL init_connect = 'USE mw_td_a'",
+        )
+        .await
+        .unwrap();
+
+    // A task of its own: a failed assertion must not skip the restore below.
+    let login = format!(
+        "mysql://mw_ic:mw-ic-pw@{}:{}",
+        opts.ip_or_hostname(),
+        opts.tcp_port()
+    );
+    let checks = tokio::spawn(async move {
+        let limits = mw_net::idle::SessionLimits::default();
+        let (a, b, d) = (Some("mw_td_a"), Some("mw_td_b"), Some("mw_td_d"));
+
+        let (addr, pool) = spawn_proxy_pool(&format!("{login}/mw_td_d"), 1, limits, false).await;
+        for (db, want) in [(None, d), (None, d), (b, b), (None, d), (a, a), (None, d)] {
+            let (on, _) = raw_session(addr, &pool, db, &[]).await;
+            assert_eq!(on.as_deref(), want, "default mw_td_d, session {db:?}");
+        }
+
+        let (addr, pool) = spawn_proxy_pool(&format!("{login}/"), 1, limits, false).await;
+        for (db, want) in [(None, a), (None, a), (b, b)] {
+            let (on, _) = raw_session(addr, &pool, db, &[]).await;
+            assert_eq!(on.as_deref(), want, "no default, session {db:?}");
+            age_database(&pool).await;
+        }
+        // MySQL does not run init_connect again on COM_CHANGE_USER: none,
+        // where a new login would be on mw_td_a. Never mw_td_b.
+        for _ in 0..2 {
+            let (on, _) = raw_session(addr, &pool, None, &[]).await;
+            assert_eq!(on, None, "no default, after a session on mw_td_b");
+        }
+    })
+    .await;
+    admin
+        .query_drop(format!(
+            "SET GLOBAL init_connect = '{}'; DROP USER IF EXISTS 'mw_ic'@'%'",
+            saved.replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+    checks.unwrap();
+}
+
+/// MySQL checks a login's privileges on its database at `USE` only. A session
+/// on a connection whose `USE` is over a minute old sends it again, so a
+/// REVOKE reaches pooled connections.
+#[tokio::test]
+async fn stale_database_privileges_are_refreshed() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    // Another test's init_connect would run for this non-admin login too.
+    let _globals = SERVER_GLOBALS.lock().await;
+    let opts = mysql_async::Opts::from_url(&url).unwrap();
+    let mut admin = Conn::new(opts.clone()).await.unwrap();
+    admin
+        .query_drop(
+            "CREATE DATABASE IF NOT EXISTS mw_rv; \
+             CREATE TABLE IF NOT EXISTS mw_rv.t (x INT); \
+             DROP USER IF EXISTS 'mw_rv'@'%'; \
+             CREATE USER 'mw_rv'@'%' IDENTIFIED BY 'mw-rv-pw'; \
+             GRANT SELECT, INSERT ON mw_rv.* TO 'mw_rv'@'%'",
+        )
+        .await
+        .unwrap();
+    let login = format!(
+        "mysql://mw_rv:mw-rv-pw@{}:{}/",
+        opts.ip_or_hostname(),
+        opts.tcp_port()
+    );
+    let limits = mw_net::idle::SessionLimits::default();
+    let (addr, pool) = spawn_proxy_pool(&login, 1, limits, false).await;
+    let db = Some("mw_rv");
+    let insert = "INSERT INTO t VALUES (1)";
+    raw_session(addr, &pool, db, &[(0x03, insert, 0)]).await;
+    let (_, id) = raw_session(addr, &pool, db, &[]).await;
+
+    admin
+        .query_drop("REVOKE INSERT ON mw_rv.* FROM 'mw_rv'@'%'")
+        .await
+        .unwrap();
+    let got = counted_session(&mut admin, addr, &pool, id, db, &[]).await;
+    assert_eq!((got.0.as_deref(), got.1, got.2), (db, 0, 0), "fresh");
+    age_database(&pool).await;
+    let got = counted_session(&mut admin, addr, &pool, id, db, &[]).await;
+    assert_eq!((got.0.as_deref(), got.1, got.2), (db, 1, 0), "stale");
+    raw_session(addr, &pool, db, &[(0x03, insert, 1142)]).await;
+
+    raw_session(addr, &pool, db, &[]).await;
+    admin
+        .query_drop("REVOKE SELECT ON mw_rv.* FROM 'mw_rv'@'%'")
+        .await
+        .unwrap();
+    age_database(&pool).await;
+    let mut s = raw_client(addr, Some(b"mw_rv")).await;
+    for _ in 0..2 {
+        let reply = command(&mut s, 0x03, b"SELECT 1").await;
+        assert_eq!(err_code(&reply), 1044, "no access left, nothing runs");
+    }
+    drop(s);
+    returned(&pool).await;
+    admin.query_drop("DROP USER 'mw_rv'@'%'").await.unwrap();
+}
+
+/// What [`FakeBackend`] does with a `USE`.
+enum Trouble {
+    Refuse,
+    /// Refuse after 4 seconds, just inside the limit for one move.
+    RefuseLate,
+    Hang,
+    HangUp,
+}
+
+/// A backend that fails on cue, and needs no MYSQL_TEST_URL. Knows databases
+/// `a`, `b` and `def`, and like MySQL runs its init_connect at login only.
+#[derive(Default)]
+struct FakeBackend {
+    init_connect_db: Option<&'static str>,
+    /// COM_CHANGE_USER leaves the database selected.
+    keeps_db: bool,
+    /// Accept the connections from this one on, but never greet them.
+    mute_from: Option<u32>,
+    /// For the next `USE`s of a known database, in order; then they work.
+    trouble: std::sync::Mutex<std::collections::VecDeque<Trouble>>,
+    /// Logins, closes, resets, and every statement but the proxy's and
+    /// [`raw_session`]'s reads.
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeBackend {
+    /// A proxy with no reset_on_release in front of it.
+    async fn spawn(
+        self,
+        default_db: &str,
+        max_pool: u32,
+    ) -> (
+        std::sync::Arc<FakeBackend>,
+        std::net::SocketAddr,
+        BackendPool,
+    ) {
+        let fake = std::sync::Arc::new(self);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = fake.clone();
+        tokio::spawn(async move {
+            let mut id = 0;
+            while let Ok((sock, _)) = listener.accept().await {
+                id += 1;
+                let fake = served.clone();
+                tokio::spawn(async move {
+                    fake.serve(sock, id).await;
+                    fake.log("closed");
+                });
+            }
+        });
+        let url = format!("mysql://fake:{CLIENT_TOKEN}@127.0.0.1:{port}/{default_db}");
+        let limits = mw_net::idle::SessionLimits::default();
+        let (addr, pool) = spawn_proxy_pool(&url, max_pool, limits, false).await;
+        (fake, addr, pool)
+    }
+
+    fn log(&self, what: &str) {
+        self.log.lock().unwrap().push(what.to_string());
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.log.lock().unwrap())
+    }
+
+    async fn serve(&self, mut s: tokio::net::TcpStream, id: u32) -> Option<()> {
+        const MORE_RESULTS: u16 = 0x0008;
+        let auth = ClientAuth::NativePassword {
+            double_sha1: double_sha1(CLIENT_TOKEN.as_bytes()),
+        };
+        if self.mute_from.is_some_and(|n| id >= n) {
+            std::future::pending::<()>().await;
+        }
+        let login = handshake(&mut s, "fake", &auth, id).await.ok()?;
+        self.log("login");
+        let login_db = login.database.filter(|d| !d.is_empty());
+        let mut db = self
+            .init_connect_db
+            .map(str::to_string)
+            .or_else(|| login_db.clone());
+        let ok = |more: u16| vec![0, 0, 0, 2 | more as u8, 0, 0, 0];
+        let err = |code: u16| [&[0xFF][..], &code.to_le_bytes(), b"#42000no"].concat();
+        loop {
+            let mut seq = SequenceCounter::default();
+            let pkt = read_packet(&mut s, &mut seq).await.ok()?;
+            let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+            let reply = match pkt[0] {
+                0x01 => return None,
+                0x11 => {
+                    self.log("change user");
+                    if !self.keeps_db {
+                        db = login_db.clone();
+                    }
+                    vec![ok(0)]
+                }
+                0x1F => {
+                    self.log("reset");
+                    vec![ok(0)]
+                }
+                _ if sql.starts_with("SET NAMES") => {
+                    let row = [Some(String::new()), Some("utf8mb4".into()), db.clone()];
+                    let mut r = vec![ok(MORE_RESULTS)];
+                    r.extend(fake_rows(&row, MORE_RESULTS));
+                    r.push(ok(0));
+                    r
+                }
+                _ if sql.starts_with("SELECT @@") => {
+                    let row: Vec<_> = sql
+                        .split(',')
+                        .map(|v| (!v.contains("socket")).then(|| "1048576".to_string()))
+                        .collect();
+                    fake_rows(&row, 0)
+                }
+                _ if sql == "SELECT DATABASE()" => fake_rows(&[db.clone()], 0),
+                _ if sql == "SELECT CONNECTION_ID()" => fake_rows(&[Some(id.to_string())], 0),
+                _ => {
+                    self.log(&sql);
+                    match sql.strip_prefix("USE ").map(|d| d.trim_matches('`')) {
+                        Some(d @ ("a" | "b" | "def")) => {
+                            let trouble = self.trouble.lock().unwrap().pop_front();
+                            if matches!(trouble, Some(Trouble::RefuseLate)) {
+                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                            }
+                            match trouble {
+                                Some(Trouble::Hang) => continue,
+                                Some(Trouble::HangUp) => return None,
+                                Some(Trouble::Refuse | Trouble::RefuseLate) => vec![err(1044)],
+                                None => {
+                                    db = Some(d.to_string());
+                                    vec![ok(0)]
+                                }
+                            }
+                        }
+                        Some(_) => vec![err(1049)],
+                        None => vec![ok(0)],
+                    }
+                }
+            };
+            for p in reply {
+                write_packet(&mut s, &mut seq, &p).await.ok()?;
+            }
+        }
+    }
+}
+
+/// A one-row text result set; `more` is added to its final status.
+fn fake_rows(row: &[Option<String>], more: u16) -> Vec<Vec<u8>> {
+    use mw_net::wire;
+    let col = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING)
+        .with_name(b"v")
+        .with_character_set(255);
+    let mut p = vec![wire::column_count_packet(row.len() as u64)];
+    p.extend(row.iter().map(|_| wire::column_def_packet(&col)));
+    p.push(wire::eof_packet(2));
+    p.push(
+        row.iter()
+            .flat_map(|v| match v {
+                None => vec![0xFB],
+                Some(v) => [&[v.len() as u8], v.as_bytes()].concat(),
+            })
+            .collect(),
+    );
+    p.push(wire::eof_packet(2 | more));
+    p
+}
+
+/// [`picked_database_stays_until_a_session_wants_another`] without a server.
+#[tokio::test]
+async fn session_is_moved_only_to_another_database() {
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    let (a, b) = (Some("a"), Some("b"));
+    let dirty = [(0x03, "USE a", 0), (0x03, "SET time_zone = '+05:00'", 0)];
+    for (db, cmds, want, log) in [
+        (None, &[][..], None, &["login"][..]),
+        (a, &[], a, &["USE `a`"]),
+        (a, &[], a, &[]),
+        (b, &[], b, &["USE `b`"]),
+        (None, &[], None, &["change user"]),
+        (None, &[], None, &[]),
+        (None, &[(0x02, "a", 0)], a, &["USE `a`"]),
+        (a, &[], a, &[]),
+        (None, &[(0x03, "USE b", 0)], b, &["USE b"]),
+        (b, &[], b, &[]),
+        // The failed USE is an error, hence the reset.
+        (
+            None,
+            &[(0x02, "nope", 1049)],
+            None,
+            &["USE `nope`", "change user", "reset"],
+        ),
+        (
+            None,
+            &dirty,
+            a,
+            &["USE a", "SET time_zone = '+05:00'", "reset", "change user"],
+        ),
+        (
+            None,
+            &[dirty[1], dirty[0]],
+            a,
+            &["SET time_zone = '+05:00'", "USE a", "reset", "change user"],
+        ),
+        (None, &[], None, &[]),
+    ] {
+        let (on, _) = raw_session(addr, &pool, db, cmds).await;
+        assert_eq!(on.as_deref(), want, "{db:?} {cmds:?}");
+        assert_eq!(fake.take_log(), log, "{db:?} {cmds:?}");
+    }
+
+    // An unknown handshake database, on a connection left on `a`.
+    raw_session(addr, &pool, a, &[]).await;
+    fake.take_log();
+    let mut s = raw_client(addr, Some(b"nope")).await;
+    for _ in 0..2 {
+        let reply = command(&mut s, 0x03, b"CREATE TABLE t (x INT)").await;
+        assert_eq!(err_code(&reply), 1049);
+    }
+    assert_eq!(fake.take_log(), ["USE `nope`", "USE `nope`"]);
+
+    // init_connect moved the login off the configured default.
+    let moved = FakeBackend {
+        init_connect_db: Some("b"),
+        ..Default::default()
+    };
+    let (fake, addr, pool) = moved.spawn("def", 1).await;
+    let def = Some("def");
+    for (db, want, log) in [
+        (None, def, &["login", "USE `def`"][..]),
+        (None, def, &[]),
+        (def, def, &[]),
+        (a, a, &["USE `a`"]),
+        (None, def, &["USE `def`"]),
+    ] {
+        let (on, _) = raw_session(addr, &pool, db, &[]).await;
+        assert_eq!(on.as_deref(), want, "default, {db:?}");
+        assert_eq!(fake.take_log(), log, "default, {db:?}");
+    }
+
+    // No default: what init_connect picked is where a session starts.
+    let moved = FakeBackend {
+        init_connect_db: Some("b"),
+        ..Default::default()
+    };
+    let (fake, addr, pool) = moved.spawn("", 1).await;
+    for (db, want, log) in [
+        (None, b, &["login"][..]),
+        (None, b, &[]),
+        (a, a, &["USE `a`"]),
+        (None, None, &["change user"]),
+        (None, None, &[]),
+    ] {
+        let (on, _) = raw_session(addr, &pool, db, &[]).await;
+        assert_eq!(on.as_deref(), want, "init_connect, {db:?}");
+        assert_eq!(fake.take_log(), log, "init_connect, {db:?}");
+    }
+}
+
+/// The `USE` of a database the connection is on already is skipped for a
+/// minute after the last one that ran; skipping does not extend that. No
+/// database at all needs no refresh.
+#[tokio::test]
+async fn stale_database_is_selected_again() {
+    let (a, b, def) = (Some("a"), Some("b"), Some("def"));
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    raw_session(addr, &pool, None, &[]).await;
+    age_database(&pool).await;
+    fake.take_log();
+    raw_session(addr, &pool, None, &[]).await;
+    assert!(fake.take_log().is_empty(), "no database");
+
+    for (default_db, init_connect_db, db, want) in [
+        ("", None, a, a),
+        ("def", None, None, def),
+        ("def", None, def, def),
+        ("", b, None, b),
+    ] {
+        let fake = FakeBackend {
+            init_connect_db,
+            ..Default::default()
+        };
+        let (fake, addr, pool) = fake.spawn(default_db, 1).await;
+        raw_session(addr, &pool, db, &[]).await;
+        let checked = pool.get().await.unwrap().db_checked;
+        fake.take_log();
+        raw_session(addr, &pool, db, &[]).await;
+        assert!(fake.take_log().is_empty(), "{want:?}: fresh");
+        assert_eq!(pool.get().await.unwrap().db_checked, checked, "skipped");
+        age_database(&pool).await;
+        let refresh = format!("USE `{}`", want.unwrap());
+        for log in [vec![refresh], vec![]] {
+            let (on, _) = raw_session(addr, &pool, db, &[]).await;
+            assert_eq!(on.as_deref(), want);
+            assert_eq!(fake.take_log(), log, "{want:?}: stale, then fresh");
+        }
+        // The client's own USE counts.
+        age_database(&pool).await;
+        raw_session(addr, &pool, None, &[(0x03, "USE a", 0)]).await;
+        fake.take_log();
+        raw_session(addr, &pool, a, &[]).await;
+        assert!(fake.take_log().is_empty(), "after the client's own USE");
+    }
+}
+
+/// A tracing writer into a shared buffer.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The audit log has one `USE` per session with a handshake database, whether
+/// the backend needed none, one, or a second connection.
+#[tokio::test]
+async fn handshake_database_is_audited_once() {
+    let logs = Captured::default();
+    let sink = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    // A current-thread runtime: the spawned sessions log on this thread.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    // Another test's thread, with no subscriber, may have been the first to
+    // audit: tracing then caches that nobody listens.
+    raw_session(addr, &pool, None, &[]).await;
+    tracing::callsite::rebuild_interest_cache();
+    for (trouble, uses) in [(None, 1), (None, 0), (Some(Trouble::HangUp), 2)] {
+        if trouble.is_some() {
+            age_database(&pool).await;
+        }
+        fake.trouble.lock().unwrap().extend(trouble);
+        fake.take_log();
+        logs.0.lock().unwrap().clear();
+        raw_session(addr, &pool, Some("a"), &[]).await;
+        let ran = fake.take_log();
+        assert_eq!(ran.iter().filter(|l| *l == "USE `a`").count(), uses);
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let audited: Vec<_> = log.lines().filter(|l| l.contains("USE `a`")).collect();
+        assert_eq!(audited.len(), 1, "{uses} on the backend: {log}");
+        assert!(audited[0].contains(r#""decision":"allow""#), "{log}");
+    }
+}
+
+const WRITE: &str = "CREATE TABLE t (x INT)";
+
+fn count(log: &[String], what: &str) -> usize {
+    log.iter().filter(|l| *l == what).count()
+}
+
+/// Send [`WRITE`], expecting "backend unavailable" and that it did not run.
+/// Returns the backend's log and how long the answer took.
+async fn unavailable(
+    fake: &FakeBackend,
+    s: &mut tokio::net::TcpStream,
+) -> (Vec<String>, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let reply = command(s, 0x03, WRITE.as_bytes()).await;
+    let took = started.elapsed();
+    assert_eq!(err_code(&reply), 1815);
+    assert!(reply.ends_with(b"backend unavailable"));
+    let log = fake.take_log();
+    assert_eq!(count(&log, WRITE), 0, "{log:?}");
+    (log, took)
+}
+
+/// Send [`WRITE`], expecting one reply and one execution, on `db`.
+async fn runs_once(fake: &FakeBackend, s: &mut tokio::net::TcpStream, db: &str) {
+    assert_eq!(command(s, 0x03, WRITE.as_bytes()).await[0], 0x00);
+    // A second reply to the write would be read as this one's.
+    assert_eq!(raw_value(s, "SELECT DATABASE()").await.unwrap(), db);
+    let log = fake.log.lock().unwrap().clone();
+    assert_eq!(count(&log, WRITE), 1, "{log:?}");
+}
+
+/// Not on `def` after a login, so that every session there needs a `USE`.
+fn troubled(trouble: impl IntoIterator<Item = Trouble>) -> FakeBackend {
+    FakeBackend {
+        init_connect_db: Some("b"),
+        trouble: std::sync::Mutex::new(trouble.into_iter().collect()),
+        ..Default::default()
+    }
+}
+
+/// A connection that cannot be moved to the session's database is closed and
+/// replaced, up to max_pool + 1 times. The client's statement never runs on
+/// one that was not moved.
+#[tokio::test]
+async fn connection_that_cannot_be_moved_is_replaced() {
+    // The hang is the real 5s reset timeout.
+    let (fake, addr, _pool) = troubled([Trouble::Refuse, Trouble::Hang])
+        .spawn("def", 2)
+        .await;
+    let mut s = raw_client(addr, None).await;
+    runs_once(&fake, &mut s, "def").await;
+    let id = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
+    assert_eq!(id.as_deref(), Some("3"));
+    for _ in 0..500 {
+        if count(&fake.log.lock().unwrap(), "closed") == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let log = fake.take_log();
+    assert_eq!(count(&log, "closed"), 2, "{log:?}");
+
+    // No connection can be moved.
+    let (fake, addr, pool) = troubled([Trouble::Refuse, Trouble::Refuse, Trouble::Refuse])
+        .spawn("def", 2)
+        .await;
+    let mut s = raw_client(addr, None).await;
+    let (log, _) = unavailable(&fake, &mut s).await;
+    assert_eq!(count(&log, "login"), 3, "{log:?}");
+    assert_eq!(count(&log, "USE `def`"), 3, "{log:?}");
+    let (_, why) = pool.manager().last_error.get().unwrap();
+    assert!(why.contains("1044"), "`mwsqlctl status` shows {why}");
+    // The session goes on, still owed its database.
+    runs_once(&fake, &mut s, "def").await;
+
+    // COM_CHANGE_USER did not leave the last session's database.
+    let keeps = FakeBackend {
+        keeps_db: true,
+        ..Default::default()
+    };
+    let (_fake, addr, pool) = keeps.spawn("", 1).await;
+    assert_eq!(raw_session(addr, &pool, Some("a"), &[]).await.1, 1);
+    assert_eq!(raw_session(addr, &pool, None, &[]).await, (None, 2));
+}
+
+/// The same for a handshake database when the connection is lost: nothing has
+/// run for the session, so another connection takes over. A refusal by the
+/// server is the client's to see, and is not retried.
+#[tokio::test]
+async fn lost_connection_is_replaced_for_a_handshake_database() {
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    raw_session(addr, &pool, Some("a"), &[]).await;
+    fake.trouble.lock().unwrap().push_back(Trouble::HangUp);
+    let mut s = raw_client(addr, Some(b"b")).await;
+    runs_once(&fake, &mut s, "b").await;
+    let id = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
+    assert_eq!(id.as_deref(), Some("2"));
+
+    let (fake, addr, _pool) = troubled([Trouble::HangUp, Trouble::HangUp, Trouble::Refuse])
+        .spawn("", 1)
+        .await;
+    let mut s = raw_client(addr, Some(b"a")).await;
+    let (log, _) = unavailable(&fake, &mut s).await;
+    assert_eq!(count(&log, "login"), 2, "{log:?}");
+    let reply = command(&mut s, 0x03, WRITE.as_bytes()).await;
+    assert_eq!(err_code(&reply), 1044);
+    let log = fake.take_log();
+    assert_eq!(count(&log, "USE `a`"), 1, "{log:?}");
+    assert_eq!(count(&log, WRITE), 0, "{log:?}");
+    runs_once(&fake, &mut s, "a").await;
+}
+
+/// All moves and replacement checkouts of a session share one 10s deadline,
+/// however each one is slow. (Without it: 20s, 16s and the pool's 15s.)
+#[tokio::test]
+async fn moving_a_session_has_one_deadline() {
+    use Trouble::{Hang, Refuse, RefuseLate};
+    let stalls = |fake: FakeBackend, logins| async move {
+        let (fake, addr, _pool) = fake.spawn("def", 3).await;
+        let mut s = raw_client(addr, None).await;
+        let (log, took) = unavailable(&fake, &mut s).await;
+        assert_eq!(count(&log, "login"), logins, "{log:?}");
+        assert!((9..14).contains(&took.as_secs()), "{took:?}: {log:?}");
+    };
+    let mute = FakeBackend {
+        mute_from: Some(2),
+        ..troubled([Refuse])
+    };
+    tokio::join!(
+        stalls(troubled([Hang, Hang, Hang, Hang]), 2),
+        stalls(
+            troubled([RefuseLate, RefuseLate, RefuseLate, RefuseLate]),
+            3
+        ),
+        stalls(mute, 1),
     );
 }

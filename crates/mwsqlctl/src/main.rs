@@ -192,8 +192,8 @@ struct ApplyArgs {
     #[arg(long)]
     dry_run: bool,
     /// Allow a policy that lets clients write.
-    #[arg(long)]
-    i_know_what_im_doing: bool,
+    #[arg(long, alias = "i-know-what-im-doing")]
+    yolo: bool,
     /// Allow replacing a bastion's pinned host keys.
     #[arg(long)]
     replace_host_keys: bool,
@@ -377,7 +377,8 @@ struct EnvSetArgs {
     query_timeout_secs: Option<u32>,
     /// MySQL: reset every session's connection before the next session, as
     /// before 0.6.2 (`--reset-on-release` or `=on`/`=off`). Off (the default),
-    /// a session that only read hands it back unreset; see README.
+    /// a session that only read or picked a database hands it back unreset; see
+    /// README.
     #[arg(long, value_name = "on|off", num_args = 0..=1, require_equals = true,
           default_missing_value = "on", value_parser = clap::builder::BoolishValueParser::new())]
     reset_on_release: Option<bool>,
@@ -488,8 +489,9 @@ struct PolicyArgs {
     /// admin (`none` allows reads only).
     #[arg(long, group = "target", value_name = "LIST")]
     custom: Option<String>,
-    #[arg(long)]
-    i_know_what_im_doing: bool,
+    /// Allow a policy that lets clients write.
+    #[arg(long, alias = "i-know-what-im-doing")]
+    yolo: bool,
 }
 
 #[derive(Args)]
@@ -947,7 +949,7 @@ fn main() -> Result<()> {
                 Some(list) => control_client::custom_policy(list)?,
                 None => control_client::policy_target(p.read_only, p.read_write)?,
             };
-            backend.set_policy(&p.env, target, p.i_know_what_im_doing)?;
+            backend.set_policy(&p.env, target, p.yolo)?;
             eprintln!(
                 "env {:?} policy is now {}",
                 p.env,
@@ -1007,7 +1009,7 @@ fn main() -> Result<()> {
                 &desired,
                 mwsqlctl::apply::ApplyOpts {
                     dry_run: a.dry_run,
-                    confirm_writes: a.i_know_what_im_doing,
+                    confirm_writes: a.yolo,
                     replace_host_keys: a.replace_host_keys,
                 },
             )?;
@@ -1365,6 +1367,24 @@ mod tests {
                 assert_eq!(db_user, "root");
             }
             _ => panic!("expected cred add"),
+        }
+    }
+
+    #[test]
+    fn yolo_flag_and_its_old_name_confirm_writes() {
+        let confirmed = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd {
+            Cmd::Policy(p) => p.yolo,
+            Cmd::Apply(a) => a.yolo,
+            _ => panic!("expected policy or apply"),
+        };
+        for cmd in [
+            &["mwsqlctl", "policy", "e", "--read-write"][..],
+            &["mwsqlctl", "apply", "-f", "x.toml"],
+        ] {
+            assert!(!confirmed(cmd));
+            for flag in ["--yolo", "--i-know-what-im-doing"] {
+                assert!(confirmed(&[cmd, &[flag]].concat()), "{cmd:?} {flag}");
+            }
         }
     }
 

@@ -539,7 +539,7 @@ fn pick_free_port(cfg: &Config) -> Option<u16> {
 // ---------------------------------------------------------------------------
 
 /// Target posture for [`set_policy`]. The ReadOnly → ReadWrite confirmation
-/// gate lives in the caller (the CLI's `--i-know-what-im-doing` flag / the
+/// gate lives in the caller (the CLI's `--yolo` flag / the
 /// daemon's request check); this transform only rewrites the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyTarget {

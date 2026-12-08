@@ -64,7 +64,7 @@ fn to_toml(m: &Manifest) -> Result<String> {
 
 pub struct ApplyOpts {
     pub dry_run: bool,
-    /// `--i-know-what-im-doing`: allow a policy that lets clients write.
+    /// `--yolo`: allow a policy that lets clients write.
     pub confirm_writes: bool,
     /// `--replace-host-keys`: allow changing a bastion's pinned keys.
     pub replace_host_keys: bool,
@@ -125,7 +125,7 @@ pub fn apply(backend: &Backend, desired: &Manifest, opts: ApplyOpts) -> Result<b
         return Ok(false);
     }
     if plan.allows_writes() && !opts.confirm_writes {
-        bail!("the file lets an env write; pass --i-know-what-im-doing to apply it");
+        bail!("the file lets an env write; pass --yolo to apply it");
     }
     if plan.replaces_pins(&current) && !opts.replace_host_keys {
         bail!(

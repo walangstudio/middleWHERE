@@ -12,11 +12,11 @@ use tracing::{debug, info, warn};
 
 use mw_core::audit::{AuditEvent, Decision as AuditDecision};
 use mw_core::config::Policy;
-use mw_core::policy::{self, TxnState};
+use mw_core::policy::{self, Leaves, TxnState};
 
 use crate::framing::{read_packet, write_lenenc_int, write_packet, FramingError, SequenceCounter};
 use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
-use crate::mysql_client::{hangs_up, BackendManager, BackendPool};
+use crate::mysql_client::{hangs_up, BackendError, BackendManager, BackendPool};
 use crate::session_conn::SessionConn;
 use crate::wire;
 
@@ -76,7 +76,10 @@ where
         txn: TxnState::default(),
         last_statement: Instant::now(),
         // Some drivers send CONNECT_WITH_DB with an empty name for "none".
-        pending_db: initial_db.filter(|d| !d.is_empty()).map(str::to_string),
+        pending_db: Some(match initial_db.filter(|d| !d.is_empty()) {
+            Some(db) => StartDb::Handshake(db.to_string()),
+            None => StartDb::Default,
+        }),
         query_timeout: limits.query,
         reusable: true,
         // Every session is reset, as if each one left state behind.
@@ -105,7 +108,8 @@ where
         let dirty = backend.dirty;
         if let Some(conn) = backend.conn.current() {
             // A clean session's connection goes back with no traffic: over a
-            // bastion, a reset delays the next session sharing the link.
+            // bastion, a reset delays the next session sharing the link. It
+            // stays on the database the session picked: the next one moves it.
             // ponytail: what a view or stored function a clean-looking SELECT
             // reaches leaves behind, the session status counters, FOUND_ROWS()
             // and ROW_COUNT() carry over. `reset_on_release` opts an env out;
@@ -254,15 +258,25 @@ where
     }
 }
 
+/// The database a session starts on.
+enum StartDb {
+    /// Named in the handshake.
+    Handshake(String),
+    /// See [`BackendManager::start_on_default`].
+    Default,
+}
+
 /// The session's backend connection and the transaction state it is in.
 struct Pinned<'a> {
     conn: SessionConn<'a, BackendManager>,
     txn: TxnState,
     /// When the backend last ran a statement; bounds idle-in-transaction.
     last_statement: Instant,
-    /// The database the client named in the handshake, selected on the
-    /// session's backend connection before its first statement runs.
-    pending_db: Option<String>,
+    /// Set until the backend connection is known to be on the session's own
+    /// database: the last session may have left it on another. No statement
+    /// but the client's own USE runs before that, so while this is set the
+    /// session has no state on the connection.
+    pending_db: Option<StartDb>,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
     /// Cleared once a KILL QUERY was sent: if it reached the connection after
@@ -288,7 +302,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let started = Instant::now();
-    let (decision, effects, clean) = policy::check(sql, pol, &policy::MYSQL_PROFILE);
+    let (decision, effects, leaves) = policy::check(sql, pol, &policy::MYSQL_PROFILE);
     if let Some(reason) = decision.reason() {
         // Back off to a char boundary: slicing inside a multibyte char
         // panics, and a panic aborts the daemon.
@@ -327,7 +341,33 @@ where
     } = backend;
     // Read at error time: the first connect is what records the setting.
     let manager = conn.manager();
-    let conn = match conn.get().await {
+    // The client's own USE replaces a database still pending, which is
+    // cleared only once that USE succeeds: a failed one must not leave later
+    // statements on whatever database the connection is on.
+    let replaces_pending = pending_db.is_some() && matches!(leaves, Leaves::Database(_));
+    let mut ready = Ok(());
+    if let Some(start) = pending_db.as_ref().filter(|_| !replaces_pending) {
+        match select_start_db(conn, start, env_name).await {
+            Ok(warned) => {
+                if let StartDb::Handshake(db) = start {
+                    audit_handshake_use(env_name, client_user, db, None, started);
+                }
+                *dirty |= warned;
+                *pending_db = None;
+            }
+            Err(NotSelected::Refused(db, e)) => {
+                *dirty = true;
+                return refuse_statement(stream, seq, env_name, client_user, db, e, sql, started)
+                    .await;
+            }
+            Err(NotSelected::Unavailable(why)) => ready = Err(why),
+        }
+    }
+    let checked_out = match ready {
+        Ok(()) => conn.get().await.map_err(|e| e.to_string()),
+        Err(why) => Err(why),
+    };
+    let conn = match checked_out {
         Ok(c) => c,
         Err(e) => {
             warn!(env = env_name, err = %e, "pool exhausted / unreachable");
@@ -353,28 +393,6 @@ where
             return Ok(());
         }
     };
-
-    // The client's own USE replaces a handshake database still pending,
-    // which is cleared only once that USE succeeds: a failed one must not
-    // leave later statements on the env's default database.
-    let replaces_pending = pending_db.is_some() && policy::is_use(sql, &policy::MYSQL_PROFILE);
-    if !replaces_pending {
-        // Until the pending database is selected, the connection is on the
-        // env's default: naming that one needs no USE.
-        if pending_db
-            .as_deref()
-            .is_some_and(|db| Some(db) == manager.database())
-        {
-            *pending_db = None;
-        }
-        if let Some(db) = pending_db.as_deref() {
-            *dirty = true;
-            if !select_handshake_db(stream, seq, env_name, client_user, conn, db, sql).await? {
-                return Ok(());
-            }
-            *pending_db = None;
-        }
-    }
 
     // The OK/EOF that ends a successful result must already carry the state
     // this statement leaves behind (e.g. IN_TRANS after BEGIN).
@@ -484,7 +502,11 @@ where
         Ok(rows) => {
             let row_count = rows.unwrap_or(0);
             *txn = on_success;
-            *dirty = was_dirty || conn.get_warnings() > 0 || !clean;
+            *dirty = was_dirty || conn.get_warnings() > 0 || leaves == Leaves::MaybeState;
+            // Picking a database is tracked, not reset.
+            if let Leaves::Database(db) = leaves {
+                conn.picked(db);
+            }
             if replaces_pending {
                 *pending_db = None;
             }
@@ -524,83 +546,146 @@ where
             // left unread packets behind; end the session rather than
             // continue on a desynced or fresh connection.
             // Except the ones the server sends right before it hangs up.
-            if matches!(e, mysql_async::Error::Server(_)) && !hangs_up(&e) {
-                Ok(())
-            } else {
+            if loses_conn(&e) {
                 Err(e.into())
+            } else {
+                Ok(())
             }
         }
     }
 }
 
-/// Select the handshake database before the session's first statement.
-/// Returns false, with the ERR already sent in place of the statement, when
-/// the database cannot be selected: running the client's SQL anyway would hit
-/// the env's default database instead of the one it asked for. The selection
-/// stays pending, so every later statement gets the same error. Ending the
-/// session instead would hide the error: `mysql -D` swallows the one on its
-/// startup probe and then reports a lost connection.
-async fn select_handshake_db<S>(
-    stream: &mut S,
-    seq: &mut SequenceCounter,
+/// Why a session is not on the database it starts on.
+enum NotSelected<'a> {
+    /// The server, or with no error the proxy, refuses the handshake database.
+    Refused(&'a str, Option<mysql_async::Error>),
+    /// No connection could be moved. For the log, not the client.
+    Unavailable(String),
+}
+
+/// Check out a connection and put it on the database the session starts on.
+/// One that cannot be moved is closed and another tried, which is safe because
+/// nothing has run on it for this session: at most one more than the pool
+/// holds, all within twice RESET_TIMEOUT of the first move. Talks to the
+/// backend only: the caller sends the one reply. Returns whether the
+/// selection left warnings.
+async fn select_start_db<'a>(
+    conn: &mut SessionConn<'_, BackendManager>,
+    start: &'a StartDb,
+    env_name: &str,
+) -> Result<bool, NotSelected<'a>> {
+    use tokio::time::{timeout_at, Instant};
+    if let StartDb::Handshake(db) = start {
+        if use_statement(db).is_none() {
+            return Err(NotSelected::Refused(db, None));
+        }
+    }
+    let manager = conn.manager();
+    // The first checkout has the pool's own timeouts, replacements share ours.
+    let unavailable = |e: &dyn std::fmt::Display| NotSelected::Unavailable(e.to_string());
+    conn.get().await.map_err(|e| unavailable(&e))?;
+    let deadline = Instant::now() + 2 * RESET_TIMEOUT;
+    let mut why = String::new();
+    for _ in 0..=conn.max_size() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let c = match timeout_at(deadline, conn.get()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return Err(unavailable(&format!("{why}; then {e}"))),
+            Err(_) => return Err(unavailable(&format!("{why}; then no connection in time"))),
+        };
+        let moved = async {
+            match start {
+                StartDb::Handshake(db) => c.start_on(db).await,
+                StartDb::Default => manager.start_on_default(c).await,
+            }
+        };
+        let cause = match timeout_at(deadline.min(Instant::now() + RESET_TIMEOUT), moved).await {
+            Ok(Ok(warned)) => return Ok(warned),
+            Ok(Err(BackendError::Mysql(e))) if !loses_conn(&e) => match start {
+                StartDb::Handshake(db) => return Err(NotSelected::Refused(db, Some(e))),
+                StartDb::Default => e.to_string(),
+            },
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".into(),
+        };
+        why = format!("database not selected: {cause}");
+        debug!(env = env_name, "{why}");
+        manager.last_error.record(&why);
+        conn.discard();
+    }
+    Err(NotSelected::Unavailable(why))
+}
+
+/// Whether the connection is gone or out of step after `e`, unlike after a
+/// server-side refusal.
+fn loses_conn(e: &mysql_async::Error) -> bool {
+    !matches!(e, mysql_async::Error::Server(_)) || hangs_up(e)
+}
+
+fn audit_handshake_use(
     env_name: &str,
     client_user: &str,
-    conn: &mut mysql_async::Conn,
     db: &str,
-    client_sql: &str,
-) -> Result<bool, RouterError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let started = Instant::now();
-    // The client's statement is refused unrun; audit it too.
-    let refused = || {
-        AuditEvent::new(
-            env_name,
-            client_user,
-            client_sql,
-            AuditDecision::Error,
-            Some("handshake database not selected".into()),
-            None,
-            started.elapsed(),
-        )
-        .emit()
-    };
-    let Some(sql) = use_statement(db) else {
-        refused();
-        write_packet(
-            stream,
-            seq,
-            &err_packet(ER_WRONG_DB_NAME, b"42000", "incorrect database name"),
-        )
-        .await?;
-        return Ok(false);
-    };
-    let result = conn.query_drop(&sql).await;
-    let (decision, reason) = match &result {
-        Ok(()) => (AuditDecision::Allow, None),
-        Err(e) => (AuditDecision::Error, Some(format!("backend: {e}"))),
-    };
+    error: Option<&mysql_async::Error>,
+    started: Instant,
+) {
     AuditEvent::new(
         env_name,
         client_user,
-        &sql,
-        decision,
-        reason,
+        &use_statement(db).unwrap_or_default(),
+        match error {
+            None => AuditDecision::Allow,
+            Some(_) => AuditDecision::Error,
+        },
+        error.map(|e| format!("backend: {e}")),
         None,
         started.elapsed(),
     )
     .emit();
-    let Err(e) = result else { return Ok(true) };
-    warn!(env = env_name, err = %e, "handshake database not selected");
-    write_packet(stream, seq, &backend_err_packet(&e)).await?;
-    // A lost connection, unlike a server-side refusal, ends the session.
-    if matches!(e, mysql_async::Error::Server(_)) && !hangs_up(&e) {
-        refused();
-        Ok(false)
-    } else {
-        Err(e.into())
-    }
+}
+
+/// Answer a statement whose handshake database was refused: running it anyway
+/// would hit a database the client did not ask for. The selection stays
+/// pending, so every later statement gets the same error. Ending the session
+/// instead would hide the error: `mysql -D` swallows the one on its startup
+/// probe and then reports a lost connection.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_statement<S>(
+    stream: &mut S,
+    seq: &mut SequenceCounter,
+    env_name: &str,
+    client_user: &str,
+    db: &str,
+    error: Option<mysql_async::Error>,
+    client_sql: &str,
+    started: Instant,
+) -> Result<(), RouterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let reply = match &error {
+        Some(e) => {
+            warn!(env = env_name, err = %e, "handshake database not selected");
+            audit_handshake_use(env_name, client_user, db, error.as_ref(), started);
+            backend_err_packet(e)
+        }
+        None => err_packet(ER_WRONG_DB_NAME, b"42000", "incorrect database name"),
+    };
+    // The client's statement is refused unrun; audit it too.
+    AuditEvent::new(
+        env_name,
+        client_user,
+        client_sql,
+        AuditDecision::Error,
+        Some("handshake database not selected".into()),
+        None,
+        started.elapsed(),
+    )
+    .emit();
+    write_packet(stream, seq, &reply).await?;
+    Ok(())
 }
 
 fn timeout_err_packet() -> Vec<u8> {
