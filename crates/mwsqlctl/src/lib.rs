@@ -13,6 +13,7 @@ pub mod bastion;
 pub mod control_client;
 pub mod cred;
 pub mod envs;
+pub(crate) mod exec_path;
 pub mod import_poc;
 pub mod init;
 pub mod installer;

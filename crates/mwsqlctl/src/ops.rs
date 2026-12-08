@@ -16,7 +16,7 @@ use mw_core::secret::{SecretBytes, SecretStr};
 use mw_core::state::{init as state_init, KeystoreChoice, CONFIG_FILE_NAME};
 
 use crate::installer::{self, InstallParams};
-use crate::{bastion, cred, envs};
+use crate::{bastion, cred, envs, exec_path as exec};
 
 /// The (state dir, keystore) pair every op needs. Built once per session.
 #[derive(Clone, Copy)]
@@ -297,6 +297,31 @@ pub fn write_service_artifact(path: &Path, artifact: &str, force: bool) -> Resul
         bail!("{} exists; pass --force to overwrite", path.display());
     }
     std::fs::write(path, artifact).with_context(|| format!("write {}", path.display()))
+}
+
+/// What every service artifact is rendered from, after checking that only root
+/// can replace the binary (default: our `mwsqld` sibling). Warns about this
+/// mwsqlctl too: it is what administrators run elevated.
+pub fn service_params(
+    service_name: &str,
+    exec_path: Option<&Path>,
+    state_dir: &Path,
+) -> Result<InstallParams> {
+    let daemon = match exec_path {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_path()?,
+    };
+    let daemon = exec::checked(&daemon)?;
+    exec::check_text(state_dir)?;
+    let me = exec::resolve(&std::env::current_exe().context("resolve current exe")?)?;
+    for p in exec::problems(&me)? {
+        eprintln!("warning: others can replace the mwsqlctl you run elevated: {p}");
+    }
+    Ok(InstallParams::new(
+        service_name,
+        daemon.to_string_lossy(),
+        state_dir.to_string_lossy(),
+    ))
 }
 
 /// The mwsqld binary that should run as the service: a sibling of the running

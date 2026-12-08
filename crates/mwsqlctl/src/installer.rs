@@ -180,7 +180,9 @@ sudo chown -R {svc}:{svc} {state}
 sudo install -m0644 {svc}.service /etc/systemd/system/{svc}.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now {svc}
-sudo usermod -aG {admin_group} $(whoami)   # your login user; re-login to apply
+# Optional: let an account configure envs without sudo. It can then turn
+# read-only off and redirect the logins, so never the one an AI agent runs as:
+# sudo usermod -aG {admin_group} <user>   # applies at the next login
 journalctl -u {svc} -f
 "#,
         svc = p.service_name,
@@ -248,7 +250,9 @@ New-Item -ItemType Directory -Force -Path $state | Out-Null
 # Admin group whose members drive the control pipe without elevation. The
 # daemon builds the pipe DACL granting this group at startup.
 New-LocalGroup -Name '{admin_group}' -Description 'middleWHERE admins' -ErrorAction SilentlyContinue | Out-Null
-Add-LocalGroupMember -Group '{admin_group}' -Member $env:USERNAME -ErrorAction SilentlyContinue
+# Optional: let an account configure envs without elevation. It can then turn
+# read-only off and redirect the logins, so never the one an AI agent runs as:
+# Add-LocalGroupMember -Group '{admin_group}' -Member '<user>'   # applies at the next login
 
 # Create the service bound to a virtual service account.
 # \`" because Windows PowerShell does not escape quotes inside an argument, and
@@ -289,7 +293,9 @@ sudo systemctl daemon-reload
 sudo systemctl start {svc}
 sudo {exe} --state-dir {state} --file-keystore  init   # if not yet initialized
 sudo systemctl enable --now {svc}
-sudo usermod -aG {admin_group} $(whoami)   # your login user; re-login to apply
+# Optional: let an account configure envs without sudo. It can then turn
+# read-only off and redirect the logins, so never the one an AI agent runs as:
+# sudo usermod -aG {admin_group} <user>   # applies at the next login
 journalctl -u {svc} -f
 "#,
         svc = p.service_name,
@@ -315,10 +321,12 @@ GMAXID=$(dscl . -list /Groups PrimaryGroupID | awk '{{print $2}}' | sort -n | ta
 GNEWID=$((GMAXID+1))
 sudo dscl . -create /Groups/{admin_group}
 sudo dscl . -create /Groups/{admin_group} PrimaryGroupID $GNEWID
-sudo dscl . -append /Groups/{admin_group} GroupMembership $(whoami)   # re-login to apply
-sudo mkdir -p {state}
-sudo chown -R _middlewhere {state}
-sudo chmod 700 {state}
+# Optional: let an account configure envs without sudo. It can then turn
+# read-only off and redirect the logins, so never the one an AI agent runs as:
+# sudo dscl . -append /Groups/{admin_group} GroupMembership <user>   # applies at the next login
+sudo mkdir -p "{state}"
+sudo chown -R _middlewhere "{state}"
+sudo chmod 700 "{state}"
 # Runtime dir for the control socket (launchd has no RuntimeDirectory):
 sudo mkdir -p /var/run/middlewhere
 sudo chown _middlewhere:{admin_group} /var/run/middlewhere
@@ -441,9 +449,8 @@ mod tests {
         assert!(s.contains("chown -R mwsqld:mwsqld /var/lib/middlewhere"));
         assert!(s.contains("systemctl enable --now mwsqld"));
         // The admins group must exist before the unit (SupplementaryGroups)
-        // starts, and the operator is added so they reach the socket sans sudo.
+        // starts.
         assert!(s.contains("groupadd --system middlewhere-admins"));
-        assert!(s.contains("usermod -aG middlewhere-admins"));
     }
 
     #[test]
@@ -452,14 +459,34 @@ mod tests {
         // so the group must be created before `systemctl start`.
         let s = linux_operator_steps(&params());
         assert!(s.contains("groupadd --system middlewhere-admins"));
-        assert!(s.contains("usermod -aG middlewhere-admins"));
+    }
+
+    #[test]
+    fn nobody_becomes_an_admin_unless_asked() {
+        let p = params();
+        for text in [
+            linux_operator_steps_fixed_user(&p),
+            linux_operator_steps(&p),
+            macos_account_steps(&p),
+            windows_install_ps1(&p),
+        ] {
+            let adds: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    ["usermod", "GroupMembership", "Add-LocalGroupMember"]
+                        .iter()
+                        .any(|w| l.contains(w))
+                })
+                .collect();
+            assert_eq!(adds.len(), 1, "{text}");
+            assert!(adds[0].starts_with("# "), "{}", adds[0]);
+        }
     }
 
     #[test]
     fn macos_steps_create_group_and_runtime_dir() {
         let s = macos_account_steps(&params());
         assert!(s.contains("dscl . -create /Groups/middlewhere-admins"));
-        assert!(s.contains("GroupMembership"));
         // launchd has no RuntimeDirectory, so the operator makes the socket dir
         // group-owned by the admins group and 0710 (owner + group-traverse).
         assert!(s.contains("mkdir -p /var/run/middlewhere"));
@@ -505,9 +532,8 @@ mod tests {
         assert!(ps.contains("/inheritance:r"));
         assert!(ps.contains(r"BUILTIN\Administrators"));
         // The daemon builds the pipe DACL for this group; the installer must
-        // create it and add the operator (idempotent via SilentlyContinue).
+        // create it (idempotent via SilentlyContinue).
         assert!(ps.contains("New-LocalGroup -Name 'middlewhere-admins'"));
-        assert!(ps.contains("Add-LocalGroupMember -Group 'middlewhere-admins'"));
         assert!(ps.contains("-ErrorAction SilentlyContinue"));
     }
 

@@ -9,7 +9,6 @@ use mw_core::secret::SecretStr;
 use mw_core::state::{default_state_dir, env_flag, resolve_cli_target};
 
 use mwsqlctl::backend::Backend;
-use mwsqlctl::installer::InstallParams;
 use mwsqlctl::ops::{self, Target};
 use mwsqlctl::TokenSink;
 use mwsqlctl::{audit_tail, bastion, control_client, cred, envs, init, uninstall, wizard};
@@ -107,9 +106,13 @@ struct InitArgs {
     #[arg(long, default_value = "mwsqld")]
     service_name: String,
     /// Path to the mwsqld binary baked into the unit. Defaults to a `mwsqld`
-    /// sibling of this executable.
+    /// sibling of this executable. Refused if anyone but root can replace it.
     #[arg(long)]
     exec_path: Option<PathBuf>,
+    /// Let this account administer middleWHERE without sudo. It can then turn
+    /// read-only off and redirect the logins: never the one an AI agent runs as.
+    #[arg(long, value_name = "USER")]
+    admin: Option<String>,
 }
 
 #[derive(Args)]
@@ -205,7 +208,8 @@ struct InstallServiceArgs {
     #[arg(long, default_value = "mwsqld")]
     service_name: String,
     /// Path to the mwsqld binary baked into the unit. Defaults to a
-    /// `mwsqld` sibling of this executable.
+    /// `mwsqld` sibling of this executable. Refused if anyone but root can
+    /// replace it.
     #[arg(long)]
     exec_path: Option<PathBuf>,
     /// Write the artifact here instead of printing it. Caller must already
@@ -526,6 +530,7 @@ fn main() -> Result<()> {
             file_keystore,
             service_name: a.service_name.clone(),
             exec_path: a.exec_path.clone(),
+            admin: a.admin.clone(),
             uac: cli.uac,
         });
     }
@@ -1310,15 +1315,7 @@ fn run_install_service(a: &InstallServiceArgs, state_dir: Option<PathBuf>) -> Re
     // wins. This keeps the DynamicUser unit; the wizard generates the fixed-user
     // variant.
     let svc_state_dir = state_dir.unwrap_or_else(default_state_dir);
-    let exec_path = match a.exec_path.clone() {
-        Some(p) => p,
-        None => ops::default_daemon_path()?,
-    };
-    let params = InstallParams::new(
-        &a.service_name,
-        exec_path.to_string_lossy().to_string(),
-        svc_state_dir.to_string_lossy().to_string(),
-    );
+    let params = ops::service_params(&a.service_name, a.exec_path.as_deref(), &svc_state_dir)?;
     let art = ops::build_service_artifact(&params, false)?;
     if let Some(path) = a.write.clone() {
         ops::write_service_artifact(&path, &art.artifact, a.force)?;

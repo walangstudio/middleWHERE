@@ -42,10 +42,13 @@ ports (≥6033) are bound, so no capabilities are needed.
     sudo /usr/local/bin/mwsqld --state-dir /var/lib/middlewhere --file-keystore init
     # add bastions/creds/envs with mwsqlctl against the same state dir, then:
     sudo systemctl enable --now mwsqld
-    sudo usermod -aG middlewhere-admins "$USER"   # you, the admin; re-login to apply. Never the account an agent runs as
+
+Configure it with `sudo mwsqlctl`. `sudo usermod -aG middlewhere-admins <user>`
+lets an account do it without `sudo`; never the one an agent runs as.
 
 `mwsqld` and every folder above it must be writable by root only: whoever can
-replace the binary runs as the service. See "Safe setup for AI agents" in the
+replace the binary runs as the service. `install-service` refuses any other
+path. See "Safe setup for AI agents" in the
 main README.
 
 ## macOS (launchd)

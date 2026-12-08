@@ -36,6 +36,23 @@ versions are fixes only.
 - `READ WRITE` in `BEGIN`, `START TRANSACTION` and `SET TRANSACTION` is refused
   on a read-only env, and so are MariaDB's `NEXTVAL` and `SETVAL`.
 
+### Changed
+- **`mwsqlctl init` no longer makes you an administrator of middleWHERE.** It
+  used to add the account that ran it to `middlewhere-admins`, and an AI agent
+  under that account could then turn read-only off. Use `sudo mwsqlctl`, or
+  `init --admin <user>` for an account no agent uses. Existing members stay:
+  - Linux: `getent group middlewhere-admins`, `sudo gpasswd -d <user> middlewhere-admins`
+  - macOS: `dscl . -read /Groups/middlewhere-admins GroupMembership`,
+    `sudo dscl . -delete /Groups/middlewhere-admins GroupMembership <user>`
+  - Windows: `net localgroup middlewhere-admins`, `net localgroup middlewhere-admins <user> /delete`
+- **`init` and `install-service` refuse an `mwsqld` that anyone but root (Windows:
+  administrators) can replace**, or whose path the service files cannot hold, and
+  print what to do. On Windows `init` also refuses to start an existing service
+  that runs another file.
+
+### Fixed
+- The printed macOS steps quote the state folder, which has a space in its name.
+
 ## [0.6.4] - 2026-12-08
 
 Security release for every env, MySQL and PostgreSQL. Upgrade, and until then

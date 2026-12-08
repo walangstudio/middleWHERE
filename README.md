@@ -123,14 +123,15 @@ All of these must hold:
    `.env` files, `~/.my.cnf`, `~/.pgpass`, shell history, the agent's config.
 
 Members of `middlewhere-admins` can turn read-only off, or point an env at
-another server and receive the login there. Treat membership like root.
+another server and receive the login there. Treat membership like root. Nobody
+is a member unless you add them.
 
 ### Linux, step by step
 
 As yourself, with `sudo`, after [installing](#install) to `/usr/local/bin`:
 
 ```sh
-/usr/local/bin/mwsqlctl init              # adds YOU to middlewhere-admins; log in again after
+/usr/local/bin/mwsqlctl init              # asks for sudo
 sudo useradd --create-home agent          # the account the agent will run as
 sudo /usr/local/bin/mwsqlctl grant <env>  # prints the token to give the agent
 ```
@@ -246,10 +247,13 @@ than the agent share its machine and env; `mwsqlctl grant` replaces a token.
 
 `init` installs middleWHERE as a service. It self-elevates (asking first),
 creates the `mwsqld` system account, seeds the sealed config, writes a
-hardened service unit, starts it, and adds you to the `middlewhere-admins`
-group so you can configure it later without `sudo` (log in again for the
-membership to take effect). Members control every env, so never run an AI
-agent as that account: see [Safe setup for AI agents](#safe-setup-for-ai-agents).
+hardened service unit, and starts it. It refuses to install an `mwsqld` that
+anyone but root can replace.
+
+Configuring it later needs `sudo` (Windows: an elevated shell). `init --admin
+<user>` adds an account to the `middlewhere-admins` group, which can do it
+without, from its next login on. Members control every env, so never run an AI
+agent as such an account: see [Safe setup for AI agents](#safe-setup-for-ai-agents).
 
 `init` then asks **Configure connections now?** Answer yes and it walks you
 through bastions, credentials, and environments right there, still elevated,

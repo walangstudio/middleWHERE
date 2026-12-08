@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use mw_core::state::{default_state_dir, resolve_service_install_target};
 
@@ -30,6 +30,8 @@ pub struct InitOpts {
     pub service_name: String,
     /// mwsqld binary baked into the unit; defaults to a sibling of this exe.
     pub exec_path: Option<PathBuf>,
+    /// Account to add to the admins group; nobody by default.
+    pub admin: Option<String>,
     /// Set on the Windows UAC-relaunched child: don't re-elevate, and pause
     /// before the (new) console closes so the one-time token stays readable.
     pub uac: bool,
@@ -44,6 +46,12 @@ pub fn run(opts: InitOpts) -> Result<()> {
 
 fn run_inner(opts: InitOpts) -> Result<()> {
     let service = !opts.user;
+    if let Some(user) = &opts.admin {
+        if !service {
+            bail!("--admin is for the service; a --user install belongs to your account");
+        }
+        service::validate_admin(user)?;
+    }
 
     if service {
         // Baked into useradd / chown / User= / the unit path; validate before
@@ -92,17 +100,12 @@ fn run_inner(opts: InitOpts) -> Result<()> {
     // ---- service mode: root on Linux, or print-steps elsewhere ----
     println!("middleWHERE — install service deployment");
     println!("State dir: {} (root-owned)\n", state_dir.display());
+    // Before anything is created or changed.
+    let params = ops::service_params(&opts.service_name, opts.exec_path.as_deref(), &state_dir)?;
 
     if cfg!(target_os = "linux") && service::is_root() {
         service::ensure_service_user(&opts.service_name)?;
         service::ensure_admins_group()?;
-        // $SUDO_USER is the human who ran `sudo mwsqlctl init`; add them to the
-        // admins group so they reach the control socket without sudo. Raw root
-        // (no SUDO_USER) falls back to a printed manual command.
-        let operator = std::env::var("SUDO_USER")
-            .ok()
-            .filter(|u| !u.is_empty() && u != "root");
-        service::add_operator_to_admins(operator.as_deref())?;
     }
 
     seed_if_needed(t, &state_dir)?;
@@ -113,7 +116,11 @@ fn run_inner(opts: InitOpts) -> Result<()> {
         service::chown_state_dir(&state_dir, &opts.service_name)?;
     }
 
-    service::install_and_enable_service(&opts.service_name, opts.exec_path.as_deref(), &state_dir)?;
+    service::install_and_enable_service(&params)?;
+    // After the install: on Windows its script creates the group.
+    if let Some(user) = &opts.admin {
+        service::add_admin(user)?;
+    }
 
     // The Windows UAC child redirects stdout to a temp file, so its interactive
     // prompts would be invisible — skip the inline wizard there and point at the
@@ -157,7 +164,9 @@ fn offer_configure(
             // show in a redirected UAC child), so it must be run already-elevated.
             println!("  mwsqlctl wizard      # from an elevated PowerShell (Run as administrator)");
         } else {
-            println!("  mwsqlctl wizard");
+            // In full: sudo does not look in /usr/local/bin everywhere.
+            let me = std::env::current_exe().unwrap_or_else(|_| "mwsqlctl".into());
+            println!("  sudo {} wizard", me.display());
         }
     }
     Ok(())
@@ -180,6 +189,10 @@ fn forwarded_args(opts: &InitOpts) -> Vec<OsString> {
         v.push("--exec-path".into());
         v.push(ep.as_os_str().to_owned());
     }
+    if let Some(user) = &opts.admin {
+        v.push("--admin".into());
+        v.push(user.into());
+    }
     v
 }
 
@@ -194,6 +207,7 @@ mod tests {
             file_keystore: true,
             service_name: "mwsqld".into(),
             exec_path: Some(PathBuf::from("/usr/local/bin/mwsqld")),
+            admin: Some("ops".into()),
             uac: false,
         }
     }
@@ -214,6 +228,7 @@ mod tests {
         assert!(fwd.contains(&"--service-name".to_string()));
         assert!(fwd.contains(&"mwsqld".to_string()));
         assert!(fwd.contains(&"--exec-path".to_string()));
+        assert!(fwd.ends_with(&["--admin".to_string(), "ops".to_string()]));
     }
 
     #[test]
@@ -224,6 +239,7 @@ mod tests {
             file_keystore: false,
             service_name: "mwsqld".into(),
             exec_path: None,
+            admin: None,
             uac: false,
         };
         let fwd: Vec<String> = forwarded_args(&o)

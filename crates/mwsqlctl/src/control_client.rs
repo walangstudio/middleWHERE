@@ -27,9 +27,12 @@ use crate::ops;
 /// the fixed default the CLI dials.
 pub const CONTROL_SERVICE_NAME: &str = "mwsqld";
 
-/// The privileged group whose members may drive the control channel; only used
-/// to phrase the "you're not authorized" hint. Mirrors `control::ADMIN_GROUP`.
-const ADMIN_GROUP: &str = "middlewhere-admins";
+/// What to do when this account may not administer the service.
+const HOW_TO_ADMIN: &str = if cfg!(windows) {
+    "run it as administrator"
+} else {
+    "run it with sudo"
+};
 
 /// A failed control-channel call, split so the router can tell "the daemon isn't
 /// running" (worth an `--offline` hint) apart from every other failure.
@@ -387,7 +390,7 @@ fn exchange<S: Read + Write>(stream: &mut S, req: &Request) -> Result<Response> 
 fn finish(exchanged: Result<Response>) -> Result<Response, CallError> {
     match exchanged {
         Ok(Response::Denied(m)) => Err(CallError::Failed(anyhow!(
-            "permission denied: {m} (are you in the {ADMIN_GROUP} group?)"
+            "permission denied: {m}; {HOW_TO_ADMIN}"
         ))),
         Ok(Response::Error(m)) => Err(CallError::Failed(anyhow!("{m}"))),
         Ok(ok) => Ok(ok),
@@ -408,8 +411,7 @@ fn call_unix(service_name: &str, state_dir: &Path, req: &Request) -> Result<Resp
                     CallError::Unreachable(path.display().to_string())
                 }
                 std::io::ErrorKind::PermissionDenied => CallError::Failed(anyhow!(
-                    "permission denied opening the control socket {} \
-                     (need root or membership in {ADMIN_GROUP})",
+                    "permission denied opening the control socket {}; {HOW_TO_ADMIN}",
                     path.display()
                 )),
                 _ => CallError::Failed(
@@ -484,8 +486,7 @@ fn call_windows(service_name: &str, req: &Request) -> Result<Response, CallError
             }
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 return Err(CallError::Failed(anyhow!(
-                    "permission denied opening the control pipe (need Administrator \
-                     or membership in {ADMIN_GROUP})"
+                    "permission denied opening the control pipe; {HOW_TO_ADMIN}"
                 )));
             }
             Err(e) => {
