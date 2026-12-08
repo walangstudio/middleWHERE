@@ -138,18 +138,21 @@ sudo /usr/local/bin/mwsqlctl grant <env>  # prints the token to give the agent
 
 Run the agent as `agent`, and give it only the host, port, env name and token.
 
-Check it:
+Check it, as the agent's account:
 
 ```sh
-id agent                                  # no sudo, wheel, docker, lxd, incus, middlewhere-admins
-sudo -l -U agent                          # must say it may not run sudo
-systemctl cat mwsqld | grep ExecStart     # the binary the service runs
-namei -l /usr/local/bin/mwsqld            # every line owned by root, none writable by group or others
-sudo -u agent /usr/local/bin/mwsqlctl status   # must be refused
+sudo -u agent /usr/local/bin/mwsqlctl doctor   # exit 0: nothing unsafe found, 1: unsafe, 2: could not check everything
+sudo -l -U agent                               # must say it may not run sudo
 ```
+
+`doctor` changes nothing. It checks points 1 to 3 above: whether this account
+can administer the service, is root in some other way, can read the service's
+files or replace its binaries. It leaves one line in the audit log. It does not
+look for other copies of the login, nor at the database account.
 
 On Windows, create a standard (non-administrator) user for the agent and keep
 the binaries in `C:\Program Files\middleWHERE`. On macOS, use a standard user.
+Run `mwsqlctl doctor` in a shell of that user.
 
 ### The database account
 

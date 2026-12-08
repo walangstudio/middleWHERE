@@ -36,6 +36,12 @@ versions are fixes only.
 - `READ WRITE` in `BEGIN`, `START TRANSACTION` and `SET TRANSACTION` is refused
   on a read-only env, and so are MariaDB's `NEXTVAL` and `SETVAL`.
 
+### Added
+- **`mwsqlctl doctor`**, run as the account an AI agent uses, looks for ways that
+  account has around middleWHERE: administering the service, being root in some
+  other way, reading the service's files, replacing its binaries. Exit code 0:
+  nothing unsafe found, 1: unsafe, 2: something could not be checked.
+
 ### Changed
 - **`mwsqlctl init` no longer makes you an administrator of middleWHERE.** It
   used to add the account that ran it to `middlewhere-admins`, and an AI agent

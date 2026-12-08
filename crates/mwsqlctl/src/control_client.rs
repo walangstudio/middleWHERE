@@ -41,8 +41,11 @@ pub enum CallError {
     /// Nothing is listening — no socket/pipe, or a stale socket with no daemon
     /// behind it. The service is almost certainly not running.
     Unreachable(String),
-    /// Everything else: a framing/protocol error, a transport permission denial,
-    /// or a `Denied`/`Error` response from the daemon.
+    /// This account may not administer the service: refused by the socket's or
+    /// pipe's permissions, or by the daemon.
+    Denied(anyhow::Error),
+    /// Everything else: a framing/protocol error, or an `Error` response from
+    /// the daemon.
     Failed(anyhow::Error),
 }
 
@@ -350,7 +353,7 @@ pub fn checked_call(state_dir: &Path, req: &Request) -> Result<Response> {
              config directly.",
             offline_hint()
         ),
-        Err(CallError::Failed(e)) => Err(e),
+        Err(CallError::Denied(e) | CallError::Failed(e)) => Err(e),
     }
 }
 
@@ -389,7 +392,7 @@ fn exchange<S: Read + Write>(stream: &mut S, req: &Request) -> Result<Response> 
 /// value the caller renders.
 fn finish(exchanged: Result<Response>) -> Result<Response, CallError> {
     match exchanged {
-        Ok(Response::Denied(m)) => Err(CallError::Failed(anyhow!(
+        Ok(Response::Denied(m)) => Err(CallError::Denied(anyhow!(
             "permission denied: {m}; {HOW_TO_ADMIN}"
         ))),
         Ok(Response::Error(m)) => Err(CallError::Failed(anyhow!("{m}"))),
@@ -410,7 +413,7 @@ fn call_unix(service_name: &str, state_dir: &Path, req: &Request) -> Result<Resp
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
                     CallError::Unreachable(path.display().to_string())
                 }
-                std::io::ErrorKind::PermissionDenied => CallError::Failed(anyhow!(
+                std::io::ErrorKind::PermissionDenied => CallError::Denied(anyhow!(
                     "permission denied opening the control socket {}; {HOW_TO_ADMIN}",
                     path.display()
                 )),
@@ -485,7 +488,7 @@ fn call_windows(service_name: &str, req: &Request) -> Result<Response, CallError
                 return Err(CallError::Unreachable(pipe));
             }
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                return Err(CallError::Failed(anyhow!(
+                return Err(CallError::Denied(anyhow!(
                     "permission denied opening the control pipe; {HOW_TO_ADMIN}"
                 )));
             }

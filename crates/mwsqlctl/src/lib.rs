@@ -12,6 +12,7 @@ pub mod backend;
 pub mod bastion;
 pub mod control_client;
 pub mod cred;
+pub mod doctor;
 pub mod envs;
 pub(crate) mod exec_path;
 pub mod import_poc;

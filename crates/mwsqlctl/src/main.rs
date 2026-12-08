@@ -11,7 +11,7 @@ use mw_core::state::{default_state_dir, env_flag, resolve_cli_target};
 use mwsqlctl::backend::Backend;
 use mwsqlctl::ops::{self, Target};
 use mwsqlctl::TokenSink;
-use mwsqlctl::{audit_tail, bastion, control_client, cred, envs, init, uninstall, wizard};
+use mwsqlctl::{audit_tail, bastion, control_client, cred, doctor, envs, init, uninstall, wizard};
 
 #[derive(Parser)]
 #[command(name = "mwsqlctl", version, about = "middleWHERE admin CLI")]
@@ -82,6 +82,10 @@ enum Cmd {
     Grant(GrantArgs),
     /// Import an existing `.env` + `secrets/` deployment into the sealed config.
     Import(ImportArgs),
+    /// Look for ways around middleWHERE. Run it as the account the AI agent
+    /// uses. Changes nothing. Exit code: 0 nothing unsafe found, 1 unsafe, 2
+    /// something could not be checked.
+    Doctor(DoctorArgs),
     /// Show what the running mwsqld is serving: each env's listener, backend
     /// connections, bastion state, and last backend error.
     Status,
@@ -113,6 +117,13 @@ struct InitArgs {
     /// read-only off and redirect the logins: never the one an AI agent runs as.
     #[arg(long, value_name = "USER")]
     admin: Option<String>,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    /// The service to check.
+    #[arg(long, default_value = "mwsqld")]
+    service_name: String,
 }
 
 #[derive(Args)]
@@ -545,6 +556,10 @@ fn main() -> Result<()> {
             uac: cli.uac,
         });
     }
+    if let Cmd::Doctor(a) = &cli.cmd {
+        let dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
+        std::process::exit(doctor::run(&a.service_name, &dir));
+    }
     // install-service only renders an artifact from its args (it never reads the
     // sealed config), so it's dispatched directly, no mode/privilege gate.
     if let Cmd::InstallService(a) = &cli.cmd {
@@ -636,7 +651,11 @@ fn main() -> Result<()> {
     let mut restart_hint = !use_channel && cmd_is_mutation(&cli.cmd);
 
     match cli.cmd {
-        Cmd::Wizard(_) | Cmd::Init(_) | Cmd::Uninstall(_) | Cmd::InstallService(_) => {
+        Cmd::Wizard(_)
+        | Cmd::Init(_)
+        | Cmd::Uninstall(_)
+        | Cmd::InstallService(_)
+        | Cmd::Doctor(_) => {
             unreachable!("handled above")
         }
         Cmd::Bastion(BastionCmd::Add(mut a)) => {
@@ -983,7 +1002,9 @@ fn main() -> Result<()> {
                 Err(control_client::CallError::Unreachable(_)) => {
                     bail!("the middleWHERE service is not running; status shows a running service")
                 }
-                Err(control_client::CallError::Failed(e)) => return Err(e),
+                Err(
+                    control_client::CallError::Denied(e) | control_client::CallError::Failed(e),
+                ) => return Err(e),
             };
             for row in rows {
                 println!("{row}");
@@ -1103,7 +1124,8 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Wizard(_)
         | Cmd::Init(_)
         | Cmd::Uninstall(_)
-        | Cmd::InstallService(_) => false,
+        | Cmd::InstallService(_)
+        | Cmd::Doctor(_) => false,
         Cmd::Bastion(_)
         | Cmd::Cred(_)
         | Cmd::Env(_)
