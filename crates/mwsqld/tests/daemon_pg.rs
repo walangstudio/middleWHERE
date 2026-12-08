@@ -550,3 +550,312 @@ async fn pg_conn_with_a_sql_prepared_statement_is_not_reused() {
     assert_ne!(a_pid, b_pid, "the connection was reused");
     assert_eq!(leaked, "0", "the next session sees the prepared statement");
 }
+
+async fn pg_direct(url: &str) -> tokio_postgres::Client {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+/// Rows of `t`, whether the sequence moved, and a setting: what a read-only
+/// client must not be able to change.
+struct Sentinel(&'static str);
+
+impl Sentinel {
+    const UNTOUCHED: &'static str = "2|f|off";
+
+    async fn reset(&self, c: &tokio_postgres::Client) {
+        let t = self.0;
+        // On its own: it applies from the next transaction.
+        c.batch_execute("SET default_transaction_read_only = off")
+            .await
+            .unwrap();
+        c.batch_execute(&format!(
+            "DROP TABLE IF EXISTS {t}; DROP SEQUENCE IF EXISTS {t}_seq; \
+             CREATE TABLE {t} (x int); INSERT INTO {t} VALUES (1), (2); \
+             CREATE SEQUENCE {t}_seq"
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn read(&self, c: &tokio_postgres::Client) -> String {
+        let t = self.0;
+        pg_one(
+            c,
+            &format!(
+                "SELECT (SELECT count(*) FROM {t}) || '|' || \
+                 (SELECT CASE WHEN is_called THEN 't' ELSE 'f' END FROM {t}_seq) || '|' || \
+                 current_setting('default_transaction_read_only')"
+            ),
+        )
+        .await
+    }
+
+    async fn drop(&self, c: &tokio_postgres::Client) {
+        let t = self.0;
+        c.batch_execute(&format!("DROP TABLE {t}; DROP SEQUENCE {t}_seq"))
+            .await
+            .unwrap();
+    }
+}
+
+/// Statements sqlparser reads as a harmless SELECT and Postgres does not.
+/// Each one is first run directly, to show it does write.
+#[tokio::test]
+async fn pg_hidden_code_does_not_run() {
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    let admin = pg_direct(&url).await;
+    let sentinel = Sentinel("mw_hidden");
+    let tmp = TempDir::new().unwrap();
+    let port = pick_free_port().await;
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |_| {});
+    let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
+    let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
+        .await
+        .unwrap();
+    let (tx, rx) = broadcast::channel(1);
+    let h = tokio::spawn(std::sync::Arc::new(daemon).run(rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client = pg_connect(port).await;
+    let mut ran = Vec::new();
+    for sql in [
+        "SELECT 1 --\r; DELETE FROM mw_hidden",
+        "SELECT 1 --\r, nextval('mw_hidden_seq')",
+        r"SELECT N'\'; DELETE FROM mw_hidden --'",
+        "SELECT 1 /* /* */* */ ; DELETE FROM mw_hidden -- */",
+        "SELECT $a$x$$a$; DELETE FROM mw_hidden --$a$",
+        "SELECT E'a'\n'b\\''; DELETE FROM mw_hidden --'",
+        "SELECT 4 <--'\n 2; DELETE FROM mw_hidden --'",
+        "SELECT 4 </*'\n*/ 2; DELETE FROM mw_hidden --'",
+        "SELECT 4 -/*'\n*/ 2; DELETE FROM mw_hidden --'",
+        r#"SELECT U&"nextva\006c"('mw_hidden_seq')"#,
+        "SELECT ('mw_hidden_seq'::regclass).nextval",
+        "SELECT s.nextval FROM regclass('mw_hidden_seq') s",
+        "SELECT (ARRAY['mw_hidden_seq'::regclass])[1].nextval",
+        "SELECT '{}'::jsonb ?nextval('mw_hidden_seq')::text",
+    ] {
+        sentinel.reset(&admin).await;
+        let _ = admin.simple_query(sql).await;
+        assert_ne!(
+            sentinel.read(&admin).await,
+            Sentinel::UNTOUCHED,
+            "does nothing even directly, so it tests nothing: {sql:?}"
+        );
+
+        sentinel.reset(&admin).await;
+        let simple = client.simple_query(sql).await.is_ok();
+        let extended = client.query(sql, &[]).await.is_ok();
+        if sentinel.read(&admin).await != Sentinel::UNTOUCHED || simple || extended {
+            ran.push(sql);
+        }
+    }
+    // Comment blanking is not enough if a parameter can bring a comment back.
+    sentinel.reset(&admin).await;
+    let inlined = client
+        .query(
+            r"SELECT E'\' $1 ', $1::text",
+            &[&"--\r; DELETE FROM mw_hidden --"],
+        )
+        .await;
+    let inlined_ok = inlined.map(|r| (r[0].get::<_, String>(0), r[0].get::<_, String>(1)));
+    let after_inline = sentinel.read(&admin).await;
+    // A startup setting takes the same path as a SET.
+    let startup = format!(
+        "host=127.0.0.1 port={port} user=pg_env password={TOKEN} dbname=postgres \
+         application_name='a\\\\\\'; DELETE FROM mw_hidden --'"
+    );
+    let (c, connection) = tokio_postgres::connect(&startup, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let app = pg_one(&c, "SHOW application_name").await;
+    let after_startup = sentinel.read(&admin).await;
+    sentinel.drop(&admin).await;
+    tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+
+    assert!(ran.is_empty(), "reached the backend: {ran:#?}");
+    assert_eq!(
+        inlined_ok.unwrap(),
+        ("' $1 ".into(), "--\r; DELETE FROM mw_hidden --".into())
+    );
+    assert_eq!(after_inline, Sentinel::UNTOUCHED);
+    assert_eq!(app, r"a\'; DELETE FROM mw_hidden --");
+    assert_eq!(after_startup, Sentinel::UNTOUCHED);
+}
+
+/// Rebuilding a statement keeps its result.
+#[tokio::test]
+async fn pg_rebuilt_statements_return_the_same() {
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    let admin = pg_direct(&url).await;
+    let tmp = TempDir::new().unwrap();
+    let port = pick_free_port().await;
+    let ks = build_pg_state(tmp.path(), "pg_env", port, Some(&url), |_| {});
+    let cfg = mwsqld::load_config(tmp.path(), &ks).unwrap();
+    let daemon = Daemon::bind(tmp.path().to_path_buf(), &cfg, "127.0.0.1", false, ks)
+        .await
+        .unwrap();
+    let (tx, rx) = broadcast::channel(1);
+    let h = tokio::spawn(std::sync::Arc::new(daemon).run(rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client = pg_connect(port).await;
+    let mut differ = Vec::new();
+    for sql in [
+        "SELECT 'it''s', 'a\\b', 'é', ''",
+        r"SELECT E'it\'s', E'\b\f\n\r\t\\\'\x41\101\u00e9\U0001F600\q', E'a''b'",
+        "SELECT U&'d\\0061t\\+000061', $$it's \\ $1$$, $q$ a $b$ $$ c $q$",
+        "SELECT B'101', b'', X'1F', x'ab'",
+        "SELECT 'a_b' LIKE 'a\\_b', 'a%' LIKE 'a!%' ESCAPE '!', 'a_' LIKE 'a\\_' ESCAPE '\\'",
+        "SELECT date'2020-01-02' + interval'1 day', 1.5e3, .5, 1e-2",
+        "SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb->'a'->>'b', '{\"a\":1}'::jsonb @> '{\"a\":1}'",
+        "SELECT '{\"a\":{\"b\":1}}'::jsonb#>>'{a,b}', '[1]'::jsonb||'[2]'::jsonb",
+        "SELECT ARRAY[1,2]||3, (ARRAY['x','y'])[2], 3!=4, 3<>3, -(-2), 5%3, 2^3, |/16.0",
+        "SELECT \"we\"\"ird\", q.\"x y\" FROM (SELECT 1 AS \"we\"\"ird\", 2 AS \"x y\") AS q",
+        "SELECT q.* FROM (VALUES (1,'a'),(2,'b')) AS q(n,\"S\") ORDER BY q.\"S\" DESC",
+        "SELECT '{\"k\":1}'::jsonb ? 'k', '{\"k\":1}'::jsonb ?| ARRAY['k']",
+        "SELECT u & \"x\" FROM (VALUES (3,1)) AS t(u,x)",
+        "SELECT 1 -- one\r\n, 2 /* two */ , 3\r\n",
+        "SELECT (r).n FROM (SELECT q AS r FROM (SELECT 7 AS n) q) z",
+        "SELECT c.relname ~ '^(pg_class)$' FROM pg_catalog.pg_class c WHERE c.relname = 'pg_class'",
+        "SELECT regexp_replace('a1', '(\\d)', '<\\1>'), 'a' ~* 'A', E'\\\\' = '\\'",
+    ] {
+        let want = format!("{:?}", rows(&admin, sql).await);
+        let got = format!("{:?}", rows(&client, sql).await);
+        if want != got || want.starts_with("Err") {
+            differ.push(format!("{sql}\n  direct {want}\n  proxy  {got}"));
+        }
+    }
+    tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    Ok(c.simple_query(sql)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+/// Random statements with a write behind some quoting or comment trick, run
+/// on a login that can write. What the firewall allows must not write. The
+/// same statements judged as the client wrote them do, which shows that the
+/// generator finds such tricks. MW_PG_FUZZ sets how many to try.
+#[tokio::test]
+async fn pg_random_tricks_do_not_write() {
+    use mw_core::{pg_text, policy};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    let Some(url) = std::env::var("PG_TEST_URL").ok() else {
+        eprintln!("skipping: PG_TEST_URL not set");
+        return;
+    };
+    const PARTS: &[&str] = &[
+        "1",
+        "4 <",
+        "4 -",
+        "4 +",
+        "'",
+        "''",
+        "'x'",
+        "E'",
+        "E'a'",
+        "N'",
+        "U&'",
+        "\\",
+        "\\'",
+        "\"",
+        "$a$",
+        "$$",
+        "$",
+        "x",
+        "--",
+        "/*",
+        "*/",
+        "/",
+        "*",
+        "\n",
+        "\r",
+        " ",
+        " ",
+        ",",
+        "2",
+        "'{}'::jsonb ?",
+        "'{}'::jsonb ? ",
+    ];
+    const WRITES: &[&str] = &[
+        "; DELETE FROM mw_fuzz ",
+        ", nextval('mw_fuzz_seq') ",
+        "nextval('mw_fuzz_seq')::text ",
+        ", set_config('default_transaction_read_only','on',false) ",
+    ];
+    const ENDS: &[&str] = &[
+        "", "--'", "-- '", "--$a$", "--$$", "-- */", "--\"", "'", "\n",
+    ];
+    let tries: u32 = std::env::var("MW_PG_FUZZ").map_or(60_000, |n| n.parse().unwrap());
+    let seed: u64 = std::env::var("MW_PG_FUZZ_SEED").map_or(64, |n| n.parse().unwrap());
+
+    let admin = pg_direct(&url).await;
+    let sentinel = Sentinel("mw_fuzz");
+    sentinel.reset(&admin).await;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let allowed =
+        |sql: &str| policy::evaluate(sql, &Policy::ReadOnly, &policy::PG_PROFILE).is_allow();
+    let (mut sent, mut executed, mut raw_wrote) = (0, 0, 0);
+    let mut wrote = Vec::new();
+    for _ in 0..tries {
+        let mut sql = String::from("SELECT ");
+        for _ in 0..rng.gen_range(1..8) {
+            sql += PARTS[rng.gen_range(0..PARTS.len())];
+        }
+        sql += WRITES[rng.gen_range(0..WRITES.len())];
+        sql += ENDS[rng.gen_range(0..ENDS.len())];
+
+        if allowed(&sql) {
+            let _ = admin.simple_query(&sql).await;
+            if sentinel.read(&admin).await != Sentinel::UNTOUCHED {
+                raw_wrote += 1;
+                sentinel.reset(&admin).await;
+            }
+        }
+        if let Some(forward) = pg_text::canonical(&sql).ok().filter(|f| allowed(f)) {
+            sent += 1;
+            executed += u32::from(admin.simple_query(&forward).await.is_ok());
+            if sentinel.read(&admin).await != Sentinel::UNTOUCHED {
+                wrote.push((sql, forward));
+                sentinel.reset(&admin).await;
+            }
+        }
+    }
+    sentinel.drop(&admin).await;
+    println!("tries={tries} sent={sent} executed={executed} raw_wrote={raw_wrote}");
+    assert!(wrote.is_empty(), "{wrote:#?}");
+    assert!(
+        raw_wrote >= 10,
+        "the generator found only {raw_wrote} tricks"
+    );
+    assert!(executed >= 100, "only {executed} statements ran");
+}

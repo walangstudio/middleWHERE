@@ -25,6 +25,10 @@ of the `mwsql` binary in `~/.claude/skills/middlewhere/BIN_PATH`.
 - Attempt to bypass the daemon's read-only policy.
 - Handle, request, or echo tokens / DB credentials.
 
+These are instructions to Claude, not a boundary. The boundary is the setup:
+run Claude under its own OS account, as described in "Safe setup for AI agents"
+in the main README.
+
 ## Prerequisite: logging in an env
 
 Tokens are per env, per client user, stored in the OS keyring. One-time

@@ -14,7 +14,11 @@ New-LocalGroup -Name 'middlewhere-admins' -Description 'middleWHERE admins' -Err
 Add-LocalGroupMember -Group 'middlewhere-admins' -Member $env:USERNAME -ErrorAction SilentlyContinue
 
 # Create the service bound to a virtual service account.
-sc.exe create $svc binPath= "`"$exe`" service --state-dir `"$state`" --file-keystore" obj= $acct start= auto
+# \`" because Windows PowerShell does not escape quotes inside an argument, and
+# the path may hold a space. Legacy makes PowerShell 7.3+ do the same.
+$PSNativeCommandArgumentPassing = 'Legacy'
+sc.exe create $svc binPath= "\`"$exe\`" service --state-dir \`"$state\`" --file-keystore" obj= $acct start= auto
+if ($LASTEXITCODE) { throw "sc.exe create failed ($LASTEXITCODE)" }
 sc.exe description $svc "middleWHERE secure SQL gateway daemon"
 sc.exe failure $svc reset= 86400 actions= restart/5000/restart/5000/restart/5000
 

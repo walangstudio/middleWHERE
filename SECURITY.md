@@ -18,6 +18,11 @@ closed as not actionable. Fabricated or unverifiable reports waste maintainer ti
 as abuse, and repeat offenders are blocked. (See curl's 2026 decision to end its bug bounty over
 AI "slop" for why this policy exists.)
 
+## Setup
+
+What middleWHERE protects depends on how it is installed. The conditions are in
+the README under [Safe setup for AI agents](README.md#safe-setup-for-ai-agents).
+
 ## Scope
 
 Only the latest default-branch code is in scope. There is no paid bounty.

@@ -46,6 +46,55 @@ jobs:
       - name: workflow / build-script guards
         run: bash tests/workflow_test.sh
 
+  # The tests that need a real server: how it splits a statement is what the
+  # firewall depends on, so the oldest and the newest supported one.
+  postgres:
+    name: postgres ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [12, 17]
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p mwsqld --test daemon_pg --locked -- --test-threads=1
+        env:
+          PG_TEST_URL: postgres://postgres:ci@127.0.0.1:5432/postgres
+
+  mysql:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["mysql:5.7", "mysql:8.4", "mariadb:11"]
+    services:
+      mysql:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+          MYSQL_DATABASE: ci
+        ports: ["3306:3306"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p mwsqld --test mysql_hidden --no-run --locked
+      - name: wait for the server
+        run: timeout 120 sh -c 'until mysql -h127.0.0.1 -uroot -pci ci -e "SELECT 1"; do sleep 2; done'
+      - run: cargo test -p mwsqld --test mysql_hidden --locked
+        env:
+          MYSQL_TEST_URL: mysql://root:ci@127.0.0.1:3306/ci
+
   test:
     name: build + test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

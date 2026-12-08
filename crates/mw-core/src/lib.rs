@@ -5,6 +5,7 @@ pub mod keyring;
 pub mod listing;
 pub mod manifest;
 pub mod mutate;
+pub mod pg_text;
 pub mod policy;
 pub mod seal;
 pub mod secret;
