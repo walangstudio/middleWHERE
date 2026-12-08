@@ -20,6 +20,17 @@ versions are fixes only.
     it. A daemon started by hand, in a container or on macOS has no such cover.
     Change the database password if that was you and you do not trust every
     account on the machine.
+- **A read-only env's sessions are read-only on the database too.** A write that
+  got past the firewall is refused by the server, and so is one inside a stored
+  function (MySQL error 1792, PostgreSQL 25006). See
+  [What read-only means](README.md#what-read-only-means) for what it does not
+  cover. MySQL 5.6.5 and MariaDB 10.0 are the oldest servers that support it.
+- **Taking a right away from an env now ends its open sessions.** They used to
+  keep the old policy until they disconnected. Running statements are cancelled
+  and open transactions rolled back. If the new policy cannot be brought up, the
+  env is stopped instead of serving the old one.
+- `READ WRITE` in `BEGIN`, `START TRANSACTION` and `SET TRANSACTION` is refused
+  on a read-only env, and so are MariaDB's `NEXTVAL` and `SETVAL`.
 
 ## [0.6.4] - 2026-12-08
 

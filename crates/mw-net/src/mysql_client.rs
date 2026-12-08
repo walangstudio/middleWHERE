@@ -23,6 +23,9 @@ pub struct BackendOpts {
     /// MySQL: reset every session's connection, not only one that may have
     /// left state behind.
     pub reset_on_release: bool,
+    /// The env's policy allows no write: its sessions are read-only on the
+    /// server too, should something pass the firewall.
+    pub read_only: bool,
 }
 
 impl BackendOpts {
@@ -34,6 +37,7 @@ impl BackendOpts {
             password: cred.backend_password.clone(),
             database: env.default_database.clone(),
             reset_on_release: env.pool.reset_on_release,
+            read_only: env.policy.is_read_only(),
         }
     }
 
@@ -159,18 +163,19 @@ const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 /// `SHOW PROFILES` to the next session. `profiling = 0` alone keeps the
 /// history. That runs last, in the same round trip, so a server without
 /// profiling (unknown variable) still gets the pins above.
-async fn pin_session(
-    conn: &mut Conn,
-    reset_on_release: bool,
-) -> Result<Option<String>, BackendError> {
-    let tail = (!reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0");
-    pin_session_then(conn, tail).await
+///
+/// [`BackendOpts::read_only`] makes the session's transactions read-only, on
+/// every pin: a reset undoes it. A server that refuses fails the pin.
+async fn pin_session(conn: &mut Conn, opts: &BackendOpts) -> Result<Option<String>, BackendError> {
+    let tail = (!opts.reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0");
+    pin_session_then(conn, opts.read_only, tail).await
 }
 
 /// [`pin_session`], with `tail` run last in the same batch. A `tail` naming a
 /// variable the server lacks (1193) is skipped; any other error fails.
 async fn pin_session_then(
     conn: &mut Conn,
+    read_only: bool,
     tail: Option<&str>,
 ) -> Result<Option<String>, BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
@@ -178,14 +183,30 @@ async fn pin_session_then(
     const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, \
         sql_mode = TRIM(BOTH ',' FROM \
         REPLACE(REPLACE(REPLACE(CONCAT(',', UPPER(@@SESSION.sql_mode), ','), \
-        ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ',')); \
-        SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
-    let sql = match tail {
-        Some(t) => format!("{PIN}; {t}"),
-        None => PIN.to_owned(),
-    };
+        ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ','))";
+    const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
+    const READ_BACK: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
+    let sql = [
+        Some(PIN),
+        read_only.then_some(READ_ONLY),
+        Some(READ_BACK),
+        tail,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("; ");
     let mut batch = conn.query_iter(sql).await?;
+    // An error is queued when the result before it ends, and returned by the
+    // next collect: READ_ONLY's by its own.
     batch.collect::<mysql_async::Row>().await?;
+    if read_only {
+        batch.collect::<mysql_async::Row>().await.map_err(|e| {
+            BackendError::Setup(format!(
+                "the server refuses a read-only session, which this env's policy needs: {e}"
+            ))
+        })?;
+    }
     let read: Vec<(Option<String>, Option<String>, Option<String>)> = batch.collect().await?;
     // The tail's error is queued when the SELECT ends and returned here; the
     // server sends nothing after it, so the connection is in sync either way.
@@ -260,7 +281,7 @@ impl BackendManager {
                 "server has no COM_RESET_CONNECTION".into(),
             ));
         }
-        conn.db = pin_session(conn, self.opts.reset_on_release).await?;
+        conn.db = pin_session(conn, &self.opts).await?;
         if let Some(want) = &self.opts.database {
             if conn.db.as_ref() != Some(want) {
                 conn.use_db(want).await?;
@@ -300,7 +321,7 @@ impl BackendManager {
     /// is read back too.
     async fn change_user(&self, conn: &mut BackendConn) -> Result<(), BackendError> {
         conn.conn.change_user(Default::default()).await?;
-        conn.db = pin_session(conn, self.opts.reset_on_release).await?;
+        conn.db = pin_session(conn, &self.opts).await?;
         conn.login_db = conn.db.clone();
         conn.db_checked = Instant::now();
         Ok(())
@@ -323,7 +344,7 @@ impl BackendManager {
 
     async fn connect(&self) -> Result<BackendConn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
-        let db = pin_session(&mut conn, self.opts.reset_on_release).await?;
+        let db = pin_session(&mut conn, &self.opts).await?;
         // Option<String>: query_first panics on a value it can't convert, and
         // a proxy may answer NULL or "ON".
         match conn
@@ -379,6 +400,7 @@ mod tests {
                 password: SecretStr::new("p"),
                 database: stored.map(str::to_string),
                 reset_on_release: false,
+                read_only: false,
             });
             assert_eq!(m.opts.database.as_deref(), want);
             assert!(!m.opts.to_opts().prefer_socket(), "see to_opts");
@@ -415,7 +437,7 @@ mod tests {
         let want_db = opts.db_name().map(str::to_owned);
         let mut conn = Conn::new(opts).await.unwrap();
 
-        let db = pin_session_then(&mut conn, Some("SET mw_no_such_variable = 0"))
+        let db = pin_session_then(&mut conn, false, Some("SET mw_no_such_variable = 0"))
             .await
             .unwrap();
         assert_eq!(db, want_db);
@@ -425,7 +447,7 @@ mod tests {
             .unwrap();
         assert_eq!(charset.as_deref(), Some("utf8mb4"));
 
-        let err = pin_session_then(&mut conn, Some("SET SESSION autocommit = 'bogus'"))
+        let err = pin_session_then(&mut conn, false, Some("SET SESSION autocommit = 'bogus'"))
             .await
             .unwrap_err();
         assert!(

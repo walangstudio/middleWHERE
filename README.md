@@ -187,6 +187,23 @@ want, as the owner:
 - Calling functions: `REVOKE EXECUTE` from `PUBLIC` on every `SECURITY DEFINER`
   function that writes.
 
+### What read-only means
+
+A read-only env has two locks besides the account above. The firewall refuses
+statements that write, and the database is told that every session is
+read-only, so it refuses a write that got past the firewall, also one inside a
+function. `SELECT` alone stays the first lock, because the others do not cover:
+
+- temporary tables, and effects outside transactions, such as locks;
+- a routine that switches its own session to read-write;
+- a pooler between middleWHERE and the database in transaction mode
+  (PgBouncer): it can lose the session setting.
+
+Taking a right away with `mwsqlctl policy` closes the env's open sessions, rolls
+back what they had not committed, and cancels what they were running. A request
+that was already sent can still win that race and finish. Giving a right applies
+to new sessions.
+
 ### Already installed?
 
 Run the checks above. If the binaries were writable by an account an agent has

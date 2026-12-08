@@ -24,6 +24,7 @@ fn dead_pool() -> mw_net::mysql_client::BackendPool {
             password: SecretStr::new("x"),
             database: None,
             reset_on_release: false,
+            read_only: false,
         },
         1,
     )

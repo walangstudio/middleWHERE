@@ -16,7 +16,7 @@ use core::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, ObjectName, OneOrManyWithParens, Query, SetExpr, Statement, TableFactor,
-    TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor,
+    TransactionAccessMode, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -133,7 +133,14 @@ const MYSQL_DANGEROUS_FUNCS: &[&str] = &[
 ];
 
 /// Named locks held for the whole (pinned) session.
-const MYSQL_WRITE_FUNCS: &[&str] = &["get_lock", "release_lock", "release_all_locks"];
+const MYSQL_WRITE_FUNCS: &[&str] = &[
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    // MariaDB sequences.
+    "nextval",
+    "setval",
+];
 
 /// Postgres adds server-side file/IO, admin, replication and out-of-band exec
 /// builtins. `COPY ... TO/FROM PROGRAM` is a `Statement::Copy`, already
@@ -579,7 +586,7 @@ pub fn check(
         );
     }
     let spaced = spaced_call(&tokens);
-    let (allow_dml, ..) = allowed(policy);
+    let (allow_dml, ..) = policy.allowed();
     if profile.attribute_calls {
         if let Some(reason) = attribute_call(&tokens, allow_dml, profile) {
             return (Decision::Deny(reason), Vec::new(), Leaves::MaybeState);
@@ -621,19 +628,6 @@ pub fn check(
     (decision, effects, leaves)
 }
 
-/// (dml, ddl, admin)
-fn allowed(policy: &Policy) -> (bool, bool, bool) {
-    match policy {
-        Policy::ReadOnly => (false, false, false),
-        Policy::ReadWrite => (true, false, false),
-        Policy::Custom {
-            allow_dml,
-            allow_ddl,
-            allow_admin,
-        } => (*allow_dml, *allow_ddl, *allow_admin),
-    }
-}
-
 /// A denied function's name after a dot: `(x).nextval`, `x.nextval`. Looked
 /// for in the tokens because the AST has several shapes for it, and none says
 /// whether it is a column. A column of that name is refused too.
@@ -673,7 +667,7 @@ fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Deci
     if stmts.is_empty() {
         return Decision::Deny("empty statement");
     }
-    let (allow_dml, allow_ddl, allow_admin) = allowed(policy);
+    let (allow_dml, allow_ddl, allow_admin) = policy.allowed();
     if stmts.len() > 1 && !(profile.batches && allow_dml && allow_ddl) {
         return Decision::Deny("multiple statements per request not allowed");
     }
@@ -1052,6 +1046,19 @@ fn check_statement(
         // Transactions: harmless under ReadOnly (no writes will succeed
         // anyway) but allowing them keeps clients that wrap SELECTs in
         // BEGIN/COMMIT working.
+        //
+        // A read-only env's sessions are read-only on the server too; the
+        // client must not switch that off.
+        StartTransaction { modes, .. } | SetTransaction { modes, .. }
+            if !allow_dml
+                && !allow_ddl
+                && !allow_admin
+                && modes.contains(&TransactionMode::AccessMode(
+                    TransactionAccessMode::ReadWrite,
+                )) =>
+        {
+            Decision::Deny("READ WRITE not allowed by policy")
+        }
         StartTransaction { .. } | Commit { .. } | Rollback { .. } | Savepoint { .. } => {
             Decision::Allow
         }
@@ -1241,6 +1248,70 @@ mod tests {
     fn allow(sql: &str) {
         let d = evaluate(sql, &Policy::ReadOnly);
         assert_eq!(d, Decision::Allow, "expected Allow for {sql:?}, got {d:?}");
+    }
+
+    /// A read-only env's sessions are read-only on the server: the client must
+    /// not switch that off.
+    #[test]
+    fn read_only_env_cannot_ask_for_read_write() {
+        let both = [&MYSQL_PROFILE, &PG_PROFILE];
+        let custom = Policy::Custom {
+            allow_dml: false,
+            allow_ddl: true,
+            allow_admin: false,
+        };
+        for sql in [
+            "START TRANSACTION READ WRITE",
+            "start transaction read write",
+            "BEGIN READ WRITE",
+            "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE",
+            "START TRANSACTION READ ONLY, READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "SET SESSION TRANSACTION READ WRITE",
+            "SET GLOBAL TRANSACTION READ WRITE",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET transaction_read_only = 0",
+            "SET SESSION transaction_read_only = 0",
+            "SET @@session.transaction_read_only = 0",
+            "SET tx_read_only = 0",
+            "SET default_transaction_read_only = off",
+            "SET default_transaction_read_only TO off",
+        ] {
+            for p in both {
+                assert!(
+                    !super::evaluate(sql, &Policy::ReadOnly, p).is_allow(),
+                    "{sql}"
+                );
+            }
+        }
+        let set_config = "SELECT set_config('transaction_read_only', 'off', false)";
+        assert!(!super::evaluate(set_config, &Policy::ReadOnly, &PG_PROFILE).is_allow());
+        for p in both {
+            for sql in [
+                "START TRANSACTION READ ONLY",
+                "BEGIN",
+                "SET TRANSACTION READ ONLY",
+            ] {
+                assert!(
+                    super::evaluate(sql, &Policy::ReadOnly, p).is_allow(),
+                    "{sql}"
+                );
+            }
+            let rw = "START TRANSACTION READ WRITE";
+            assert!(super::evaluate(rw, &Policy::ReadWrite, p).is_allow());
+            assert!(super::evaluate(rw, &custom, p).is_allow());
+        }
+        for sql in [
+            "SELECT NEXTVAL(s)",
+            "SELECT SETVAL(s, 5)",
+            "SELECT NEXT VALUE FOR s",
+        ] {
+            assert!(
+                !super::evaluate(sql, &Policy::ReadOnly, &MYSQL_PROFILE).is_allow(),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

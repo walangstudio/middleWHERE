@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use mw_core::config::{ClientAuth, Config, EngineKind, Env, Policy};
-use mw_net::engine::{engine_for, Backend, BackendOpts, Engine};
-use mw_net::idle::reaper_interval;
+use mw_net::engine::{engine_for, Backend, BackendOpts, Engine, EngineError};
+use mw_net::idle::{reaper_interval, Stop};
 use mw_net::ssh::{start_local_forward, BastionRegistry, LocalForward};
 
 pub use mw_core::state::{
@@ -71,12 +71,26 @@ pub struct EnvRuntime {
 struct EnvHandle {
     current: watch::Sender<Arc<EnvRuntime>>,
     abort: AbortHandle,
+    pause: mpsc::Sender<Pause>,
     /// Kept for status/bookkeeping. The env's SSH tunnels now live inside the
     /// published [`EnvRuntime`] (not here), so an in-flight snapshot keeps its
     /// tunnels alive across a swap; see [`EnvRuntime::forwards`].
     #[allow(dead_code)]
     listen_addr: SocketAddr,
 }
+
+/// Asks an env's accept loop to end every session, and to accept none until
+/// `resume`. Its socket stays open, so no other process can take the port
+/// meanwhile and collect tokens. Dropping `resume` ends the loop.
+struct Pause {
+    /// Sent once no session is left: how many may have left a request running
+    /// on the server.
+    ended: oneshot::Sender<usize>,
+    resume: oneshot::Receiver<()>,
+}
+
+/// How long sessions get to end by themselves: a cancel and its grace.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2 * mw_net::idle::CANCEL_GRACE.as_secs());
 
 /// The daemon's live env table. An async mutex so the future control channel
 /// can add/remove/swap envs while the accept + reap loops read it.
@@ -235,11 +249,13 @@ fn spawn_env(
 ) -> EnvHandle {
     let listen_addr = runtime.listen_addr;
     let (current, rx) = watch::channel(runtime);
+    let (pause, pauses) = mpsc::channel(1);
     let mut sub = shutdown.subscribe();
-    let task = tokio::spawn(async move { accept_loop(listener, rx, &mut sub).await });
+    let task = tokio::spawn(async move { accept_loop(listener, rx, pauses, &mut sub).await });
     EnvHandle {
         current,
         abort: task.abort_handle(),
+        pause,
         listen_addr,
     }
 }
@@ -247,7 +263,8 @@ fn spawn_env(
 /// Live config-apply surface, called by the control handlers
 /// (control/handlers.rs) after validating + persisting a mutation. Each keeps
 /// the observable rule: an in-flight session keeps the runtime snapshot it
-/// started with; only new connects see a swap.
+/// started with; only new connects see a swap. The exception is a tightened
+/// policy, see [`Daemon::apply_policy`].
 impl Daemon {
     /// Add an env to the live daemon: build its pool + forwards, bind its
     /// listener (a port conflict fails HERE), and start serving it.
@@ -328,10 +345,58 @@ impl Daemon {
             .await
     }
 
-    /// Swap the firewall policy for an env, reusing the existing pool + forwards.
-    pub(crate) async fn apply_swap_policy(&self, name: &str, new_policy: Policy) -> Result<()> {
-        self.swap_runtime(name, move |rt| rt.policy = new_policy)
+    /// Apply an env's new policy. If it denies something the old one allowed,
+    /// every open session ends first; returns how many of them may have left a
+    /// request running on the server, and a failure takes the env offline.
+    /// Otherwise sessions keep the policy they started with.
+    pub(crate) async fn apply_policy(&self, cfg: &Config, env: &Env, name: &str) -> Result<usize> {
+        let (old, pause) = {
+            let guard = self.envs.lock().await;
+            let handle = guard
+                .get(name)
+                .ok_or_else(|| anyhow!("no such env {name}"))?;
+            let old = handle.current.borrow().policy.clone();
+            (old, handle.pause.clone())
+        };
+        if !old.is_tightened_by(&env.policy) {
+            // The pool's sessions are read-only on the server or not.
+            if old.is_read_only() != env.policy.is_read_only() {
+                self.apply_rebuild_backend(cfg, env, name).await?;
+            } else {
+                let policy = env.policy.clone();
+                self.swap_runtime(name, move |rt| rt.policy = policy)
+                    .await?;
+            }
+            return Ok(0);
+        }
+        let tightened = self.end_sessions_and_rebuild(cfg, env, name, pause).await;
+        if tightened.is_err() {
+            self.apply_rm_env(name).await;
+        }
+        tightened
+    }
+
+    async fn end_sessions_and_rebuild(
+        &self,
+        cfg: &Config,
+        env: &Env,
+        name: &str,
+        pause: mpsc::Sender<Pause>,
+    ) -> Result<usize> {
+        let (ended, all_ended) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let stopped = || anyhow!("env {name} is not accepting connections");
+        pause
+            .send(Pause {
+                ended,
+                resume: resumed,
+            })
             .await
+            .map_err(|_| stopped())?;
+        let left = all_ended.await.map_err(|_| stopped())?;
+        self.apply_rebuild_backend(cfg, env, name).await?;
+        resume.send(()).map_err(|_| stopped())?;
+        Ok(left)
     }
 
     /// Rebuild an env's backend pool (credential/bastion change): establish a
@@ -674,22 +739,44 @@ async fn current_reap_interval(envs: &EnvRegistry) -> Duration {
 async fn accept_loop(
     listener: TcpListener,
     rx: watch::Receiver<Arc<EnvRuntime>>,
+    mut pauses: mpsc::Receiver<Pause>,
     shutdown: &mut broadcast::Receiver<()>,
 ) {
-    let mut sessions: JoinSet<()> = JoinSet::new();
+    // Each session returns whether it ended with nothing left running.
+    let mut sessions: JoinSet<bool> = JoinSet::new();
+    let mut stop = Stop::default();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.recv() => break,
+            Some(Pause { ended, resume }) = pauses.recv() => {
+                stop.set();
+                let resumed = async {
+                    let _ = ended.send(end_sessions(&mut sessions).await);
+                    resume.await.is_ok()
+                };
+                tokio::select! {
+                    _ = shutdown.recv() => break,
+                    ok = resumed => if !ok { break },
+                }
+                stop = Stop::default();
+            }
+            // Finished sessions, so the set does not grow.
+            Some(_) = sessions.join_next() => {}
             accept = listener.accept() => match accept {
                 Ok((sock, peer)) => {
                     // Snapshot the current runtime for THIS connection; a later
                     // swap won't disturb it.
                     let rt = rx.borrow().clone();
+                    let stop = stop.clone();
                     sessions.spawn(async move {
                         let env = rt.name.clone();
-                        if let Err(e) = handle_one(rt, sock, peer).await {
-                            warn!(env = %env, peer = %peer, err = %e, "session error");
+                        match handle_one(rt, sock, stop).await {
+                            Ok(()) | Err(EngineError::Stopped) => true,
+                            Err(e) => {
+                                warn!(env = %env, peer = %peer, err = %e, "session error");
+                                false
+                            }
                         }
                     });
                 }
@@ -703,18 +790,34 @@ async fn accept_loop(
     sessions.shutdown().await;
 }
 
+/// Wait for sessions that were told to stop, and abort those that do not.
+/// Returns how many may have left a request running on the server.
+async fn end_sessions(sessions: &mut JoinSet<bool>) -> usize {
+    let mut left = 0;
+    let all = async {
+        while let Some(ended) = sessions.join_next().await {
+            left += usize::from(!ended.unwrap_or(false));
+        }
+    };
+    let _ = tokio::time::timeout(STOP_TIMEOUT, all).await;
+    left += sessions.len();
+    sessions.shutdown().await;
+    left
+}
+
 async fn handle_one(
     rt: Arc<EnvRuntime>,
     mut sock: tokio::net::TcpStream,
-    _peer: SocketAddr,
-) -> Result<()> {
+    stop: Stop,
+) -> Result<(), EngineError> {
     sock.set_nodelay(true).ok();
     let conn_id = std::process::id().wrapping_add(rand::random::<u32>());
-    match rt
-        .engine
-        .accept(&mut sock, &rt.name, &rt.client_auth, conn_id)
-        .await
-    {
+    let accepted = tokio::select! {
+        biased;
+        _ = stop.wait() => return Ok(()),
+        a = rt.engine.accept(&mut sock, &rt.name, &rt.client_auth, conn_id) => a,
+    };
+    match accepted {
         Ok(session) => {
             rt.engine
                 .serve(
@@ -725,6 +828,7 @@ async fn handle_one(
                     mw_net::idle::SessionLimits {
                         idle: rt.idle_timeout,
                         query: rt.query_timeout,
+                        stop,
                     },
                 )
                 .await?;
@@ -750,7 +854,7 @@ mod tests {
     fn watch_snapshot_isolates_in_flight_sessions() {
         // A running env publishes its runtime through a watch channel. An
         // in-flight session snapshots it on connect; a later swap (as
-        // `apply_swap_policy` does) must NOT change what that snapshot sees,
+        // `apply_policy` does) must NOT change what that snapshot sees,
         // only what a fresh connect sees — and it must reuse the same pool.
         let rt = EnvRuntime {
             name: "e".into(),
@@ -930,6 +1034,7 @@ mod tests {
     fn env_handle(rt: EnvRuntime) -> EnvHandle {
         let (current, _rx) = watch::channel(Arc::new(rt));
         EnvHandle {
+            pause: mpsc::channel(1).0,
             current,
             abort: tokio::spawn(async {}).abort_handle(),
             listen_addr: "127.0.0.1:1".parse().unwrap(),

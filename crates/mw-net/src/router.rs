@@ -15,7 +15,7 @@ use mw_core::config::Policy;
 use mw_core::policy::{self, Leaves, TxnState};
 
 use crate::framing::{read_packet, write_lenenc_int, write_packet, FramingError, SequenceCounter};
-use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, Stop, CANCEL_GRACE};
 use crate::mysql_client::{hangs_up, BackendError, BackendManager, BackendPool};
 use crate::session_conn::SessionConn;
 use crate::wire;
@@ -81,6 +81,7 @@ where
             None => StartDb::Default,
         }),
         query_timeout: limits.query,
+        stop: limits.stop,
         reusable: true,
         // Every session is reset, as if each one left state behind.
         dirty: pool.manager().reset_on_release(),
@@ -153,8 +154,12 @@ where
     loop {
         seq.reset();
         let wait = next_wait(idle_timeout, backend.txn.in_txn, backend.last_statement);
-        let Some(pkt) = within_idle(wait, read_packet(stream, &mut seq)).await else {
-            debug!(env = env_name, "closing idle session");
+        let Some(pkt) = within_idle(wait, &backend.stop, read_packet(stream, &mut seq)).await
+        else {
+            debug!(
+                env = env_name,
+                "closing session: idle, or its env's policy was tightened"
+            );
             return Ok(());
         };
         let pkt = match pkt {
@@ -279,6 +284,7 @@ struct Pinned<'a> {
     pending_db: Option<StartDb>,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
+    stop: Stop,
     /// Cleared once a KILL QUERY was sent: if it reached the connection after
     /// the statement ended, the next session must not inherit it.
     reusable: bool,
@@ -336,6 +342,7 @@ where
         last_statement,
         pending_db,
         query_timeout,
+        stop,
         reusable,
         dirty,
     } = backend;
@@ -347,7 +354,7 @@ where
     let replaces_pending = pending_db.is_some() && matches!(leaves, Leaves::Database(_));
     let mut ready = Ok(());
     if let Some(start) = pending_db.as_ref().filter(|_| !replaces_pending) {
-        match select_start_db(conn, start, env_name).await {
+        match select_start_db(conn, start, stop, env_name).await {
             Ok(warned) => {
                 if let StartDb::Handshake(db) = start {
                     audit_handshake_use(env_name, client_user, db, None, started);
@@ -415,6 +422,7 @@ where
             !query_timeout.is_zero() && policy::is_query(sql, &policy::MYSQL_PROFILE),
         ),
         *query_timeout,
+        stop,
         &expired,
         || async {
             let killed = tokio::time::timeout(CANCEL_GRACE, manager.kill_query(id)).await;
@@ -436,8 +444,22 @@ where
     if expired.load(std::sync::atomic::Ordering::Relaxed) {
         *reusable = false;
     }
-    let timeout_reason = || format!("query timeout after {}s", query_timeout.as_secs());
+    let timeout_reason = || stop.cut_reason(*query_timeout);
     let Some(outcome) = ran else {
+        if !expired.load(std::sync::atomic::Ordering::Relaxed) {
+            AuditEvent::new(
+                env_name,
+                client_user,
+                sql,
+                AuditDecision::Error,
+                Some(format!("not sent: {}", timeout_reason())),
+                None,
+                started.elapsed(),
+            )
+            .emit();
+            write_packet(stream, seq, &cut_err_packet(stop)).await?;
+            return Ok(());
+        }
         // Still running after the kill: drop the connection, end the session.
         // No ERR: the dropped relay may have left a partial frame behind.
         let reason = format!("{}; still running on backend", timeout_reason());
@@ -495,7 +517,7 @@ where
             started.elapsed(),
         )
         .emit();
-        write_packet(stream, seq, &timeout_err_packet()).await?;
+        write_packet(stream, seq, &cut_err_packet(stop)).await?;
         return Ok(());
     }
     match outcome {
@@ -572,6 +594,7 @@ enum NotSelected<'a> {
 async fn select_start_db<'a>(
     conn: &mut SessionConn<'_, BackendManager>,
     start: &'a StartDb,
+    stop: &Stop,
     env_name: &str,
 ) -> Result<bool, NotSelected<'a>> {
     use tokio::time::{timeout_at, Instant};
@@ -584,6 +607,9 @@ async fn select_start_db<'a>(
     // The first checkout has the pool's own timeouts, replacements share ours.
     let unavailable = |e: &dyn std::fmt::Display| NotSelected::Unavailable(e.to_string());
     conn.get().await.map_err(|e| unavailable(&e))?;
+    if stop.is_set() {
+        return Err(unavailable(&stop.cut_reason(Duration::ZERO)));
+    }
     let deadline = Instant::now() + 2 * RESET_TIMEOUT;
     let mut why = String::new();
     for _ in 0..=conn.max_size() {
@@ -688,7 +714,14 @@ where
     Ok(())
 }
 
-fn timeout_err_packet() -> Vec<u8> {
+fn cut_err_packet(stop: &Stop) -> Vec<u8> {
+    if stop.is_set() {
+        return err_packet(
+            ER_QUERY_INTERRUPTED,
+            b"70100",
+            "query interrupted: the policy of this env was changed",
+        );
+    }
     err_packet(
         ER_QUERY_TIMEOUT,
         b"HY000",

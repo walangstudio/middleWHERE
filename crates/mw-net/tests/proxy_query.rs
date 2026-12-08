@@ -40,6 +40,7 @@ async fn proxy_select_one_through_real_backend() {
         password: mw_core::secret::SecretStr::new(opts.pass().unwrap_or("")),
         database: opts.db_name().map(|s| s.to_string()),
         reset_on_release: true,
+        read_only: false,
     };
     let pool = build_pool(backend, 4);
 
@@ -155,6 +156,7 @@ async fn spawn_proxy_pool(
             password: mw_core::secret::SecretStr::new(opts.pass().unwrap_or("")),
             database: opts.db_name().map(|s| s.to_string()),
             reset_on_release,
+            read_only: false,
         },
         max_pool,
     );
@@ -167,6 +169,7 @@ async fn spawn_proxy_pool(
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let (auth, pool) = (auth.clone(), served.clone());
+            let limits = limits.clone();
             tokio::spawn(async move {
                 let Ok(s) = handshake(&mut sock, "stage_w9", &auth, 1).await else {
                     return;
@@ -1134,6 +1137,7 @@ async fn unreset_connection_pins_profiling_off() {
         password: mw_core::secret::SecretStr::new("mw-prof-pw"),
         database: None,
         reset_on_release: false,
+        read_only: false,
     };
 
     // Restore the shared server's settings before any assertion can panic.
@@ -1306,7 +1310,7 @@ async fn picked_database_stays_until_a_session_wants_another() {
     let limits = mw_net::idle::SessionLimits::default();
     let (a, b, q) = (Some("mw_td_a"), Some("mw_td_b"), Some("mw_td`q"));
 
-    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits, false).await;
+    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits.clone(), false).await;
     let (on, id) = raw_session(addr, &pool, None, &[]).await;
     assert_eq!(on, None);
     let use_b = [(0x03, "USE mw_td_b", 0)];
@@ -1380,7 +1384,7 @@ async fn picked_database_stays_until_a_session_wants_another() {
         .unwrap()
         .unwrap();
     let default = Some(default_db.as_str());
-    let (addr, pool) = spawn_proxy_pool(&url, 1, limits, false).await;
+    let (addr, pool) = spawn_proxy_pool(&url, 1, limits.clone(), false).await;
     let (on, id) = raw_session(addr, &pool, None, &[]).await;
     assert_eq!(on.as_deref(), default);
     for (db, want, uses) in [
@@ -1398,7 +1402,7 @@ async fn picked_database_stays_until_a_session_wants_another() {
     assert_eq!((got.0.as_deref(), got.1), (default, id), "failed first USE");
 
     // reset_on_release: reset and back on the default after every session.
-    let (addr, pool) = spawn_proxy_pool(&url, 1, limits, true).await;
+    let (addr, pool) = spawn_proxy_pool(&url, 1, limits.clone(), true).await;
     let (_, id) = raw_session(addr, &pool, None, &[]).await;
     let got = counted_session(&mut admin, addr, &pool, id, a, &[]).await;
     assert_eq!((got.0.as_deref(), got.1, got.2), (a, 2, 1));
@@ -1428,7 +1432,7 @@ async fn connection_left_on_a_database_is_not_trusted() {
         .await
         .unwrap();
     let limits = mw_net::idle::SessionLimits::default();
-    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits, false).await;
+    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits.clone(), false).await;
     let a = Some("mw_td_a");
     let (_, id) = raw_session(addr, &pool, a, &[]).await;
 
@@ -1519,13 +1523,14 @@ async fn init_connect_database_is_tracked() {
         let limits = mw_net::idle::SessionLimits::default();
         let (a, b, d) = (Some("mw_td_a"), Some("mw_td_b"), Some("mw_td_d"));
 
-        let (addr, pool) = spawn_proxy_pool(&format!("{login}/mw_td_d"), 1, limits, false).await;
+        let (addr, pool) =
+            spawn_proxy_pool(&format!("{login}/mw_td_d"), 1, limits.clone(), false).await;
         for (db, want) in [(None, d), (None, d), (b, b), (None, d), (a, a), (None, d)] {
             let (on, _) = raw_session(addr, &pool, db, &[]).await;
             assert_eq!(on.as_deref(), want, "default mw_td_d, session {db:?}");
         }
 
-        let (addr, pool) = spawn_proxy_pool(&format!("{login}/"), 1, limits, false).await;
+        let (addr, pool) = spawn_proxy_pool(&format!("{login}/"), 1, limits.clone(), false).await;
         for (db, want) in [(None, a), (None, a), (b, b)] {
             let (on, _) = raw_session(addr, &pool, db, &[]).await;
             assert_eq!(on.as_deref(), want, "no default, session {db:?}");
@@ -1578,7 +1583,7 @@ async fn stale_database_privileges_are_refreshed() {
         opts.tcp_port()
     );
     let limits = mw_net::idle::SessionLimits::default();
-    let (addr, pool) = spawn_proxy_pool(&login, 1, limits, false).await;
+    let (addr, pool) = spawn_proxy_pool(&login, 1, limits.clone(), false).await;
     let db = Some("mw_rv");
     let insert = "INSERT INTO t VALUES (1)";
     raw_session(addr, &pool, db, &[(0x03, insert, 0)]).await;

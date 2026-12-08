@@ -66,7 +66,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p mwsqld --test daemon_pg --locked -- --test-threads=1
+      - run: cargo test -p mwsqld --lib --test daemon_pg --locked -- --test-threads=1
         env:
           PG_TEST_URL: postgres://postgres:ci@127.0.0.1:5432/postgres
 
@@ -88,10 +88,10 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p mwsqld --test mysql_hidden --no-run --locked
+      - run: cargo test -p mwsqld --lib --test mysql_hidden --no-run --locked
       - name: wait for the server
         run: timeout 120 sh -c 'until mysql -h127.0.0.1 -uroot -pci ci -e "SELECT 1"; do sleep 2; done'
-      - run: cargo test -p mwsqld --test mysql_hidden --locked
+      - run: cargo test -p mwsqld --lib --test mysql_hidden --locked -- --test-threads=1
         env:
           MYSQL_TEST_URL: mysql://root:ci@127.0.0.1:3306/ci
 
