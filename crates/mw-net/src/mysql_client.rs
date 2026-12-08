@@ -1,14 +1,10 @@
-//! Backend MySQL client: deadpool-managed `mysql_async::Conn` per env.
-//!
-//! Each env in the sealed config owns one [`BackendPool`]. The pool is lazy —
-//! the first query opens the first connection. Recycle calls `SELECT 1` to
-//! verify health when an idle conn is checked out, unless it was in use
-//! seconds ago.
+//! Backend MySQL client: how an env's connections are opened, pinned and
+//! moved. [`crate::mysql_pool`] keeps them.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use deadpool::managed::{Manager, Metrics, Pool, RecycleError, RecycleResult};
-use mysql_async::{prelude::Queryable, Conn, OptsBuilder};
+use mysql_async::{prelude::Queryable, Column, Conn, OptsBuilder};
 
 use mw_core::config::{Credential, Env};
 use mw_core::secret::SecretStr;
@@ -76,6 +72,14 @@ pub struct BackendConn {
 const DB_FRESH: Duration = Duration::from_secs(60);
 
 impl BackendConn {
+    /// On `want`; or, for a session that wants none, where a login lands.
+    pub fn is_on(&self, want: Option<&str>) -> bool {
+        match want {
+            Some(db) => self.db.as_deref() == Some(db),
+            None => self.db == self.login_db,
+        }
+    }
+
     /// A `USE db` just worked.
     pub fn picked(&mut self, db: String) {
         self.db = Some(db);
@@ -118,10 +122,13 @@ pub struct BackendManager {
     opts: BackendOpts,
     /// The server's `innodb_rollback_on_timeout` (global, read-only), seen at
     /// connect. When on, a lock wait timeout rolls back the whole transaction.
-    pub rollback_on_timeout: std::sync::atomic::AtomicBool,
+    pub rollback_on_timeout: AtomicBool,
+    /// How the server describes `DATABASE()`, if the last new connection landed
+    /// on none, `init_connect` included.
+    login_on_none: std::sync::Mutex<Option<Column>>,
     pub last_error: crate::engine::LastError,
     /// Set when the env's pool is replaced; see [`crate::engine::Backend::retire`].
-    pub retired: std::sync::atomic::AtomicBool,
+    pub retired: AtomicBool,
 }
 
 impl BackendManager {
@@ -131,6 +138,7 @@ impl BackendManager {
         Self {
             opts,
             rollback_on_timeout: Default::default(),
+            login_on_none: Default::default(),
             last_error: Default::default(),
             retired: Default::default(),
         }
@@ -151,6 +159,9 @@ pub enum BackendError {
 /// `ANSI_QUOTES`.
 const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 
+/// The selected database, and the column the server described it with.
+type Selected = (Option<String>, Option<Column>);
+
 /// Make the backend lex like the firewall: utf8mb4 client charset, and none of
 /// [`LEXER_MODES`], whatever the server or `init_connect` configured. One
 /// round trip: the server drops the modes itself, and the same batch reads
@@ -166,7 +177,7 @@ const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 ///
 /// [`BackendOpts::read_only`] makes the session's transactions read-only, on
 /// every pin: a reset undoes it. A server that refuses fails the pin.
-async fn pin_session(conn: &mut Conn, opts: &BackendOpts) -> Result<Option<String>, BackendError> {
+async fn pin_session(conn: &mut Conn, opts: &BackendOpts) -> Result<Selected, BackendError> {
     let tail = (!opts.reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0");
     pin_session_then(conn, opts.read_only, tail).await
 }
@@ -177,7 +188,7 @@ async fn pin_session_then(
     conn: &mut Conn,
     read_only: bool,
     tail: Option<&str>,
-) -> Result<Option<String>, BackendError> {
+) -> Result<Selected, BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
     // a known start, whatever init_connect or the server default says.
     const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, \
@@ -207,6 +218,7 @@ async fn pin_session_then(
             ))
         })?;
     }
+    let column = batch.columns().and_then(|c| c.last().cloned());
     let read: Vec<(Option<String>, Option<String>, Option<String>)> = batch.collect().await?;
     // The tail's error is queued when the SELECT ends and returned here; the
     // server sends nothing after it, so the connection is in sync either way.
@@ -224,13 +236,8 @@ async fn pin_session_then(
             "backend kept sql_mode {mode:?} / charset {charset:?}"
         )));
     }
-    Ok(db)
+    Ok((db, column))
 }
-
-/// A connection checked out this recently skips the liveness ping. Its last
-/// session ended with it working: reset on return, or a clean session's last
-/// statement succeeded on it.
-const RECENTLY_USED: Duration = Duration::from_secs(5);
 
 /// Server errors sent right before the server closes the connection:
 /// shutdown, killed connection (MariaDB) or session, offline mode, idle
@@ -244,11 +251,8 @@ fn unknown_variable(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(se) if se.code == 1193)
 }
 
-impl Manager for BackendManager {
-    type Type = BackendConn;
-    type Error = BackendError;
-
-    async fn create(&self) -> Result<BackendConn, BackendError> {
+impl BackendManager {
+    pub(crate) async fn create(&self) -> Result<BackendConn, BackendError> {
         let conn = self.connect().await;
         if let Err(e) = &conn {
             self.last_error.record(e);
@@ -256,20 +260,22 @@ impl Manager for BackendManager {
         conn
     }
 
-    async fn recycle(&self, conn: &mut BackendConn, m: &Metrics) -> RecycleResult<BackendError> {
-        // Checked out under 5s ago, and live when returned: skip the round trip.
-        // ponytail: one that died since (backend restart, KILL) fails the
-        // next session's first statement instead of being replaced here.
-        if m.last_used() < RECENTLY_USED {
-            return Ok(());
-        }
-        conn.query_drop("SELECT 1")
-            .await
-            .map_err(|e| RecycleError::Backend(BackendError::Mysql(e)))
+    pub(crate) fn default_database(&self) -> Option<&str> {
+        self.opts.database.as_deref()
     }
-}
 
-impl BackendManager {
+    /// If a session that names no database is known to start on none: the
+    /// column the server would send for `DATABASE()`.
+    pub(crate) fn starts_on_none(&self) -> Option<Column> {
+        if self.opts.database.is_some() {
+            return None;
+        }
+        self.login_on_none
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Make a session's connection fit for the next session: reset it, pin
     /// the lexer settings again (the reset restores the server's), and select
     /// the env's database (the reset keeps the session's). Two round trips.
@@ -281,7 +287,7 @@ impl BackendManager {
                 "server has no COM_RESET_CONNECTION".into(),
             ));
         }
-        conn.db = pin_session(conn, &self.opts).await?;
+        (conn.db, _) = pin_session(conn, &self.opts).await?;
         if let Some(want) = &self.opts.database {
             if conn.db.as_ref() != Some(want) {
                 conn.use_db(want).await?;
@@ -321,7 +327,7 @@ impl BackendManager {
     /// is read back too.
     async fn change_user(&self, conn: &mut BackendConn) -> Result<(), BackendError> {
         conn.conn.change_user(Default::default()).await?;
-        conn.db = pin_session(conn, &self.opts).await?;
+        (conn.db, _) = pin_session(conn, &self.opts).await?;
         conn.login_db = conn.db.clone();
         conn.db_checked = Instant::now();
         Ok(())
@@ -344,17 +350,16 @@ impl BackendManager {
 
     async fn connect(&self) -> Result<BackendConn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
-        let db = pin_session(&mut conn, &self.opts).await?;
+        let (db, column) = pin_session(&mut conn, &self.opts).await?;
         // Option<String>: query_first panics on a value it can't convert, and
         // a proxy may answer NULL or "ON".
         match conn
             .query_first::<Option<String>, _>("SELECT @@GLOBAL.innodb_rollback_on_timeout")
             .await
         {
-            Ok(Some(Some(v))) => self.rollback_on_timeout.store(
-                v == "1" || v.eq_ignore_ascii_case("on"),
-                std::sync::atomic::Ordering::Relaxed,
-            ),
+            Ok(Some(Some(v))) => self
+                .rollback_on_timeout
+                .store(v == "1" || v.eq_ignore_ascii_case("on"), Relaxed),
             // A server, or a proxy in front of one, that refuses the probe
             // keeps what an earlier connection saw. Only tunes rollback tracking.
             Ok(_) => {}
@@ -362,6 +367,10 @@ impl BackendManager {
             // Anything else may have left the connection broken.
             Err(e) => return Err(e.into()),
         }
+        *self
+            .login_on_none
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = column.filter(|_| db.is_none());
         Ok(BackendConn {
             conn,
             login_db: db.clone(),
@@ -369,21 +378,6 @@ impl BackendManager {
             db_checked: Instant::now(),
         })
     }
-}
-
-pub type BackendPool = Pool<BackendManager>;
-
-pub fn build_pool(opts: BackendOpts, max_size: u32) -> BackendPool {
-    Pool::builder(BackendManager::new(opts))
-        .max_size(max_size as usize)
-        // The connection returned last: the one most likely to skip the ping.
-        .queue_mode(deadpool::managed::QueueMode::Lifo)
-        .runtime(deadpool::Runtime::Tokio1)
-        .wait_timeout(Some(Duration::from_secs(30)))
-        .create_timeout(Some(Duration::from_secs(15)))
-        .recycle_timeout(Some(Duration::from_secs(5)))
-        .build()
-        .expect("pool build only fails on bad config")
 }
 
 #[cfg(test)]
@@ -437,7 +431,7 @@ mod tests {
         let want_db = opts.db_name().map(str::to_owned);
         let mut conn = Conn::new(opts).await.unwrap();
 
-        let db = pin_session_then(&mut conn, false, Some("SET mw_no_such_variable = 0"))
+        let (db, _) = pin_session_then(&mut conn, false, Some("SET mw_no_such_variable = 0"))
             .await
             .unwrap();
         assert_eq!(db, want_db);

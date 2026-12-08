@@ -3,6 +3,7 @@ pub mod framing;
 pub mod idle;
 mod local_peer;
 pub mod mysql_client;
+pub mod mysql_pool;
 pub mod mysql_server;
 pub mod router;
 pub mod session_conn;

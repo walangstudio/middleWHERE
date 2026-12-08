@@ -11,7 +11,8 @@ use mysql_async::{prelude::Queryable, Conn, OptsBuilder, Pool as MyPool};
 use mw_core::config::{ClientAuth, Policy};
 use mw_core::token::double_sha1;
 use mw_net::framing::{read_packet, write_packet, SequenceCounter};
-use mw_net::mysql_client::{build_pool, BackendOpts, BackendPool};
+use mw_net::mysql_client::BackendOpts;
+use mw_net::mysql_pool::{build_pool, BackendPool};
 use mw_net::mysql_server::{handshake, testing};
 use mw_net::router::serve_session;
 
@@ -1285,9 +1286,19 @@ async fn counted_session(
 
 /// Make the pooled connection's last `USE` too old to skip the next one.
 async fn age_database(pool: &BackendPool) {
-    pool.get().await.unwrap().db_checked = std::time::Instant::now()
+    let mut c = pool.checkout(None).await.unwrap();
+    c.db_checked = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(61))
         .expect("the machine has been up for a minute");
+    c.give_back();
+}
+
+/// When the server last checked the pooled connection's database.
+async fn db_checked(pool: &BackendPool, db: Option<&str>) -> std::time::Instant {
+    let c = pool.checkout(db).await.unwrap();
+    let at = c.db_checked;
+    c.give_back();
+    at
 }
 
 const TRACK_DBS: &str = "CREATE DATABASE IF NOT EXISTS mw_td_a; \
@@ -1873,6 +1884,196 @@ async fn session_is_moved_only_to_another_database() {
     }
 }
 
+/// With room for more than one connection, sessions with and without a
+/// database each keep finding their own, and nothing is moved back and forth.
+#[tokio::test]
+async fn sessions_find_a_connection_on_their_database() {
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 2).await;
+    let (a, b) = (Some("a"), Some("b"));
+    // raw_session waits for a pool of one.
+    let session = |db: Option<&'static str>, cmds: &'static [(u8, &'static str)], idle: usize| {
+        let (fake, pool) = (fake.clone(), pool.clone());
+        async move {
+            let mut s = raw_client(addr, db.map(str::as_bytes)).await;
+            let first = match cmds {
+                [] => raw_value(&mut s, "SELECT CONNECTION_ID()").await,
+                _ => {
+                    assert_eq!(raw_value(&mut s, "SELECT DATABASE()").await, None);
+                    for (cmd, body) in cmds {
+                        assert_eq!(command(&mut s, *cmd, body.as_bytes()).await[0], 0);
+                    }
+                    raw_value(&mut s, "SELECT CONNECTION_ID()").await
+                }
+            };
+            let on = raw_value(&mut s, "SELECT DATABASE()").await;
+            drop(s);
+            for _ in 0..500 {
+                if pool.status().available == idle {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(pool.status().available, idle);
+            (on, first.unwrap(), fake.take_log())
+        }
+    };
+    let want = |db: Option<&str>, id: &str, log: &[&str]| {
+        (
+            db.map(str::to_string),
+            id.to_string(),
+            log.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        session(a, &[], 1).await,
+        want(a, "1", &["login", "USE `a`"])
+    );
+    // None does not take the one on `a`: it opens its own.
+    assert_eq!(session(None, &[], 2).await, want(None, "2", &["login"]));
+    for _ in 0..2 {
+        assert_eq!(session(a, &[], 2).await, want(a, "1", &[]));
+        assert_eq!(session(None, &[], 2).await, want(None, "2", &[]));
+    }
+    // `USE a` as the mysql CLI does it: its DATABASE() costs nothing, and the
+    // USE gets the connection that is on `a`, not the one on none.
+    let cli = &[(0x02, "a")];
+    assert_eq!(session(None, cli, 2).await, want(a, "1", &["USE `a`"]));
+    assert_eq!(session(None, &[], 2).await, want(None, "2", &[]));
+    // Another database moves the one that is not on none.
+    assert_eq!(session(b, &[], 2).await, want(b, "1", &["USE `b`"]));
+    assert_eq!(session(None, &[], 2).await, want(None, "2", &[]));
+}
+
+/// `SELECT DATABASE()` is only answered without a backend when the answer is
+/// known to be NULL.
+#[tokio::test]
+async fn database_probe_is_forwarded_unless_the_answer_is_known() {
+    let (_fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    for (sql, checked_out) in [
+        // No login yet: a server may put it on a database.
+        ("SELECT DATABASE()", 1),
+        ("SELECT DATABASE()", 0),
+    ] {
+        let mut s = raw_client(addr, None).await;
+        assert_eq!(raw_value(&mut s, sql).await, None);
+        let st = pool.status();
+        assert_eq!(st.size - st.available, checked_out);
+        drop(s);
+        returned(&pool).await;
+    }
+    // A handshake database is asked for, not assumed.
+    let mut s = raw_client(addr, Some(b"nope")).await;
+    let reply = command(&mut s, 0x03, b"SELECT DATABASE()").await;
+    assert_eq!(err_code(&reply), 1049);
+    drop(s);
+    for (default_db, init_connect_db, want) in [("def", None, "def"), ("", Some("b"), "b")] {
+        let fake = FakeBackend {
+            init_connect_db,
+            ..Default::default()
+        };
+        let (_fake, addr, _pool) = fake.spawn(default_db, 1).await;
+        for _ in 0..2 {
+            let mut s = raw_client(addr, None).await;
+            let on = raw_value(&mut s, "SELECT DATABASE()").await;
+            assert_eq!(on.as_deref(), Some(want));
+        }
+    }
+}
+
+/// The local answer to `SELECT DATABASE()` looks like the server's.
+#[tokio::test]
+async fn local_database_answer_matches_the_server() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let limits = mw_net::idle::SessionLimits::default();
+    let (addr, pool) = spawn_proxy_pool(&without_db(&url), 1, limits, false).await;
+    raw_session(addr, &pool, None, &[]).await;
+    let mut s = raw_client(addr, None).await;
+    let mut answers = Vec::new();
+    for local in [true, false] {
+        let st = pool.status();
+        assert_eq!(st.size - st.available, usize::from(!local));
+        let mut seq = SequenceCounter::default();
+        write_packet(&mut s, &mut seq, b"\x03select Database();")
+            .await
+            .unwrap();
+        let mut p = Vec::new();
+        for _ in 0..5 {
+            p.push(read_packet(&mut s, &mut seq).await.unwrap());
+        }
+        answers.push(p);
+        // Checks a connection out: from now on it is forwarded.
+        raw_value(&mut s, "SELECT CONNECTION_ID()").await;
+    }
+    assert_eq!(answers[0], answers[1], "local, then the server's");
+}
+
+/// A checkout that is given up, waiting or in the middle of a login, leaves
+/// the pool whole, and it never holds more connections than it may.
+#[tokio::test]
+async fn abandoned_checkouts_leave_the_pool_whole() {
+    let limit = std::time::Duration::from_millis(200);
+    let mute = FakeBackend {
+        mute_from: Some(3),
+        ..Default::default()
+    };
+    let (_fake, _addr, pool) = mute.spawn("", 2).await;
+    let one = pool.checkout(Some("a")).await.unwrap();
+    let two = pool.checkout(Some("a")).await.unwrap();
+    let size = || {
+        let s = pool.status();
+        (s.size, s.available)
+    };
+    let waits = tokio::time::timeout(limit, pool.checkout(None)).await;
+    assert!(waits.is_err(), "both are in use");
+    drop(one);
+    assert_eq!(size(), (1, 0), "closed, not kept");
+    let dials = tokio::time::timeout(limit, pool.checkout(None)).await;
+    assert!(dials.is_err(), "the third login never answers");
+    assert_eq!(size(), (1, 0));
+    two.give_back();
+    assert_eq!(size(), (1, 1));
+    pool.checkout(None).await.unwrap().give_back();
+    assert_eq!(size(), (1, 1));
+    let last = pool.checkout(None).await.unwrap();
+    pool.retire();
+    last.give_back();
+    assert_eq!(size(), (0, 0), "a retired pool keeps nothing");
+}
+
+/// Many sessions, with and without a database, on a few connections: each one
+/// is where it asked to be, and the pool never holds more than it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn mixed_sessions_on_a_small_pool_stay_apart() {
+    let (fake, addr, _pool) = FakeBackend::default().spawn("", 3).await;
+    let sessions: Vec<_> = (0..150)
+        .map(|i| {
+            tokio::spawn(async move {
+                let db = [None, Some("a"), Some("b")][i % 3];
+                let mut s = raw_client(addr, db.map(str::as_bytes)).await;
+                let mut want = db;
+                if i % 5 == 0 {
+                    assert_eq!(command(&mut s, 0x02, b"b").await[0], 0);
+                    want = Some("b");
+                }
+                for _ in 0..3 {
+                    raw_value(&mut s, "SELECT CONNECTION_ID()").await.unwrap();
+                    let on = raw_value(&mut s, "SELECT DATABASE()").await;
+                    assert_eq!(on.as_deref(), want, "session {i}");
+                }
+            })
+        })
+        .collect();
+    for s in sessions {
+        s.await.unwrap();
+    }
+    // None was closed, so this is how many were ever open.
+    let log = fake.take_log();
+    assert_eq!((count(&log, "login"), count(&log, "closed")), (3, 0));
+}
+
 /// The `USE` of a database the connection is on already is skipped for a
 /// minute after the last one that ran; skipping does not extend that. No
 /// database at all needs no refresh.
@@ -1898,11 +2099,11 @@ async fn stale_database_is_selected_again() {
         };
         let (fake, addr, pool) = fake.spawn(default_db, 1).await;
         raw_session(addr, &pool, db, &[]).await;
-        let checked = pool.get().await.unwrap().db_checked;
+        let checked = db_checked(&pool, db).await;
         fake.take_log();
         raw_session(addr, &pool, db, &[]).await;
         assert!(fake.take_log().is_empty(), "{want:?}: fresh");
-        assert_eq!(pool.get().await.unwrap().db_checked, checked, "skipped");
+        assert_eq!(db_checked(&pool, db).await, checked, "skipped");
         age_database(&pool).await;
         let refresh = format!("USE `{}`", want.unwrap());
         for log in [vec![refresh], vec![]] {

@@ -43,6 +43,11 @@ versions are fixes only.
   nothing unsafe found, 1: unsafe, 2: something could not be checked.
 
 ### Changed
+- **MySQL sessions get a connection that is already on their database.** Over a
+  distant link, a session without a database that followed one with a database
+  paid for a new login every time. Now each kind keeps its own connection, as
+  far as `max_pool` allows. The `SELECT DATABASE()` that the `mysql` CLI sends
+  before a `USE` is answered locally when the answer is known to be NULL.
 - **`mwsqlctl init` no longer makes you an administrator of middleWHERE.** It
   used to add the account that ran it to `middlewhere-admins`, and an AI agent
   under that account could then turn read-only off. Use `sudo mwsqlctl`, or

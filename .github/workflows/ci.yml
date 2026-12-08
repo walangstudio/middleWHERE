@@ -94,6 +94,9 @@ jobs:
       - run: cargo test -p mwsqld --lib --test mysql_hidden --locked -- --test-threads=1
         env:
           MYSQL_TEST_URL: mysql://root:ci@127.0.0.1:3306/ci
+      - run: cargo test -p mw-net --test proxy_query --locked local_database_answer
+        env:
+          MYSQL_TEST_URL: mysql://root:ci@127.0.0.1:3306/ci
 
   test:
     name: build + test (${{ matrix.name }})

@@ -229,8 +229,8 @@ async fn mysql_server_refuses_writes_alone() {
     mysql_setup(&mut admin, "mw_ro_alone").await;
     let mut opts = s.opts.clone();
     let db = opts.database.take().unwrap();
-    let pool = mw_net::mysql_client::build_pool(opts, 1);
-    let mut c = pool.get().await.unwrap();
+    let pool = mw_net::mysql_pool::build_pool(opts, 1);
+    let mut c = pool.checkout(None).await.unwrap();
     for step in ["fresh", "reset", "change user"] {
         match step {
             "reset" => pool.manager().reset_for_reuse(&mut c).await.unwrap(),

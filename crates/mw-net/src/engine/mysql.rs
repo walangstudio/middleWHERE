@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use mw_core::config::{ClientAuth, EngineKind, Policy};
 
 use crate::engine::{Backend, BackendOpts, Engine, EngineError, Session};
-use crate::mysql_client::{build_pool, BackendPool};
+use crate::mysql_pool::{build_pool, BackendPool};
 use crate::mysql_server::handshake;
 use crate::router::serve_session;
 
@@ -36,10 +36,7 @@ impl Backend for MySqlBackend {
     }
 
     fn reap_idle(&self, idle_timeout: std::time::Duration) -> usize {
-        self.0
-            .retain(|_, m| crate::idle::should_retain(m.last_used(), idle_timeout))
-            .removed
-            .len()
+        self.0.reap_idle(idle_timeout)
     }
 
     fn status(&self) -> crate::engine::PoolStatus {
@@ -53,13 +50,7 @@ impl Backend for MySqlBackend {
     }
 
     fn retire(&self) {
-        self.0
-            .manager()
-            .retired
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        // The ones idle in it now would hold their logins until the reaper,
-        // which no longer sees this pool.
-        self.0.retain(|_, _| false);
+        self.0.retire();
     }
 }
 
@@ -102,12 +93,11 @@ impl Engine for MySqlEngine {
             .as_any()
             .downcast_ref::<MySqlBackend>()
             .ok_or(EngineError::Unsupported)?;
-        // Checking out one connection forces `BackendManager::create`, i.e. a
-        // real `mysql_async` dial + auth. Dropped immediately on success.
-        let _conn =
-            be.0.get()
-                .await
-                .map_err(|e| EngineError::Backend(crate::engine::root_cause(&e)))?;
+        // Checking out one connection of a new pool is a real dial + auth.
+        be.0.checkout(None)
+            .await
+            .map_err(|e| EngineError::Backend(crate::engine::root_cause(&e)))?
+            .give_back();
         Ok(())
     }
 
