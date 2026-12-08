@@ -51,6 +51,16 @@ impl Stop {
         let _ = self.set.subscribe().wait_for(|set| *set).await;
     }
 
+    /// `fut`, or `None` as soon as this is set. `fut` is dropped, so only for
+    /// what leaves nothing running: a session waiting for its connection.
+    pub async fn unless_set<T>(&self, fut: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.wait() => None,
+            out = fut => Some(out),
+        }
+    }
+
     /// Wait until the running statements have been cancelled. A session that
     /// ends sooner frees its locks, and a write waiting for them completes
     /// before its cancel arrives.

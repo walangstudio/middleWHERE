@@ -70,6 +70,10 @@ database too.
   print what to do. On Windows `init` also refuses to start an existing service
   that runs another file.
 
+### Known issue
+- Not new: a client that stops reading a large result holds up the other
+  sessions behind the same bastion. See "Good to know" in the README.
+
 ### Fixed
 - The printed macOS steps quote the state folder, which has a space in its name.
 

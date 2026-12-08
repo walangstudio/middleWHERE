@@ -140,11 +140,12 @@ fn admin_channel(service_name: &str, state_dir: &Path) -> Finding {
 
 /// Groups that are root in all but name, or administer middleWHERE.
 #[cfg(unix)]
-const ROOT_GROUPS: [&str; 9] = [
+const ROOT_GROUPS: [&str; 10] = [
     "root",
     "sudo",
     "wheel",
     "admin",
+    "disk",
     "docker",
     "lxd",
     "incus",
@@ -191,10 +192,102 @@ fn groups(names: &str) -> Finding {
 fn rights() -> Vec<Finding> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let whoami = format!(r"{root}\System32\whoami.exe");
-    vec![match output(&whoami, &["/groups", "/fo", "csv", "/nh"]) {
-        Some(csv) => groups(&csv),
-        None => Unknown("this account's groups: whoami failed".into()),
-    }]
+    let (Some(csv), Some(user)) = (
+        output(&whoami, &["/groups", "/fo", "csv", "/nh"]),
+        output(&whoami, &[]),
+    ) else {
+        return vec![Unknown("this account's groups: whoami failed".into())];
+    };
+    let now = groups(&csv);
+    if !matches!(now, Fine(_)) {
+        return vec![now];
+    }
+    // The token has the groups of the last login, the next one gets these.
+    match (next_login_groups(user.trim()), administrators()) {
+        (Ok(next), Some(admins)) => {
+            let bad = |g: &&String| {
+                g.eq_ignore_ascii_case(&admins)
+                    || g.eq_ignore_ascii_case(crate::installer::ADMIN_GROUP)
+            };
+            vec![match next.iter().find(bad) {
+                Some(g) => Unsafe(format!("this account is in {g} from its next login on")),
+                None => now,
+            }]
+        }
+        (Err(e), _) => vec![Unknown(format!("this account's groups after a login: {e}"))],
+        (_, None) => vec![Unknown("the name of the Administrators group".into())],
+    }
+}
+
+/// The local groups of `DOMAIN\user`, also through other groups.
+#[cfg(windows)]
+fn next_login_groups(user: &str) -> std::io::Result<Vec<String>> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        NetApiBufferFree, NetUserGetLocalGroups, LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0,
+        MAX_PREFERRED_LENGTH,
+    };
+    let wide: Vec<u16> = user.encode_utf16().chain([0]).collect();
+    let mut buf: *mut u8 = std::ptr::null_mut();
+    let (mut read, mut total) = (0, 0);
+    // SAFETY: `wide` is NUL-terminated and the out pointers are valid.
+    let rc = unsafe {
+        NetUserGetLocalGroups(
+            std::ptr::null(),
+            wide.as_ptr(),
+            0,
+            LG_INCLUDE_INDIRECT,
+            &mut buf,
+            MAX_PREFERRED_LENGTH,
+            &mut read,
+            &mut total,
+        )
+    };
+    let mut names = Vec::new();
+    if rc == 0 && !buf.is_null() {
+        // SAFETY: `buf` holds `read` entries, each with a NUL-terminated name.
+        unsafe {
+            let rows =
+                std::slice::from_raw_parts(buf as *const LOCALGROUP_USERS_INFO_0, read as usize);
+            for r in rows {
+                let len = (0..).take_while(|&i| *r.lgrui0_name.add(i) != 0).count();
+                let name = std::slice::from_raw_parts(r.lgrui0_name, len);
+                names.push(String::from_utf16_lossy(name));
+            }
+        }
+    }
+    if !buf.is_null() {
+        // SAFETY: allocated by the call above, and no longer used.
+        unsafe { NetApiBufferFree(buf.cast()) };
+    }
+    match rc {
+        0 => Ok(names),
+        e => Err(std::io::Error::from_raw_os_error(e as i32)),
+    }
+}
+
+/// What the Administrators group is called in this Windows' language.
+#[cfg(windows)]
+fn administrators() -> Option<String> {
+    use windows_sys::Win32::Security::{CreateWellKnownSid, WinBuiltinAdministratorsSid};
+    let mut sid = [0u32; 17];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    // SAFETY: `sid` is valid for `size` bytes, the maximum size of a SID, and
+    // holds one afterwards.
+    unsafe {
+        let p = sid.as_mut_ptr().cast();
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            p,
+            &mut size,
+        ) == 0
+        {
+            return None;
+        }
+        exec_path::account(p)
+            .rsplit_once('\\')
+            .map(|(_, name)| name.to_string())
+    }
 }
 
 /// The SID is there without elevation too, marked "for deny only".
@@ -261,7 +354,8 @@ fn secrets(dir: &Path) -> Vec<Finding> {
 }
 
 fn replaceable(what: &str, exe: &Path) -> Finding {
-    match exec_path::resolve(exe).and_then(|real| exec_path::problems(&real)) {
+    // As registered, not as resolved: a symlink on the way can be replaced too.
+    match exec_path::resolve(exe).and_then(|_| exec_path::problems(exe)) {
         Ok(p) if p.is_empty() => Fine(format!("only an administrator can replace {what}")),
         Ok(p) => Unsafe(format!(
             "{what} can be replaced by others:\n           {}",
@@ -383,6 +477,15 @@ mod tests {
             assert!(matches!(groups(b), Unsafe(_)), "{b}");
         }
         assert!(matches!(groups(good), Fine(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_next_logins_groups_can_be_read() {
+        let user = output("whoami", &[]).unwrap();
+        assert!(!next_login_groups(user.trim()).unwrap().is_empty());
+        assert!(next_login_groups("mw-no-such-user").is_err());
+        assert!(administrators().is_some());
     }
 
     #[test]

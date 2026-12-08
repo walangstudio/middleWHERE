@@ -141,7 +141,7 @@ Run the agent as `agent`, and give it only the host, port, env name and token.
 Check it, as the agent's account:
 
 ```sh
-sudo -u agent /usr/local/bin/mwsqlctl doctor   # exit 0: nothing unsafe found, 1: unsafe, 2: could not check everything
+sudo -H -u agent /usr/local/bin/mwsqlctl doctor   # exit 0: nothing unsafe found, 1: unsafe, 2: could not check everything
 sudo -l -U agent                               # must say it may not run sudo
 ```
 
@@ -921,6 +921,10 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   redialing until the bastion is changed. An unpinned bastion accepted with
   `--allow-tofu` stays held to the key it first presented.
 - SSH bastions take a password or a private key.
+- Sessions behind one bastion share its SSH connection. A client that stops
+  reading a large result holds up the others until it reads on or is closed,
+  which takes up to 5 minutes. A policy change in that time may not be able to
+  cancel what the others are running; `mwsqlctl policy` then says so.
 
 ## License
 

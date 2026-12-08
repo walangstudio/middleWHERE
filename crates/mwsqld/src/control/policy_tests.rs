@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mw_core::config::{Config, EngineKind, Policy};
-use mw_core::control::{CredInputDto, EnvInputDto, Request, Response};
-use mw_core::mutate::PolicyTarget;
+use mw_core::control::{BastionInputDto, CredInputDto, EnvInputDto, Request, Response};
+use mw_core::mutate::{BastionAuthInput, PolicyTarget};
 use mw_core::secret::SecretStr;
 use mw_core::state::{init, KeystoreChoice};
 use mw_net::engine::postgres::PgBackend;
@@ -17,6 +17,13 @@ use mysql_async::prelude::Queryable;
 use super::handlers::dispatch;
 use super::peercred::PeerIdentity;
 use crate::Daemon;
+
+#[path = "../../tests/sshd/mod.rs"]
+mod sshd;
+
+/// The statements below sleep for 30s. Changing a policy takes 7s even with no
+/// session open: unoptimized, sealing the config is slow.
+const NOT_WAITED_FOR: Duration = Duration::from_secs(22);
 
 struct Server {
     engine: EngineKind,
@@ -77,6 +84,10 @@ struct Proxy {
 
 impl Proxy {
     async fn start(server: &Server, max_pool: u32) -> Self {
+        Self::start_behind(server, max_pool, false).await
+    }
+
+    async fn start_behind(server: &Server, max_pool: u32, bastion: bool) -> Self {
         let state = tempfile::tempdir().unwrap();
         let ks = KeystoreChoice::default_file(state.path());
         init(state.path(), &ks).unwrap();
@@ -99,13 +110,25 @@ impl Proxy {
             password: SecretStr::new(server.opts.password.expose()),
         });
         assert!(matches!(proxy.send(cred).await, Response::Ok));
+        if bastion {
+            let (ssh_port, key) = sshd::spawn_sshd().await;
+            let bastion = Request::AddBastion(BastionInputDto {
+                name: "b".into(),
+                host: "127.0.0.1".into(),
+                port: ssh_port,
+                ssh_user: sshd::SSH_USER.into(),
+                auth: BastionAuthInput::Password(SecretStr::new(sshd::SSH_PASSWORD)),
+                fingerprints: vec![key],
+            });
+            assert!(matches!(proxy.send(bastion).await, Response::Ok));
+        }
         let env = Request::AddEnv(EnvInputDto {
             name: "e".into(),
             backend_host: server.opts.host.clone(),
             backend_port: Some(server.opts.port),
             engine: server.engine,
             database: server.opts.database.clone(),
-            bastion: None,
+            bastion: bastion.then(|| "b".into()),
             credential: "c".into(),
             policy: Policy::ReadOnly,
             listen_port: Some(port),
@@ -123,13 +146,29 @@ impl Proxy {
         dispatch(&self.daemon, &PeerIdentity::default(), req).await
     }
 
-    async fn set_policy(&self, target: PolicyTarget) {
-        let req = Request::SetPolicy {
+    async fn try_policy(&self, target: PolicyTarget) -> Response {
+        self.send(Request::SetPolicy {
             env: "e".into(),
             target,
             confirm_unsafe: true,
-        };
-        let r = self.send(req).await;
+        })
+        .await
+    }
+
+    async fn set_policy(&self, target: PolicyTarget) {
+        let r = self.try_policy(target).await;
+        assert!(matches!(r, Response::Ok), "{r:?}");
+    }
+
+    /// To the same password: new sessions get a new pool, open ones keep the
+    /// old one.
+    async fn rotate(&self, server: &Server) {
+        let r = self
+            .send(Request::RotateCred {
+                name: "c".into(),
+                password: SecretStr::new(server.opts.password.expose()),
+            })
+            .await;
         assert!(matches!(r, Response::Ok), "{r:?}");
     }
 
@@ -260,41 +299,57 @@ async fn mysql_server_refuses_writes_alone() {
 
 #[tokio::test]
 async fn mysql_policy_changes_reach_the_server_and_open_sessions() {
+    mysql_flip("mw_ro_flip", false).await;
+}
+
+#[tokio::test]
+async fn mysql_policy_changes_reach_the_server_through_a_bastion() {
+    mysql_flip("mw_ro_flip_b", true).await;
+}
+
+async fn mysql_flip(t: &'static str, bastion: bool) {
     let Some(s) = mysql_server() else { return };
-    const T: &str = "mw_ro_flip";
     let mut admin = mysql_direct(&s).await;
-    mysql_setup(&mut admin, T).await;
-    let p = Proxy::start(&s, 5).await;
-    let call = format!("SELECT {T}_f()");
+    mysql_setup(&mut admin, t).await;
+    let p = Proxy::start_behind(&s, 5, bastion).await;
+    let call = format!("SELECT {t}_f()");
 
     // Twice: the second session reuses the first one's connection.
+    let mut ids: Vec<Option<u32>> = Vec::new();
     for _ in 0..2 {
         let mut c = p.mysql().await;
         assert!(c.query_drop(&call).await.is_err());
+        ids.push(c.query_first("SELECT CONNECTION_ID()").await.unwrap());
         c.disconnect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert_eq!(mysql_rows(&mut admin, T).await, 0);
+    assert_eq!(ids[0], ids[1], "not reused");
+    assert_eq!(mysql_rows(&mut admin, t).await, 0);
 
     p.set_policy(PolicyTarget::ReadWrite).await;
     let mut writer = p.mysql().await;
     writer.query_drop(&call).await.unwrap();
-    assert_eq!(mysql_rows(&mut admin, T).await, 1);
+    assert_eq!(mysql_rows(&mut admin, t).await, 1);
 
     // Open transaction, a running statement, and one waiting for a lock.
     writer.query_drop("BEGIN").await.unwrap();
     writer
-        .query_drop(format!("UPDATE {T} SET x = 2"))
+        .query_drop(format!("UPDATE {t} SET x = 2"))
         .await
         .unwrap();
+    p.rotate(&s).await;
     let mut blocked = p.mysql().await;
     let blocked =
-        tokio::spawn(async move { blocked.query_drop(format!("UPDATE {T} SET x = 3")).await });
+        tokio::spawn(async move { blocked.query_drop(format!("UPDATE {t} SET x = 3")).await });
     let mut sleeper = p.mysql().await;
     let sleeper = tokio::spawn(async move {
         sleeper
-            .query_drop(format!("INSERT INTO {T} SELECT SLEEP(30)"))
+            .query_drop(format!("INSERT INTO {t} SELECT SLEEP(30)"))
             .await
     });
+    // Cancelled, MySQL's SLEEP returns a row like any other.
+    let mut reader = p.mysql().await;
+    let reader = tokio::spawn(async move { reader.query_drop("SELECT SLEEP(30)").await });
     let mut idle = p.mysql().await;
     idle.ping().await.unwrap();
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -302,19 +357,24 @@ async fn mysql_policy_changes_reach_the_server_and_open_sessions() {
     let started = Instant::now();
     p.set_policy(PolicyTarget::ReadOnly).await;
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < NOT_WAITED_FOR,
         "{:?}",
         started.elapsed()
     );
     assert!(blocked.await.unwrap().is_err());
     assert!(sleeper.await.unwrap().is_err());
+    let cut = reader
+        .await
+        .unwrap()
+        .expect_err("a cut SELECT looked whole");
+    assert!(cut.to_string().contains("policy"), "{cut}");
     assert!(writer.query_drop("COMMIT").await.is_err());
     assert!(idle.ping().await.is_err());
 
     // Their transactions are gone on the server, not only their sessions.
     tokio::time::timeout(Duration::from_secs(5), async {
         while admin
-            .query_drop(format!("SELECT * FROM {T} FOR UPDATE NOWAIT"))
+            .query_drop(format!("SELECT * FROM {t} FOR UPDATE NOWAIT"))
             .await
             .is_err()
         {
@@ -324,7 +384,7 @@ async fn mysql_policy_changes_reach_the_server_and_open_sessions() {
                 .await
                 .is_ok()
                 && admin
-                    .query_drop(format!("SELECT * FROM {T} FOR UPDATE"))
+                    .query_drop(format!("SELECT * FROM {t} FOR UPDATE"))
                     .await
                     .is_ok()
             {
@@ -334,13 +394,13 @@ async fn mysql_policy_changes_reach_the_server_and_open_sessions() {
     })
     .await
     .expect("locks still held");
-    let x: Vec<i32> = admin.query(format!("SELECT x FROM {T}")).await.unwrap();
+    let x: Vec<i32> = admin.query(format!("SELECT x FROM {t}")).await.unwrap();
     assert_eq!(x, [1]);
 
     let mut c = p.mysql().await;
     assert!(c.query_drop(&call).await.is_err());
-    assert_eq!(mysql_rows(&mut admin, T).await, 1);
-    mysql_teardown(&mut admin, T).await;
+    assert_eq!(mysql_rows(&mut admin, t).await, 1);
+    mysql_teardown(&mut admin, t).await;
 }
 
 /// A session waiting for a connection when the policy is tightened gets one
@@ -446,34 +506,70 @@ async fn pg_server_refuses_writes_alone() {
 
 #[tokio::test]
 async fn pg_policy_changes_reach_the_server_and_open_sessions() {
-    let Some(s) = pg_server() else { return };
-    const T: &str = "mw_ro_flip";
-    let admin = pg_direct(&s).await;
-    pg_setup(&admin, T).await;
-    let p = Proxy::start(&s, 5).await;
-    let call = format!("SELECT {T}_f()");
-    for _ in 0..2 {
-        assert!(p.pg().await.simple_query(&call).await.is_err());
-    }
-    assert!(pg_values(&admin, T).await.is_empty());
+    pg_flip("mw_ro_flip", false).await;
+}
 
-    p.set_policy(PolicyTarget::ReadWrite).await;
+#[tokio::test]
+async fn pg_policy_changes_reach_the_server_through_a_bastion() {
+    pg_flip("mw_ro_flip_b", true).await;
+}
+
+async fn pg_flip(t: &'static str, bastion: bool) {
+    let Some(s) = pg_server() else { return };
+    let admin = pg_direct(&s).await;
+    pg_setup(&admin, t).await;
+    let p = Proxy::start_behind(&s, 5, bastion).await;
+    let call = format!("SELECT {t}_f()");
+    let mut pids: Vec<Option<String>> = Vec::new();
+    for _ in 0..2 {
+        let c = p.pg().await;
+        assert!(c.simple_query(&call).await.is_err());
+        let rows = c.simple_query("SELECT pg_backend_pid()").await.unwrap();
+        pids.push(rows.iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        }));
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(pids[0].is_some());
+    assert_eq!(pids[0], pids[1], "not reused");
+    assert!(pg_values(&admin, t).await.is_empty());
+
+    // Both, or a batch is refused.
+    p.set_policy(PolicyTarget::Custom {
+        allow_dml: true,
+        allow_ddl: true,
+        allow_admin: false,
+    })
+    .await;
     let writer = p.pg().await;
     writer.simple_query(&call).await.unwrap();
-    assert_eq!(pg_values(&admin, T).await, [1]);
+    assert_eq!(pg_values(&admin, t).await, [1]);
 
     writer.simple_query("BEGIN").await.unwrap();
     writer
-        .simple_query(&format!("UPDATE {T} SET x = 2"))
+        .simple_query(&format!("UPDATE {t} SET x = 2"))
         .await
         .unwrap();
+    p.rotate(&s).await;
     let blocked = p.pg().await;
     let blocked =
-        tokio::spawn(async move { blocked.simple_query(&format!("UPDATE {T} SET x = 3")).await });
+        tokio::spawn(async move { blocked.simple_query(&format!("UPDATE {t} SET x = 3")).await });
     let sleeper = p.pg().await;
     let sleeper = tokio::spawn(async move {
         sleeper
-            .simple_query(&format!("INSERT INTO {T} SELECT 4 FROM pg_sleep(30)"))
+            .simple_query(&format!("INSERT INTO {t} SELECT 4 FROM pg_sleep(30)"))
+            .await
+    });
+    // One transaction, as it cannot contain a COMMIT: nothing of it stays.
+    let batch = p.pg().await;
+    let batch = tokio::spawn(async move {
+        batch
+            .simple_query(&format!(
+                "INSERT INTO {t} VALUES (5); \
+                 INSERT INTO {t} SELECT 6 FROM pg_sleep(30)"
+            ))
             .await
     });
     let idle = p.pg().await;
@@ -483,12 +579,14 @@ async fn pg_policy_changes_reach_the_server_and_open_sessions() {
     let started = Instant::now();
     p.set_policy(PolicyTarget::ReadOnly).await;
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < NOT_WAITED_FOR,
         "{:?}",
         started.elapsed()
     );
     assert!(blocked.await.unwrap().is_err());
     assert!(sleeper.await.unwrap().is_err());
+    let cut = batch.await.unwrap().expect_err("the batch finished");
+    assert_eq!(cut.code().map(|c| c.code()), Some("57014"), "{cut:?}");
     assert!(writer.simple_query("COMMIT").await.is_err());
     assert!(idle.simple_query("SELECT 1").await.is_err());
 
@@ -498,14 +596,139 @@ async fn pg_policy_changes_reach_the_server_and_open_sessions() {
         .unwrap();
     admin
         .batch_execute(&format!(
-            "BEGIN; LOCK TABLE {T} IN ACCESS EXCLUSIVE MODE; COMMIT"
+            "BEGIN; LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE; COMMIT"
         ))
         .await
         .expect("locks still held");
-    assert_eq!(pg_values(&admin, T).await, [1]);
+    assert_eq!(pg_values(&admin, t).await, [1]);
     assert!(p.pg().await.simple_query(&call).await.is_err());
-    assert_eq!(pg_values(&admin, T).await, [1]);
-    pg_teardown(&admin, T).await;
+    assert_eq!(pg_values(&admin, t).await, [1]);
+    pg_teardown(&admin, t).await;
+}
+
+/// A client that stops reading holds up everything on its bastion, the cancels
+/// too. The change must not wait for it, and must say if it left something.
+#[tokio::test]
+async fn mysql_tightening_with_a_stalled_bastion_tells_the_truth() {
+    let Some(s) = mysql_server() else { return };
+    const T: &str = "mw_ro_stall";
+    let mut admin = mysql_direct(&s).await;
+    mysql_setup(&mut admin, T).await;
+    let p = Proxy::start_behind(&s, 4, true).await;
+    p.set_policy(PolicyTarget::ReadWrite).await;
+    let mut writer = p.mysql().await;
+    let writer = tokio::spawn(async move {
+        writer
+            .query_drop(format!("INSERT INTO {T} SELECT SLEEP(40)"))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut stalled = p.mysql().await;
+    let unread = stalled
+        .query_iter(
+            "SELECT REPEAT('x', 100000) FROM information_schema.COLUMNS a, \
+             information_schema.COLUMNS b LIMIT 3000",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let started = Instant::now();
+    let r = p.try_policy(PolicyTarget::ReadOnly).await;
+    assert!(started.elapsed() < Duration::from_secs(30), "{r:?}");
+    assert!(writer.await.unwrap().is_err());
+    let running: Vec<u64> = admin
+        .query(format!(
+            "SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO {T}%'"
+        ))
+        .await
+        .unwrap();
+    eprintln!("{r:?}, still running: {running:?}");
+    if !running.is_empty() {
+        assert!(
+            format!("{r:?}").contains("may still be running"),
+            "{r:?}: {running:?}"
+        );
+    }
+    for id in running {
+        let _ = admin.query_drop(format!("KILL {id}")).await;
+    }
+    drop(unread);
+    // The new policy is live either way.
+    let mut c = p.mysql().await;
+    assert!(c
+        .query_drop(format!("INSERT INTO {T} VALUES (1)"))
+        .await
+        .is_err());
+    mysql_teardown(&mut admin, T).await;
+}
+
+/// No server needed: sessions waiting for a database that does not answer have
+/// nothing running, so they neither hold up a change nor count as left.
+#[tokio::test]
+async fn sessions_waiting_for_a_dead_database_end_at_once() {
+    for engine in [EngineKind::MySql, EngineKind::Postgres] {
+        // Connects, but never says anything.
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Server {
+            engine,
+            opts: BackendOpts {
+                host: "127.0.0.1".into(),
+                port: mute.local_addr().unwrap().port(),
+                user: "u".into(),
+                password: SecretStr::new("p"),
+                database: Some("d".into()),
+                reset_on_release: false,
+                read_only: false,
+            },
+        };
+        let p = Proxy::start(&s, 2).await;
+        let cfg = mw_core::state::load_config(&p.daemon.state_dir, &p.daemon.ks).unwrap();
+        let mut env = cfg.envs["e"].clone();
+        env.policy = Policy::ReadWrite;
+        p.daemon.apply_policy(&cfg, &env, "e").await.unwrap();
+        let (port, token) = (p.port, p.token.clone());
+        let client = if engine == EngineKind::MySql {
+            let mut c = p.mysql().await;
+            tokio::spawn(async move { c.query_drop("SELECT 1").await.is_err() })
+        } else {
+            tokio::spawn(async move {
+                let mut c = tokio_postgres::Config::new();
+                c.host("127.0.0.1").port(port).user("e").password(token);
+                match c.connect(tokio_postgres::NoTls).await {
+                    Ok((client, conn)) => {
+                        tokio::spawn(conn);
+                        client.simple_query("SELECT 1").await.is_err()
+                    }
+                    Err(_) => true,
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!client.is_finished(), "{engine:?}: not waiting");
+
+        // Meanwhile nobody else can take the port.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let taker = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let mut tries = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+                    tries += 1;
+                }
+                tries
+            }
+        });
+        env.policy = Policy::ReadOnly;
+        let started = Instant::now();
+        let left = p.daemon.apply_policy(&cfg, &env, "e").await.unwrap();
+        assert_eq!(left, 0, "{engine:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{engine:?}");
+        assert!(client.await.unwrap());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(taker.join().unwrap() > 0);
+    }
 }
 
 /// No server needed: a new policy that cannot be brought up takes the env

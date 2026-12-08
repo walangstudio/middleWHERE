@@ -351,7 +351,16 @@ where
     let replaces_pending = pending_db.is_some() && matches!(leaves, Leaves::Database(_));
     let mut ready = Ok(());
     if let Some(start) = pending_db.as_ref().filter(|_| !replaces_pending) {
-        match select_start_db(conn, start, stop, env_name).await {
+        let moved = stop.unless_set(select_start_db(conn, start, env_name));
+        let moved = match moved.await {
+            Some(moved) => moved,
+            None => {
+                // It may have been in the middle of a move.
+                conn.discard();
+                Err(NotSelected::Unavailable(stop.cut_reason(*query_timeout)))
+            }
+        };
+        match moved {
             Ok(warned) => {
                 if let StartDb::Handshake(db) = start {
                     audit_handshake_use(env_name, client_user, db, None, started);
@@ -374,7 +383,10 @@ where
                 Leaves::Database(db) => Some(db.as_str()),
                 _ => None,
             };
-            conn.get(want).await.map_err(|e| e.to_string())
+            match stop.unless_set(conn.get(want)).await {
+                Some(got) => got.map_err(|e| e.to_string()),
+                None => Err(stop.cut_reason(*query_timeout)),
+            }
         }
         Err(why) => Err(why),
     };
@@ -395,12 +407,12 @@ where
             // Generic message to the client: the detail (host, schema,
             // mysql_async error) is in the audit log + warn! above, not on
             // the wire where the client could fingerprint the backend.
-            write_packet(
-                stream,
-                seq,
-                &err_packet(ER_INTERNAL, b"HY000", "backend unavailable"),
-            )
-            .await?;
+            let reply = if stop.is_set() {
+                cut_err_packet(stop)
+            } else {
+                err_packet(ER_INTERNAL, b"HY000", "backend unavailable")
+            };
+            write_packet(stream, seq, &reply).await?;
             return Ok(());
         }
     };
@@ -414,17 +426,7 @@ where
     let id = conn.id();
     let expired = std::sync::atomic::AtomicBool::new(false);
     let ran = with_deadline(
-        forward(
-            stream,
-            seq,
-            conn,
-            sql,
-            status_flags(&on_success),
-            &expired,
-            // A write that returns rows has run: its result is relayed whole.
-            // Only asked when a timeout can cut the statement (a second parse).
-            !query_timeout.is_zero() && policy::is_query(sql, &policy::MYSQL_PROFILE),
-        ),
+        forward(stream, seq, conn, sql, status_flags(&on_success), &expired),
         *query_timeout,
         stop,
         &expired,
@@ -598,7 +600,6 @@ enum NotSelected<'a> {
 async fn select_start_db<'a>(
     conn: &mut SessionLease<'_>,
     start: &'a StartDb,
-    stop: &Stop,
     env_name: &str,
 ) -> Result<bool, NotSelected<'a>> {
     use tokio::time::{timeout_at, Instant};
@@ -615,9 +616,6 @@ async fn select_start_db<'a>(
         StartDb::Default => None,
     };
     conn.get(want).await.map_err(|e| unavailable(&e))?;
-    if stop.is_set() {
-        return Err(unavailable(&stop.cut_reason(Duration::ZERO)));
-    }
     let deadline = Instant::now() + 2 * RESET_TIMEOUT;
     let mut why = String::new();
     for _ in 0..=conn.pool().max_size() {
@@ -768,7 +766,6 @@ async fn forward<S>(
     sql: &str,
     status: u16,
     expired: &std::sync::atomic::AtomicBool,
-    cut: bool,
 ) -> Result<Result<Option<u64>, mysql_async::Error>, RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -786,9 +783,15 @@ where
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;
             let mut n: u64 = 0;
+            // A write that returns rows has run: its result is relayed whole.
+            let mut query = None;
+            let mut cut = || {
+                expired.load(std::sync::atomic::Ordering::Relaxed)
+                    && *query.get_or_insert_with(|| policy::is_query(sql, &policy::MYSQL_PROFILE))
+            };
             loop {
                 match qr.next().await {
-                    Ok(Some(_)) if cut && expired.load(std::sync::atomic::Ordering::Relaxed) => {}
+                    Ok(Some(_)) if cut() => {}
                     Ok(Some(row)) => {
                         write_packet(stream, seq, &wire::row_text_packet(&row)).await?;
                         n += 1;
@@ -797,7 +800,7 @@ where
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            if cut && expired.load(std::sync::atomic::Ordering::Relaxed) {
+            if cut() {
                 return Ok(Ok(None));
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;

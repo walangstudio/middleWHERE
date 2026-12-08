@@ -692,6 +692,8 @@ struct BackendFailure {
     state: Option<String>,
     reason: String,
     lost: Option<&'static str>,
+    /// The session was told to stop before anything was sent.
+    stopped: bool,
 }
 
 /// Whether the session's backend connection is lost: closed, or any other
@@ -736,6 +738,7 @@ async fn backend_describe(
         state: None,
         reason: format!("pool: {e}"),
         lost: None,
+        stopped: false,
     })?;
     // Under the query timeout too: a prepare can wait on a lock.
     let expired = std::sync::atomic::AtomicBool::new(false);
@@ -748,10 +751,19 @@ async fn backend_describe(
         || cancel_backend(manager, cancel),
     )
     .await
-    .ok_or_else(|| BackendFailure {
-        state: Some(SQLSTATE_QUERY_CANCELED.into()),
-        reason: stop.cut_reason(query_timeout),
-        lost: Some(SQLSTATE_QUERY_CANCELED),
+    .ok_or_else(|| {
+        let sent = expired.load(std::sync::atomic::Ordering::Relaxed);
+        let why = stop.cut_reason(query_timeout);
+        BackendFailure {
+            state: Some(SQLSTATE_QUERY_CANCELED.into()),
+            reason: if sent {
+                format!("{why}; still running on backend")
+            } else {
+                format!("not sent: {why}")
+            },
+            lost: Some(SQLSTATE_QUERY_CANCELED),
+            stopped: !sent,
+        }
     })?;
     let described = prepared
         .map_err(|e| {
@@ -761,6 +773,7 @@ async fn backend_describe(
                 reason,
                 // Prepare runs nothing: safe to reconnect and retry.
                 lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
+                stopped: false,
             }
         })
         .map(|stmt| {
@@ -1190,7 +1203,11 @@ async fn session_loop(
     // effort: a backend that's down fails the first statement instead.
     // Postgres refuses the connection when it can't apply the startup
     // settings; so does the proxy, rather than run without them.
-    let client = match backend.conn.get().await {
+    let Some(got) = backend.stop.unless_set(backend.conn.get()).await else {
+        let _ = proto::write_raw(stream, &proto::fatal_response("57P01", POLICY_CHANGED)).await;
+        return Err(EngineError::Stopped);
+    };
+    let client = match got {
         Ok(c) => c,
         Err(e) => {
             warn!(env = env_name, err = %e, "pg backend unavailable at session start");
@@ -1350,6 +1367,7 @@ async fn session_loop(
                         state,
                         reason,
                         lost,
+                        stopped,
                     }) => {
                         // A pool error checked nothing out: nothing to retire.
                         if backend.conn.current().is_some() {
@@ -1370,8 +1388,16 @@ async fn session_loop(
                             std::time::Duration::ZERO,
                         )
                         .emit();
-                        let (frame, lost) =
-                            failure_frame(state.as_deref(), lost, "statement parse failed");
+                        let text = if backend.stop.is_set() {
+                            POLICY_CHANGED
+                        } else {
+                            "statement parse failed"
+                        };
+                        let (frame, lost) = failure_frame(state.as_deref(), lost, text);
+                        if stopped {
+                            let _ = proto::write_raw(stream, &frame).await;
+                            return Err(EngineError::Stopped);
+                        }
                         proto::write_raw(stream, &frame).await?;
                         if lost {
                             return Err(EngineError::Backend("backend connection lost".into()));

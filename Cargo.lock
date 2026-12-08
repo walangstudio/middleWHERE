@@ -1871,6 +1871,7 @@ dependencies = [
  "async-trait",
  "base64",
  "deadpool",
+ "libc",
  "mw-core",
  "mysql_async",
  "mysql_common",

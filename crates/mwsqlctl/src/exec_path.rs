@@ -2,8 +2,8 @@
 //! service runs `mwsqld` from where it was put, so whoever can replace that
 //! file, or a folder above it, gets the database logins.
 //!
-//! Not covered: ACLs on macOS. On Linux an ACL that lets someone write shows up
-//! as the group's write bit, which is checked.
+//! On Linux an ACL that lets someone write shows up as the group's write bit. On
+//! macOS it does not, so ACLs are read there.
 
 use std::path::{Path, PathBuf};
 
@@ -62,14 +62,30 @@ pub fn resolve(path: &Path) -> Result<PathBuf> {
     Ok(real)
 }
 
-/// Who else can replace `real`, a path from [`resolve`]: one line per file or
-/// folder. Empty if only root can.
-pub fn problems(real: &Path) -> Result<Vec<String>> {
+/// Who else can replace what `path` leads to: one line per file or folder.
+/// Empty if only root can. A symlink on the way counts as well, with everything
+/// its target leads through.
+pub fn problems(path: &Path) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    for (depth, p) in real.ancestors().enumerate() {
-        let why = who_else(p, depth).with_context(|| format!("check {}", p.display()))?;
-        found.extend(why.map(|w| format!("{}: {w}", p.display())));
+    let mut todo = vec![path.to_path_buf()];
+    let mut links = 0;
+    while let Some(path) = todo.pop() {
+        for (depth, p) in path.ancestors().enumerate() {
+            let check = || format!("check {}", p.display());
+            if p.symlink_metadata().with_context(check)?.is_symlink() {
+                links += 1;
+                if cfg!(windows) || links > 40 {
+                    bail!("{} is a link; use the real path", p.display());
+                }
+                let target = std::fs::read_link(p).with_context(check)?;
+                todo.push(p.parent().unwrap_or(p).join(target));
+            }
+            let why = who_else(p, depth).with_context(check)?;
+            found.extend(why.map(|w| format!("{}: {w}", p.display())));
+        }
     }
+    found.sort();
+    found.dedup();
     Ok(found)
 }
 
@@ -85,11 +101,18 @@ fn refusal(real: &Path, found: &[String]) -> String {
              takeown.exe /A /F \"<path>\"; icacls.exe \"<path>\" /reset"
         )
     } else {
+        // Homebrew owns /usr/local/bin on Intel Macs.
+        let (to, acl) = if cfg!(target_os = "macos") {
+            ("/opt/middlewhere", "; sudo chmod -N \"<path>\"")
+        } else {
+            ("/usr/local/bin", "")
+        };
         format!(
             "Put the binaries in a folder only root can write to, and use them from there:\n  \
-             sudo install -m 0755 \"{dir}\"/mwsql* /usr/local/bin/\n\
+             sudo mkdir -p {to}\n  \
+             sudo install -m 0755 \"{dir}\"/mwsql* {to}/\n\
              If they are there already, fix each path listed above:\n  \
-             sudo chown 0:0 \"<path>\"; sudo chmod go-w \"<path>\""
+             sudo chown 0:0 \"<path>\"; sudo chmod go-w \"<path>\"{acl}"
         )
     };
     format!(
@@ -109,8 +132,42 @@ fn who_else(p: &Path, _depth: usize) -> Result<Option<String>> {
     } else if m.mode() & 0o022 != 0 {
         let mode = m.mode() & 0o7777;
         Some(format!("writable by group or others (mode {mode:04o})"))
+    } else if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/bin/ls")
+            .arg("-lde")
+            .arg(p)
+            .output()?;
+        if !out.status.success() {
+            bail!("/bin/ls -lde failed");
+        }
+        acl_grant(&String::from_utf8_lossy(&out.stdout))
+            .map(|entry| format!("has an ACL that may let others change it ({entry})"))
     } else {
         None
+    })
+}
+
+/// The first entry in the output of macOS `ls -lde` that allows more than
+/// reading, whoever it is for: ` 0: user:bob allow write,append`.
+#[cfg(unix)]
+fn acl_grant(ls: &str) -> Option<&str> {
+    const READS: [&str; 11] = [
+        "read",
+        "execute",
+        "list",
+        "search",
+        "readattr",
+        "readextattr",
+        "readsecurity",
+        "file_inherit",
+        "directory_inherit",
+        "limit_inherit",
+        "only_inherit",
+    ];
+    ls.lines().skip(1).map(str::trim).find(|entry| {
+        entry
+            .rsplit_once(" allow ")
+            .is_some_and(|(_, rights)| rights.split(',').any(|r| !READS.contains(&r.trim())))
     })
 }
 
@@ -226,7 +283,7 @@ unsafe fn trusted(sid: windows_sys::Win32::Security::PSID) -> bool {
 /// # Safety
 /// `sid` must point to a valid SID.
 #[cfg(windows)]
-unsafe fn account(sid: windows_sys::Win32::Security::PSID) -> String {
+pub(crate) unsafe fn account(sid: windows_sys::Win32::Security::PSID) -> String {
     use windows_sys::Win32::Security::LookupAccountSidW;
     let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
     let (mut n, mut d, mut kind) = (256, 256, 0);
@@ -281,7 +338,16 @@ pub fn registered(service_name: &str) -> Result<Option<PathBuf>> {
     match rc {
         ERROR_SUCCESS => {
             let text = String::from_utf16_lossy(&buf[..bytes as usize / 2]);
-            Ok(Some(command_exe(text.trim_end_matches('\0')).into()))
+            let command = text.trim_end_matches('\0');
+            let exe = command_exe(command).with_context(|| {
+                format!(
+                    "the {service_name} service is registered as {command}: without quotes \
+                     around the path, Windows may run another program. Remove it and run init \
+                     again; the config is kept (PowerShell, as administrator):\n  \
+                     Stop-Service {service_name}\n  sc.exe delete {service_name}"
+                )
+            })?;
+            Ok(Some(exe.into()))
         }
         ERROR_FILE_NOT_FOUND => Ok(None),
         e => Err(std::io::Error::from_raw_os_error(e as i32))
@@ -289,17 +355,16 @@ pub fn registered(service_name: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// The program in a service's command line.
+/// The program in a service's command line. `None` if Windows has to guess it:
+/// for `C:\My Tools\m.exe` it tries `C:\My.exe` first.
 #[cfg(any(windows, test))]
-fn command_exe(command: &str) -> &str {
+fn command_exe(command: &str) -> Option<&str> {
     let c = command.trim();
     if let Some(quoted) = c.strip_prefix('"') {
-        return quoted.split('"').next().unwrap_or(quoted);
+        return quoted.split_once('"').map(|(exe, _)| exe);
     }
-    match c.to_ascii_lowercase().find(".exe") {
-        Some(i) => &c[..i + 4],
-        None => c.split_whitespace().next().unwrap_or(c),
-    }
+    let exe = c.split_whitespace().next()?;
+    exe.to_ascii_lowercase().ends_with(".exe").then_some(exe)
 }
 
 #[cfg(test)]
@@ -325,13 +390,55 @@ mod tests {
         for (line, exe) in [
             (
                 r#""C:\Program Files\m\mwsqld.exe" service --state-dir "C:\x""#,
-                r"C:\Program Files\m\mwsqld.exe",
+                Some(r"C:\Program Files\m\mwsqld.exe"),
             ),
-            (r"C:\My Tools\mwsqld.EXE service", r"C:\My Tools\mwsqld.EXE"),
-            (r"C:\m\mwsqld service", r"C:\m\mwsqld"),
+            (r"C:\m\mwsqld.EXE service", Some(r"C:\m\mwsqld.EXE")),
+            (r"C:\My Tools\mwsqld.exe service", None),
+            (r"C:\m\mwsqld service", None),
+            ("", None),
         ] {
-            assert_eq!(command_exe(line), exe);
+            assert_eq!(command_exe(line), exe, "{line}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acl_entries_that_allow_changes_are_found() {
+        let ls = |entries: &str| format!("-rwxr-xr-x+ 1 root  wheel  5 Dec  8 10:00 /x\n{entries}");
+        for fine in [
+            "",
+            " 0: group:everyone deny delete\n",
+            " 0: user:bob allow read,execute,readattr\n 1: user:bob inherited allow list,search,file_inherit\n",
+        ] {
+            assert_eq!(acl_grant(&ls(fine)), None, "{fine}");
+        }
+        for bad in [
+            " 0: group:everyone deny delete\n 1: user:bob allow read,write\n",
+            " 0: user:bob inherited allow delete_child\n",
+            " 0: user:bob allow something_new\n",
+        ] {
+            assert!(acl_grant(&ls(bad)).is_some(), "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macos_acl_is_found() {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        assert_eq!(acl_grant(&run(&["/bin/ls", "-lde", path])), None);
+        run(&["/bin/chmod", "+a", "everyone allow write", path]);
+        assert!(acl_grant(&run(&["/bin/ls", "-lde", path])).is_some());
+        // Root's own files, as installed.
+        assert_eq!(problems(Path::new("/bin/ls")).unwrap(), [""; 0]);
     }
 
     /// A file in a temp dir belongs to whoever runs the test, or lies below a
@@ -384,6 +491,14 @@ mod tests {
         let link = links.path().join("mwsqld");
         symlink(&file, &link).unwrap();
         assert_eq!(checked(&link).unwrap(), file, "registers the real path");
+        assert!(problems(&file).unwrap().is_empty());
+        assert!(!problems(&link).unwrap().is_empty(), "replaceable link");
+        // A link only root can replace is as good as its target.
+        let good = dir.path().join("link");
+        symlink("bin/../bin/mwsqld", &good).unwrap();
+        assert!(problems(&good).unwrap().is_empty());
+        symlink(&link, dir.path().join("link2")).unwrap();
+        assert!(!problems(&dir.path().join("link2")).unwrap().is_empty());
         for p in [dir.path(), &sub, &file] {
             for bad in [0o775, 0o757] {
                 mode(p, bad);

@@ -518,7 +518,14 @@ pub(crate) fn add_admin(user: &str) -> Result<()> {
     if cfg!(target_os = "linux") {
         run_cmd("usermod", &["-aG", group, user])?;
     } else if cfg!(windows) {
-        run_cmd("net.exe", &["localgroup", group, user, "/add"])?;
+        let out = Command::new("net.exe")
+            .args(["localgroup", group, user, "/add"])
+            .output()
+            .context("run net.exe")?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && !already_member(&why) {
+            bail!("add {user} to {group}: {}", why.trim());
+        }
     } else {
         // macOS: init only prints its steps there, and the group is one of them.
         println!("\n# ---- then, for --admin ----");
@@ -530,6 +537,13 @@ pub(crate) fn add_admin(user: &str) -> Result<()> {
          root: never run an AI agent as it."
     );
     Ok(())
+}
+
+/// `net localgroup /add` on a member, in any language: `System error 1378 ...`.
+fn already_member(stderr: &str) -> bool {
+    stderr
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|n| n == "1378")
 }
 
 /// The name goes into a command line, and into a printed one on macOS.
@@ -585,7 +599,7 @@ pub(crate) fn install_and_enable_service(params: &InstallParams) -> Result<()> {
 fn register_windows_service(script: &str, params: &InstallParams) -> Result<()> {
     let service_name = params.service_name.as_str();
     // Idempotent: if the service already exists, don't re-run `sc create` (which
-    // would fail) — just make sure it's started, if it runs the checked binary.
+    // would fail) - just make sure it's started, if it runs the checked binary.
     if let Some(exe) = crate::exec_path::registered(service_name)? {
         if !exe
             .to_string_lossy()
@@ -754,6 +768,15 @@ pub(crate) fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_a_member_again_is_no_failure() {
+        assert!(already_member(
+            "System error 1378 has occurred.\r\n\r\nThe specified account name is already a member\r\n"
+        ));
+        assert!(!already_member("System error 1376 has occurred."));
+        assert!(!already_member("There is no such global user or group: x."));
+    }
 
     #[test]
     fn service_name_validation_rejects_unsafe_names() {

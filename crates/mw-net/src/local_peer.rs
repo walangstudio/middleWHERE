@@ -24,8 +24,8 @@ pub fn is_ours(accepted: &TcpStream) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn peer_is_ours(peer: SocketAddrV4, here: SocketAddrV4) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/proc/self")?.uid();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
     let table = std::fs::read_to_string("/proc/net/tcp")?;
     Ok(owner(&table, peer, here) == Some(uid))
 }
@@ -144,8 +144,9 @@ mod tests {
             .stdout(Stdio::null());
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::{fs::MetadataExt, process::CommandExt};
-            if std::fs::metadata("/proc/self").unwrap().uid() != 0 {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
                 eprintln!("skipping: needs root");
                 return;
             }

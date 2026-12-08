@@ -1643,6 +1643,8 @@ struct FakeBackend {
     init_connect_db: Option<&'static str>,
     /// COM_CHANGE_USER leaves the database selected.
     keeps_db: bool,
+    /// What `@@socket` answers.
+    socket: Option<String>,
     /// Accept the connections from this one on, but never greet them.
     mute_from: Option<u32>,
     /// For the next `USE`s of a known database, in order; then they work.
@@ -1736,7 +1738,10 @@ impl FakeBackend {
                 _ if sql.starts_with("SELECT @@") => {
                     let row: Vec<_> = sql
                         .split(',')
-                        .map(|v| (!v.contains("socket")).then(|| "1048576".to_string()))
+                        .map(|v| match v.contains("socket") {
+                            true => self.socket.clone(),
+                            false => Some("1048576".to_string()),
+                        })
                         .collect();
                     fake_rows(&row, 0)
                 }
@@ -1978,6 +1983,25 @@ async fn database_probe_is_forwarded_unless_the_answer_is_known() {
             assert_eq!(on.as_deref(), Some(want));
         }
     }
+}
+
+/// The server's `@@socket` is a path on its machine. On ours, whoever made it
+/// could ask for the password.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_servers_socket_path_is_never_connected_to() {
+    let dir = std::env::temp_dir().join(format!("mw-sock-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    let trap = tokio::net::UnixListener::bind(&dir).unwrap();
+    let fake = FakeBackend {
+        socket: Some(dir.to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let (_fake, addr, pool) = fake.spawn("", 1).await;
+    raw_session(addr, &pool, Some("a"), &[]).await;
+    let caught = tokio::time::timeout(std::time::Duration::from_millis(300), trap.accept()).await;
+    std::fs::remove_file(&dir).unwrap();
+    assert!(caught.is_err(), "connected to the path the server reported");
 }
 
 /// The local answer to `SELECT DATABASE()` looks like the server's.

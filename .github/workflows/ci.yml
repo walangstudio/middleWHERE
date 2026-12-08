@@ -140,3 +140,15 @@ jobs:
           # --daemonize and a non-empty password: otherwise no login keyring is
           # created and the daemon asks a GUI prompter (verified in a container).
           dbus-run-session -- sh -c 'eval "$(printf ci | gnome-keyring-daemon --daemonize --unlock --components=secrets)" && cargo test --workspace --locked --target ${{ matrix.target }}'
+      # They skip without root. Run from /tmp: another account has to start it.
+      - name: Test (what needs root)
+        if: runner.os == 'Linux'
+        run: |
+          as_root() {
+            bin=$(cargo test -p "$1" --lib --no-run --locked --target ${{ matrix.target }} --message-format=json | jq -r 'select(.executable != null) | .executable')
+            install -m 0755 "$bin" "/tmp/$1-tests"
+            sudo "/tmp/$1-tests" "$2" --nocapture 2>&1 | tee "/tmp/$1.log"
+            grep -q "1 passed" "/tmp/$1.log" && ! grep -q skipping "/tmp/$1.log"
+          }
+          as_root mw-net someone_elses_connection_is_refused
+          as_root mwsqlctl root_owned_path_passes
