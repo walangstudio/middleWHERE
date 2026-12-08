@@ -29,6 +29,10 @@ versions are fixes only.
   keep the old policy until they disconnected. Running statements are cancelled
   and open transactions rolled back. If the new policy cannot be brought up, the
   env is stopped instead of serving the old one.
+- **The local tunnel port of an env behind a bastion refuses other accounts.**
+  It leads to the database without token or firewall, and any account on the
+  machine could connect. macOS is not covered. A per-user install on Linux
+  cannot tell its own daemon from other programs of that account.
 - `READ WRITE` in `BEGIN`, `START TRANSACTION` and `SET TRANSACTION` is refused
   on a read-only env, and so are MariaDB's `NEXTVAL` and `SETVAL`.
 

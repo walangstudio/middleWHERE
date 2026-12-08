@@ -116,8 +116,9 @@ All of these must hold:
 4. **The database account can only read.** Read-only mode is a second lock,
    not the only one. See the grants below.
 5. **The database asks for a password, also from the bastion.** An env behind
-   a bastion opens a local tunnel port that any account on the machine can
-   connect to. With Postgres `trust` authentication that is full access.
+   a bastion opens a local tunnel port. On Linux only the service's own account
+   gets through it, on Windows only the service itself. On macOS any account
+   does, and with Postgres `trust` authentication that is full access.
 6. **No other copy of the login on the machine** that the agent can read:
    `.env` files, `~/.my.cnf`, `~/.pgpass`, shell history, the agent's config.
 

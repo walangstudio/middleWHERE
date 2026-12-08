@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use mw_core::config::{ClientAuth, Config, EngineKind, Env, Policy};
 use mw_net::engine::{engine_for, Backend, BackendOpts, Engine, EngineError};
@@ -528,8 +528,8 @@ async fn establish_backend(
             .with_context(|| format!("start local forward for env {name}"))?;
         info!(env = name, bastion = bastion_name,
               backend = %format!("{}:{}", opts.host, opts.port),
-              local = fwd.local_port,
               "tunnel forward ready");
+        debug!(env = name, local = fwd.local_port, "tunnel port");
         opts.host = "127.0.0.1".to_string();
         opts.port = fwd.local_port;
         forwards.push(fwd);
