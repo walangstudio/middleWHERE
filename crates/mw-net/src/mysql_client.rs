@@ -43,6 +43,9 @@ impl BackendOpts {
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
             .pass(Some(self.password.expose().to_string()))
+            // The default logs in again at the path the server reports as its
+            // socket, on this host: whoever listens there gets the password.
+            .prefer_socket(false)
             .stmt_cache_size(0);
         if let Some(db) = &self.database {
             b = b.db_name(Some(db.clone()));
@@ -378,6 +381,7 @@ mod tests {
                 reset_on_release: false,
             });
             assert_eq!(m.opts.database.as_deref(), want);
+            assert!(!m.opts.to_opts().prefer_socket(), "see to_opts");
         }
     }
 

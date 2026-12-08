@@ -5,6 +5,22 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [Unreleased]
+
+### Security
+
+- **MySQL on Linux and macOS: another account on the same machine could get the
+  database password.** After connecting, the MySQL driver asked the server for
+  its socket path and logged in again at that path on our machine. Whoever was
+  listening there could ask for the password in clear. `mwsql` could lose an
+  env's token the same way. Neither follows that path any more.
+  - 0.6.4 and earlier are affected, where another account can create the path
+    the server reports (`SELECT @@socket`), such as `/tmp/mysql.sock`.
+  - The systemd service has a private `/tmp`, so a socket there did not reach
+    it. A daemon started by hand, in a container or on macOS has no such cover.
+    Change the database password if that was you and you do not trust every
+    account on the machine.
+
 ## [0.6.4] - 2026-12-08
 
 Security release for every env, MySQL and PostgreSQL. Upgrade, and until then
