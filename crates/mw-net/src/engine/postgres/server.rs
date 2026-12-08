@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use mw_core::audit::{AuditEvent, Decision as AuditDecision};
 use mw_core::config::{ClientAuth, Policy};
+use mw_core::pg_text;
 use mw_core::policy::{self, Decision, TxnEffect, TxnState};
 use mw_core::token::verify_pg_cleartext;
 
@@ -524,123 +525,46 @@ fn parenthesize_negative(lit: String) -> String {
     }
 }
 
-/// Substitute `$1..$N` placeholders with rendered literals, skipping string
-/// literals, quoted identifiers and comments so we never rewrite a `$n`
-/// that is actually data.
+/// Substitute `$1..$N` placeholders with rendered literals. `sql` is
+/// [`pg_text::canonical`] text: no comments, no dollar quotes, and every quote
+/// inside a string or quoted identifier doubled, so a quote always toggles.
 fn inline_params(sql: &str, rendered: &[String]) -> String {
-    enum St {
-        Normal,
-        SQuote,
-        DQuote,
-        Line,
-        Block,
-        Dollar(Vec<u8>),
-    }
-    let mut st = St::Normal;
     let b = sql.as_bytes();
     // Byte buffer (not String): copying raw bytes keeps multibyte UTF-8 in
     // the query text intact; rendered params are valid UTF-8 already.
     let mut out: Vec<u8> = Vec::with_capacity(sql.len() + 16);
+    let mut quote = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        match &st {
-            St::Normal => {
-                if c == b'\'' {
-                    st = St::SQuote;
-                    out.push(c);
-                    i += 1;
-                } else if c == b'"' {
-                    st = St::DQuote;
-                    out.push(c);
-                    i += 1;
-                } else if c == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
-                    st = St::Line;
-                    out.extend_from_slice(b"--");
-                    i += 2;
-                } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-                    st = St::Block;
-                    out.extend_from_slice(b"/*");
-                    i += 2;
-                } else if c == b'$' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
-                    // $1.. positional parameter (PG dollar-quote tags may not
-                    // start with a digit, so this is unambiguous).
-                    let mut j = i + 1;
-                    while j < b.len() && b[j].is_ascii_digit() {
-                        j += 1;
+        // `foo$1` is an identifier.
+        let in_word =
+            i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'$' | 0x80..));
+        if quote.is_none() && c == b'$' && !in_word {
+            let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let j = i + 1 + digits;
+            match sql[i + 1..j].parse::<usize>() {
+                Ok(n) if n >= 1 && n <= rendered.len() => {
+                    // `u&$1` must not become a U&'..' string.
+                    if rendered[n - 1].starts_with('\'') && out.last().is_some_and(|c| *c != b' ') {
+                        out.push(b' ');
                     }
-                    let idx: usize = sql[i + 1..j].parse().unwrap_or(0);
-                    if idx >= 1 && idx <= rendered.len() {
-                        out.extend_from_slice(rendered[idx - 1].as_bytes());
-                    } else {
-                        out.extend_from_slice(&b[i..j]);
-                    }
-                    i = j;
-                } else if c == b'$'
-                    && i + 1 < b.len()
-                    && (b[i + 1] == b'$' || b[i + 1] == b'_' || b[i + 1].is_ascii_alphabetic())
-                {
-                    // Dollar-quote open: $tag$ (tag may be empty as $$).
-                    let mut j = i + 1;
-                    while j < b.len() && (b[j] == b'_' || b[j].is_ascii_alphanumeric()) {
-                        j += 1;
-                    }
-                    if j < b.len() && b[j] == b'$' {
-                        let delim = b[i..=j].to_vec();
-                        out.extend_from_slice(&delim);
-                        st = St::Dollar(delim);
-                        i = j + 1;
-                    } else {
-                        out.push(c);
-                        i += 1;
-                    }
-                } else {
-                    out.push(c);
-                    i += 1;
+                    out.extend_from_slice(rendered[n - 1].as_bytes());
                 }
+                _ => out.extend_from_slice(&b[i..j]),
             }
-            St::SQuote => {
-                out.push(c);
-                if c == b'\'' {
-                    st = St::Normal;
-                }
-                i += 1;
-            }
-            St::DQuote => {
-                out.push(c);
-                if c == b'"' {
-                    st = St::Normal;
-                }
-                i += 1;
-            }
-            St::Line => {
-                out.push(c);
-                if c == b'\n' {
-                    st = St::Normal;
-                }
-                i += 1;
-            }
-            St::Block => {
-                out.push(c);
-                if c == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
-                    out.push(b'/');
-                    st = St::Normal;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            St::Dollar(delim) => {
-                if b[i..].starts_with(delim.as_slice()) {
-                    out.extend_from_slice(delim);
-                    i += delim.len();
-                    st = St::Normal;
-                } else {
-                    out.push(c);
-                    i += 1;
-                }
+            i = j;
+            continue;
+        }
+        if matches!(c, b'\'' | b'"') {
+            match quote {
+                None => quote = Some(c),
+                Some(q) if q == c => quote = None,
+                Some(_) => {}
             }
         }
+        out.push(c);
+        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -865,6 +789,16 @@ async fn cancel_backend(manager: &PgManager, token: tokio_postgres::CancelToken)
     }
 }
 
+/// The text to send the backend for `sql`, and its transaction effects; or why
+/// it is denied. The only text that may be sent: see [`pg_text`].
+fn checked_sql(sql: &str, pol: &Policy) -> Result<(String, Vec<TxnEffect>), &'static str> {
+    let forward = pg_text::canonical(sql)?;
+    match policy::check(&forward, pol, &policy::PG_PROFILE) {
+        (Decision::Deny(reason), ..) => Err(reason),
+        (Decision::Allow, effects, _) => Ok((forward, effects)),
+    }
+}
+
 /// Firewall + execute, writing the protocol result frames (no ReadyForQuery,
 /// no ParseComplete/BindComplete: the caller owns those). `execute` is set
 /// for an extended-protocol Execute, with each column's type and format: it
@@ -882,26 +816,28 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     execute: Option<&[(i32, i16)]>,
 ) -> Result<bool, EngineError> {
     let started = std::time::Instant::now();
-    let (decision, effects, _) = policy::check(sql, pol, &policy::PG_PROFILE);
-    if let Decision::Deny(reason) = decision {
-        info!(env = env_name, reason, "pg policy DENY");
-        AuditEvent::new(
-            env_name,
-            client_user,
-            sql,
-            AuditDecision::Deny,
-            Some(reason.to_string()),
-            None,
-            started.elapsed(),
-        )
-        .emit();
-        proto::write_raw(
-            stream,
-            &proto::error_response(SQLSTATE_INSUFFICIENT_PRIVILEGE, reason),
-        )
-        .await?;
-        return Ok(false);
-    }
+    let (forward, effects) = match checked_sql(sql, pol) {
+        Ok(c) => c,
+        Err(reason) => {
+            info!(env = env_name, reason, "pg policy DENY");
+            AuditEvent::new(
+                env_name,
+                client_user,
+                sql,
+                AuditDecision::Deny,
+                Some(reason.to_string()),
+                None,
+                started.elapsed(),
+            )
+            .emit();
+            proto::write_raw(
+                stream,
+                &proto::error_response(SQLSTATE_INSUFFICIENT_PRIVILEGE, reason),
+            )
+            .await?;
+            return Ok(false);
+        }
+    };
     let manager = backend.conn.manager();
     let client = match backend.conn.get().await {
         Ok(c) => c,
@@ -928,7 +864,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     let expired = std::sync::atomic::AtomicBool::new(false);
     let cancel = client.cancel_token();
     let ran = with_deadline(
-        run_query(client, sql),
+        run_query(client, &forward),
         backend.query_timeout,
         &expired,
         || cancel_backend(manager, cancel),
@@ -1256,14 +1192,14 @@ async fn session_loop(
         let started = std::time::Instant::now();
         let sql = format!("SET {name} = {}", quote_lit(value));
         let named = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        let decision = if named {
-            policy::check(&sql, pol, &policy::PG_PROFILE).0
+        let checked = if named {
+            checked_sql(&sql, pol)
         } else {
-            Decision::Deny("startup parameter name not allowed")
+            Err("startup parameter name not allowed")
         };
-        let (audit, reason) = match decision {
-            Decision::Deny(r) => (AuditDecision::Deny, Some(r.to_string())),
-            _ => match client.batch_execute(&sql).await {
+        let (audit, reason) = match checked {
+            Err(r) => (AuditDecision::Deny, Some(r.to_string())),
+            Ok((forward, _)) => match client.batch_execute(&forward).await {
                 Ok(()) => (AuditDecision::Allow, None),
                 Err(e) => (AuditDecision::Error, Some(backend_error(&e).1)),
             },
@@ -1343,32 +1279,34 @@ async fn session_loop(
                     skip_until_sync = true;
                     continue;
                 };
-                if let Decision::Deny(reason) = policy::evaluate(&m.query, pol, &policy::PG_PROFILE)
-                {
-                    info!(env = env_name, reason, "pg policy DENY (parse)");
-                    AuditEvent::new(
-                        env_name,
-                        client_user,
-                        &m.query,
-                        AuditDecision::Deny,
-                        Some(reason.to_string()),
-                        None,
-                        std::time::Duration::ZERO,
-                    )
-                    .emit();
-                    proto::write_raw(
-                        stream,
-                        &proto::error_response(SQLSTATE_INSUFFICIENT_PRIVILEGE, reason),
-                    )
-                    .await?;
-                    skip_until_sync = true;
-                    continue;
-                }
+                let forward = match checked_sql(&m.query, pol) {
+                    Ok((forward, _)) => forward,
+                    Err(reason) => {
+                        info!(env = env_name, reason, "pg policy DENY (parse)");
+                        AuditEvent::new(
+                            env_name,
+                            client_user,
+                            &m.query,
+                            AuditDecision::Deny,
+                            Some(reason.to_string()),
+                            None,
+                            std::time::Duration::ZERO,
+                        )
+                        .emit();
+                        proto::write_raw(
+                            stream,
+                            &proto::error_response(SQLSTATE_INSUFFICIENT_PRIVILEGE, reason),
+                        )
+                        .await?;
+                        skip_until_sync = true;
+                        continue;
+                    }
+                };
                 // Parse+Describe on the backend for accurate param/result
                 // metadata (pgjdbc relies on this for prepared reuse).
                 match backend_describe(
                     &mut backend.conn,
-                    &m.query,
+                    &forward,
                     &m.param_oids,
                     backend.query_timeout,
                 )
@@ -1378,7 +1316,7 @@ async fn session_loop(
                         prepared.insert(
                             m.stmt.clone(),
                             Prepared {
-                                sql: m.query,
+                                sql: forward,
                                 param_oids,
                                 col_meta,
                             },
@@ -1872,22 +1810,20 @@ mod tests {
         assert_eq!(inline_params("SELECT $1, $2", &r), "SELECT 1, 'x'");
         assert_eq!(inline_params("SELECT '$1'", &r), "SELECT '$1'");
         assert_eq!(inline_params("\"$1\" $1", &r), "\"$1\" 1");
-        assert_eq!(inline_params("-- $1\n$1", &r), "-- $1\n1");
-        assert_eq!(inline_params("/* $1 */ $1", &r), "/* $1 */ 1");
+        assert_eq!(inline_params("foo$1 $1", &r), "foo$1 1");
+        assert_eq!(inline_params("u&$2", &r), "u& 'x'");
+        assert_eq!(
+            inline_params("E'it''s \\\\ $1' , $1", &r),
+            "E'it''s \\\\ $1' , 1"
+        );
         // out-of-range / $0 left as-is
         assert_eq!(inline_params("$0 $9", &r), "$0 $9");
     }
 
     #[test]
-    fn inline_multidigit_and_dollar_quote() {
+    fn inline_multidigit() {
         let r: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
         assert_eq!(inline_params("v=$12", &r), "v=12");
-        // $$...$$ body must not be substituted; $1 after it must be
-        assert_eq!(inline_params("$$ $1 $$ $1", &r), "$$ $1 $$ 1");
-        assert_eq!(
-            inline_params("$tag$ a $1 $tag$ $2", &r),
-            "$tag$ a $1 $tag$ 2"
-        );
     }
 
     #[test]

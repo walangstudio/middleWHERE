@@ -5,6 +5,71 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.4] - 2026-12-08
+
+Security release for every env, MySQL and PostgreSQL. Upgrade, and until then
+use a `SELECT`-only database account.
+
+### Security
+
+- **A client could run writes on a read-only env.** The firewall judges a
+  statement as its SQL parser reads it, and the database reads some strings,
+  comments, variables and operators differently. A `DELETE` could hide in the
+  difference. 0.6.3 and earlier are affected. How much a client could do was
+  limited only by what the env's database account may do; one with nothing but
+  `SELECT` could not change your tables.
+- **MySQL and MariaDB:** the parser took the character after `@` into the
+  variable's name, even a quote, so `SELECT @'x'; DELETE ... -- '` passed as one
+  `SELECT`. `INTO@a` and `1.5INTO @a` hid an `INTO` in the same way. A word is
+  now refused unless MySQL reads it as exactly one name or variable.
+- **PostgreSQL:** the client's text is no longer forwarded. Each statement is
+  rebuilt from what the parser understood, with comments dropped and every
+  string written in one unambiguous form. The rebuilt text is what is checked
+  and what is sent.
+- **PostgreSQL: denied functions could be called as if they were columns**
+  (`SELECT f.pg_read_file FROM unnest(...) f`, `(x).nextval`). A denied
+  function's name after a dot is now refused, also if it is a real column.
+
+### Changed
+
+- MySQL envs: quoted variable names (``@`x` ``, `@'x'`) and numbers such as
+  `1e5L` are refused, and so is a missing space in `INTO@a`, `WHERE@a` or
+  `1.5FROM`. Write a column that starts with a digit as `t.1a` or
+  `` `t`.`1a` ``, not `` `t`.1a ``. `@x` and `@@version` work as before.
+- PostgreSQL envs only:
+  - Comments do not reach the server, so `pg_hint_plan` hints and sqlcommenter
+    tags have no effect. Logs and `pg_stat_activity` show the rebuilt text.
+  - Refused, because they cannot be rebuilt reliably:
+    - strings: `N'...'`, `UESCAPE`, two strings in a row (PostgreSQL joins them
+      over a line break), and in `E'...'` the escapes `\v`, bytes above `\x7F`
+      and surrogate pairs (`\uD83D\uDE00`);
+    - dollar quotes: a tag that starts with a digit, and a tagged body that
+      ends in `$` or holds its own delimiter;
+    - `U&"..."` identifiers, `0x1F` and `1L` numbers, `B'...'` and `X'...'` with
+      other characters than their digits;
+    - nested comments, a carriage return inside a `--` comment, and whitespace
+      other than the ASCII kind;
+    - a word or value straight after the jsonb `?` operator: write `? 'k'`.
+
+### Fixed
+
+- PostgreSQL parameters: `$1` inside an `E'...'` string after an escaped quote,
+  or at the end of an identifier (`foo$1`), is no longer replaced.
+- Windows: `mwsqlctl init` and the generated install script work when the path
+  to `mwsqld.exe` contains a space, as in `C:\Program Files`. They stop when the
+  service cannot be created, where they said "Installed".
+
+### Documentation
+
+- New README section, [Safe setup for AI agents](README.md#safe-setup-for-ai-agents):
+  what must hold for middleWHERE to protect the login and the data, how to set
+  it up, and how to check it.
+- **Check your install.** Earlier versions said to extract the binaries
+  anywhere. Whoever can replace `mwsqld` can get your database logins, so it
+  must be in a folder only root or Administrators can write to. The section says
+  how to move an existing install.
+- The README no longer says that a client cannot learn where the data lives.
+
 ## [0.6.3] - 2026-12-08
 
 `mysql -D <db>` sessions back to back over a bastion no longer wait for a

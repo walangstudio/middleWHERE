@@ -3,12 +3,11 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-430%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-434%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
-never see the database host, the username, the password, or how the connection
-is made.
+are never given the database password or how the connection is made.
 
 ## Why
 
@@ -18,16 +17,16 @@ arguments or summarizes its context can leak them.
 
 middleWHERE fixes this in two ways:
 
-- **The caller learns nothing about the backend.** It gets an environment name
-  like `staging1` and a token. The real host, user, and password stay inside
-  the daemon and are never sent to the client.
-- **Read-only is enforced here, not at the database.** Every statement is
-  parsed. Writes, DDL, multi-statement payloads, and dangerous functions are
-  rejected before they reach the backend, no matter what the backend account
-  is allowed to do.
+- **The caller does not hold the login.** It gets an environment name like
+  `staging1` and a token. The password stays inside the daemon and is never
+  sent to the client.
+- **Read-only is enforced here as well as at the database.** Every statement
+  is parsed. Writes, DDL, multi-statement payloads, and dangerous functions
+  are rejected before they reach the backend. A stored function that writes is
+  not recognised, so give the env a database account that can only read.
 
-A confused script or a prompt-injected agent cannot change your data or learn
-where it lives.
+How much this protects you from an AI agent depends on how it is installed.
+Follow [Safe setup for AI agents](#safe-setup-for-ai-agents).
 
 ## What works with it
 
@@ -59,28 +58,39 @@ No extra runtime, no DLLs.
 
 Download the archive for your platform from the
 [Releases](https://github.com/walangstudio/middleWHERE/releases) page, check
-the SHA-256, and extract the three binaries anywhere you like.
+the SHA-256, and extract the three binaries to a folder only root or
+Administrators can write to. The service runs `mwsqld` from there, so whoever
+can replace that file gets your database logins.
 
 Linux / macOS:
 
 ```sh
-ver=v0.6.3; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.4; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
-tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any dir on your PATH
+sudo mkdir -p /usr/local/bin
+sudo tar --no-same-owner -xzf "middlewhere-${ver}-${target}.tar.gz" -C /usr/local/bin
+sudo chmod 0755 /usr/local/bin/mwsqld /usr/local/bin/mwsqlctl /usr/local/bin/mwsql
+ls -ld /usr/local /usr/local/bin                 # owned by root, not writable by group or others
 ```
 
-Windows (PowerShell):
+Debian makes `/usr/local` writable by the `staff` group. Keep that group empty,
+or `sudo chmod g-w /usr/local /usr/local/bin`.
+
+On an Intel Mac with Homebrew, `/usr/local/bin` may belong to you. Use a folder
+you create with `sudo mkdir -p /opt/middlewhere` instead.
+
+Windows (PowerShell, run as administrator):
 
 ```powershell
-$ver = 'v0.6.3'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.4'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
 $expected = (Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($asset))).Line.Split(' ')[0]
 if ((Get-FileHash $asset -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch for $asset" }
-Expand-Archive $asset -DestinationPath C:\middlewhere -Force
+Expand-Archive $asset -DestinationPath "$env:ProgramFiles\middleWHERE" -Force
 ```
 
 The archive holds only the binaries. Nothing is registered or started yet.
@@ -88,19 +98,140 @@ The archive holds only the binaries. Nothing is registered or started yet.
 Or build from source (see [Build and test](#build-and-test)). Windows release
 binaries are unsigned, so SmartScreen may warn at first.
 
+## Safe setup for AI agents
+
+middleWHERE keeps the database login away from an agent, and the agent away
+from writes, only if the agent cannot administer middleWHERE or the machine.
+All of these must hold:
+
+1. **The agent has its own OS account**, not yours. That account has no `sudo`
+   (on Windows: is not in Administrators) and is not in `docker`, `lxd`,
+   `incus` or `middlewhere-admins`. An agent running as you can plant a fake
+   `sudo` in your shell and take your password; nothing here can stop that.
+2. **middleWHERE runs as the service** (`mwsqlctl init`), never `--user`. With
+   `--user` the key and config belong to the account that runs it.
+3. **Only root can replace the binaries.** The service starts `mwsqld` from
+   where you put it. Whoever can replace that file, or a folder above it, gets
+   the login. [Install](#install) uses paths that are safe by default.
+4. **The database account can only read.** Read-only mode is a second lock,
+   not the only one. See the grants below.
+5. **The database asks for a password, also from the bastion.** An env behind
+   a bastion opens a local tunnel port that any account on the machine can
+   connect to. With Postgres `trust` authentication that is full access.
+6. **No other copy of the login on the machine** that the agent can read:
+   `.env` files, `~/.my.cnf`, `~/.pgpass`, shell history, the agent's config.
+
+Members of `middlewhere-admins` can turn read-only off, or point an env at
+another server and receive the login there. Treat membership like root.
+
+### Linux, step by step
+
+As yourself, with `sudo`, after [installing](#install) to `/usr/local/bin`:
+
+```sh
+/usr/local/bin/mwsqlctl init              # adds YOU to middlewhere-admins; log in again after
+sudo useradd --create-home agent          # the account the agent will run as
+sudo /usr/local/bin/mwsqlctl grant <env>  # prints the token to give the agent
+```
+
+Run the agent as `agent`, and give it only the host, port, env name and token.
+
+Check it:
+
+```sh
+id agent                                  # no sudo, wheel, docker, lxd, incus, middlewhere-admins
+sudo -l -U agent                          # must say it may not run sudo
+systemctl cat mwsqld | grep ExecStart     # the binary the service runs
+namei -l /usr/local/bin/mwsqld            # every line owned by root, none writable by group or others
+sudo -u agent /usr/local/bin/mwsqlctl status   # must be refused
+```
+
+On Windows, create a standard (non-administrator) user for the agent and keep
+the binaries in `C:\Program Files\middleWHERE`. On macOS, use a standard user.
+
+### The database account
+
+MySQL:
+
+```sql
+CREATE USER 'mw_ro'@'%' IDENTIFIED BY '<password>';
+GRANT SELECT ON app.orders TO 'mw_ro'@'%';      -- one line per table or view
+GRANT SELECT ON app.customers TO 'mw_ro'@'%';
+```
+
+Grant nothing else: no `EXECUTE`, no `FILE`. `SELECT ON app.*` is shorter but
+covers every view, and a view runs with its definer's rights by default: one
+that calls a function that writes lets a `SELECT` write. List the views, and
+check the functions they call before granting them:
+
+```sql
+SELECT table_name, definer, security_type, view_definition
+FROM information_schema.views WHERE table_schema = 'app';
+```
+
+PostgreSQL, run by the role that creates the tables:
+
+```sql
+CREATE ROLE mw_ro LOGIN PASSWORD '<password>' NOSUPERUSER;
+GRANT USAGE ON SCHEMA public TO mw_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO mw_ro;      -- views too
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO mw_ro;
+```
+
+PostgreSQL gives every role some rights by default. Take back what you do not
+want, as the owner:
+
+- Temporary tables: `REVOKE TEMPORARY ON DATABASE app FROM PUBLIC;`
+- Tables in `public`, before version 15 and in databases upgraded from one:
+  `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`
+- Calling functions: `REVOKE EXECUTE` from `PUBLIC` on every `SECURITY DEFINER`
+  function that writes.
+
+### Already installed?
+
+Run the checks above. If the binaries were writable by an account an agent has
+used, download the release again, verify the checksum, and reinstall to the
+safe path; `chown` alone keeps a file that may already have been replaced.
+Then point the service at it; the config is kept:
+
+```sh
+/usr/local/bin/mwsqlctl init && sudo systemctl restart mwsqld      # Linux
+```
+
+```powershell
+# Windows, as administrator
+Stop-Service mwsqld                       # waits until it has stopped
+sc.exe delete mwsqld
+& "$env:ProgramFiles\middleWHERE\mwsqlctl.exe" init
+```
+
+Delete the old copy. Change the database password if an agent could have read
+it.
+
+### What it does not hide
+
+The agent can read everything the database account can read. It can also learn
+where the data lives: `SELECT @@hostname` and `SELECT CURRENT_USER()` are
+ordinary reads. What it does not get is the password.
+
+While the service is stopped, any account can listen on an env's port and
+collect the token of a client that connects. Do not let people with more access
+than the agent share its machine and env; `mwsqlctl grant` replaces a token.
+
 ## Getting started
 
 ### The guided way
 
 ```sh
-./mwsqlctl init
+/usr/local/bin/mwsqlctl init
 ```
 
 `init` installs middleWHERE as a service. It self-elevates (asking first),
 creates the `mwsqld` system account, seeds the sealed config, writes a
 hardened service unit, starts it, and adds you to the `middlewhere-admins`
 group so you can configure it later without `sudo` (log in again for the
-membership to take effect).
+membership to take effect). Members control every env, so never run an AI
+agent as that account: see [Safe setup for AI agents](#safe-setup-for-ai-agents).
 
 `init` then asks **Configure connections now?** Answer yes and it walks you
 through bastions, credentials, and environments right there, still elevated,
@@ -130,7 +261,8 @@ mwsqlctl env test <env>      # or --all
 
 ### Per-user, no service
 
-Handy for local development. No elevation, OS keychain instead of a key file:
+Handy for local development. No elevation, OS keychain instead of a key file.
+Not a boundary against an agent running as the same user:
 
 ```sh
 mwsqlctl --user init       # seed a per-user config
@@ -163,7 +295,7 @@ service default; a daemon account has no login session to reach an OS
 keychain).
 
 ```sh
-./mwsqlctl init           # self-elevates; installs + starts the mwsqld service
+/usr/local/bin/mwsqlctl init   # self-elevates; installs + starts the mwsqld service
 ```
 
 Once the service is up, run the configure commands below flagless: no `sudo`,
@@ -713,8 +845,12 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
 - PostgreSQL prepared statements and parameters work. Parameters are inlined
   and run through the simple-query path, so there are no server-side cursors
   (`maxRows` is ignored, the whole result comes back) and no `COPY`.
+- PostgreSQL gets each statement rebuilt from what the firewall parsed, not the
+  client's text. Comments are dropped, so hints in them have no effect, and a
+  few rare spellings (`N'...'`, `U&"..."`) are refused.
 - MySQL handles normal queries. No server-side prepared statements; client-side
-  prepared statements (the Connector/J default) work.
+  prepared statements (the Connector/J default) work. Quoted variable names
+  (`@'x'`) are refused; `@x` works.
 - The local port has no TLS because it is loopback-only. Turn SSL off client
   side.
 - There is no TLS to the backend yet. Put a bastion in front of a remote
@@ -727,8 +863,8 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   the backend connection is kept for the next session, reset first if it may
   hold state (what MySQL can still carry over: see `--reset-on-release`
   above); otherwise it is closed. `max_pool` (default 16) caps concurrent client sessions per environment.
-- Read-only is the default and is enforced for every client, whatever the
-  backend account can do.
+- Read-only is the default and is enforced for every client. Back it with a
+  database account that can only read.
 - Config changes from `mwsqlctl` or the standalone wizard apply live over the
   admin channel, no restart. The wizard inside `init` applies its changes with
   one service restart at the end. `--user`/`--offline` edit the sealed config

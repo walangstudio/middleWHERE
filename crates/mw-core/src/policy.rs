@@ -6,6 +6,9 @@
 //! explicitly allow is denied. That keeps us safe when sqlparser adds new
 //! mutating statement kinds in future versions.
 //!
+//! What is checked must be what the backend reads: for Postgres that takes
+//! [`crate::pg_text::canonical`] first.
+//!
 //! Defense-in-depth: backend grants should still be `SELECT, SHOW VIEW,
 //! PROCESS` so a bypass here doesn't reach mutable state.
 
@@ -36,6 +39,8 @@ pub struct PolicyProfile {
     hidden_code: fn(&[Token]) -> bool,
     /// Client charsets the session may switch to. See [`MYSQL_CHARSETS`].
     safe_charsets: &'static [&'static str],
+    /// `x.f` and `(x).f` call the function `f` when `x` has no such column.
+    attribute_calls: bool,
     /// Postgres aborts the open transaction on any error; MySQL does not.
     error_aborts_txn: bool,
     /// MySQL DDL implicitly commits the open transaction; Postgres DDL is
@@ -58,8 +63,15 @@ pub struct PolicyProfile {
 /// Also denied: the `/*+ SET_VAR(...) */` optimizer hint, which sets session
 /// variables for one statement and so would bypass the SET allowlist.
 ///
+/// And its words end elsewhere, so each must be one to MySQL too (see
+/// [`is_mysql_word`]):
+/// - `@'x'`, `@;`: sqlparser takes whatever follows `@` into the word, so the
+///   closing quote opened a string that hid the rest;
+/// - `INTO@a`: a keyword and a variable to MySQL;
+/// - `1.5INTO`: a number and a keyword to MySQL;
+/// - `1e5L`: the L is sqlparser's number suffix, to MySQL it starts a word.
 fn mysql_hidden_code(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| match t {
+    tokens.iter().enumerate().any(|(i, t)| match t {
         Token::Whitespace(Whitespace::MultiLineComment(c)) => {
             c.starts_with('!')
                 || c.starts_with("M!")
@@ -74,11 +86,36 @@ fn mysql_hidden_code(tokens: &[Token]) -> bool {
                     // ASCII only: MySQL ignores Unicode spaces here.
                     .is_some_and(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
         }
+        Token::Word(w) if w.quote_style.is_none() => {
+            let before = i.checked_sub(1).map(|i| &tokens[i]);
+            !is_mysql_word(&w.value, before)
+        }
+        Token::Number(_, long) => *long,
         _ => false,
     })
 }
 
-/// Postgres comment syntax (nested `/* */`, `--` anywhere) matches sqlparser's.
+/// Whether MySQL reads the unquoted `word` as one token as well: a name, `@var`
+/// or `@@var`. sqlparser puts the dot of `t.1a` into the word; that is a name
+/// only directly after another one, elsewhere `.1` is a number.
+fn is_mysql_word(word: &str, before: Option<&Token>) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    if let Some(var) = word.strip_prefix('@') {
+        let var = var.strip_prefix('@').unwrap_or(var);
+        return !var.is_empty() && var.chars().all(name);
+    }
+    let word = match (word.strip_prefix('.'), before) {
+        (Some(rest), Some(Token::Word(w)))
+            if w.quote_style.is_none() && !w.value.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => word,
+    };
+    word.chars().all(|c| name(c) || !c.is_ascii())
+}
+
+/// Postgres gets [`crate::pg_text::canonical`] text, which holds no comments.
 fn no_hidden_code(_: &[Token]) -> bool {
     false
 }
@@ -273,6 +310,7 @@ pub static MYSQL_PROFILE: PolicyProfile = PolicyProfile {
     safe_set_vars: MYSQL_SAFE_SET_VARS,
     hidden_code: mysql_hidden_code,
     safe_charsets: MYSQL_CHARSETS,
+    attribute_calls: false,
     error_aborts_txn: false,
     ddl_commits: true,
     serializable_locks: true,
@@ -286,6 +324,7 @@ pub static PG_PROFILE: PolicyProfile = PolicyProfile {
     safe_set_vars: PG_SAFE_SET_VARS,
     hidden_code: no_hidden_code,
     safe_charsets: PG_CHARSETS,
+    attribute_calls: true,
     error_aborts_txn: true,
     ddl_commits: false,
     serializable_locks: false,
@@ -534,12 +573,18 @@ pub fn check(
     };
     if (profile.hidden_code)(&tokens) {
         return (
-            Decision::Deny("executable or nested comment not allowed"),
+            Decision::Deny("ambiguous comment, @ variable or number not allowed"),
             Vec::new(),
             Leaves::MaybeState,
         );
     }
     let spaced = spaced_call(&tokens);
+    let (allow_dml, ..) = allowed(policy);
+    if profile.attribute_calls {
+        if let Some(reason) = attribute_call(&tokens, allow_dml, profile) {
+            return (Decision::Deny(reason), Vec::new(), Leaves::MaybeState);
+        }
+    }
     let Ok(stmts) = Parser::new(profile.dialect)
         .with_tokens(tokens)
         .parse_statements()
@@ -576,11 +621,9 @@ pub fn check(
     (decision, effects, leaves)
 }
 
-fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Decision {
-    if stmts.is_empty() {
-        return Decision::Deny("empty statement");
-    }
-    let (allow_dml, allow_ddl, allow_admin) = match policy {
+/// (dml, ddl, admin)
+fn allowed(policy: &Policy) -> (bool, bool, bool) {
+    match policy {
         Policy::ReadOnly => (false, false, false),
         Policy::ReadWrite => (true, false, false),
         Policy::Custom {
@@ -588,7 +631,49 @@ fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Deci
             allow_ddl,
             allow_admin,
         } => (*allow_dml, *allow_ddl, *allow_admin),
-    };
+    }
+}
+
+/// A denied function's name after a dot: `(x).nextval`, `x.nextval`. Looked
+/// for in the tokens because the AST has several shapes for it, and none says
+/// whether it is a column. A column of that name is refused too.
+fn attribute_call(
+    tokens: &[Token],
+    allow_dml: bool,
+    profile: &PolicyProfile,
+) -> Option<&'static str> {
+    let mut after_dot = false;
+    for t in tokens {
+        match t {
+            Token::Whitespace(_) => continue,
+            Token::Word(w) if after_dot => {
+                let denied = denied_function(&w.value.to_ascii_lowercase(), allow_dml, profile);
+                if denied.is_some() {
+                    return denied;
+                }
+            }
+            _ => {}
+        }
+        after_dot = matches!(t, Token::Period);
+    }
+    None
+}
+
+fn denied_function(name: &str, allow_dml: bool, profile: &PolicyProfile) -> Option<&'static str> {
+    if profile.dangerous_funcs.contains(&name) {
+        Some("dangerous builtin not allowed")
+    } else if !allow_dml && profile.write_funcs.contains(&name) {
+        Some("writing builtin not allowed by policy")
+    } else {
+        None
+    }
+}
+
+fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Decision {
+    if stmts.is_empty() {
+        return Decision::Deny("empty statement");
+    }
+    let (allow_dml, allow_ddl, allow_admin) = allowed(policy);
     if stmts.len() > 1 && !(profile.batches && allow_dml && allow_ddl) {
         return Decision::Deny("multiple statements per request not allowed");
     }
@@ -669,14 +754,10 @@ impl Visitor for PolicyVisitor<'_> {
 
 impl PolicyVisitor<'_> {
     fn check_function(&self, name: &ObjectName) -> ControlFlow<&'static str> {
-        let name = var_key(name);
-        if self.profile.dangerous_funcs.contains(&name.as_str()) {
-            return ControlFlow::Break("dangerous builtin not allowed");
+        match denied_function(&var_key(name), self.allow_dml, self.profile) {
+            Some(reason) => ControlFlow::Break(reason),
+            None => ControlFlow::Continue(()),
         }
-        if !self.allow_dml && self.profile.write_funcs.contains(&name.as_str()) {
-            return ControlFlow::Break("writing builtin not allowed by policy");
-        }
-        ControlFlow::Continue(())
     }
 }
 
@@ -1160,6 +1241,43 @@ mod tests {
     fn allow(sql: &str) {
         let d = evaluate(sql, &Policy::ReadOnly);
         assert_eq!(d, Decision::Allow, "expected Allow for {sql:?}, got {d:?}");
+    }
+
+    #[test]
+    fn mysql_token_ends_agree() {
+        let eval = |sql| super::evaluate(sql, &Policy::ReadOnly, &MYSQL_PROFILE);
+        for sql in [
+            "SELECT @'x'; DELETE FROM t -- '",
+            "SELECT @\"x\"; DELETE FROM t -- \"",
+            "SELECT @`x`; DELETE FROM t -- `",
+            "SELECT @@`version`; DELETE FROM t -- `",
+            "SELECT @; DELETE FROM t",
+            "SELECT @/*'*/a; DELETE FROM t -- '",
+            "SELECT @#'
+ a; DELETE FROM t -- '",
+            "SELECT @
+'x'",
+            "SELECT 1e5L",
+            "SELECT 1.5INTO @a",
+            "SELECT 1.INTO @a",
+            "SELECT .5INTO @a",
+            "SELECT t .5INTO @a",
+            "SELECT `t`.5INTO @a",
+            "SELECT 1.5FROM t",
+            "SELECT 1 INTO@a",
+            "SELECT @a@b",
+            "SELECT @@@a",
+            "SELECT @é",
+            "SELECT 0b01.5x",
+        ] {
+            assert!(!eval(sql).is_allow(), "{sql}");
+        }
+        for sql in [
+            "SELECT @a, @a.b, @_x$1, @@version, @@session.sql_mode, @@global.port",
+            "SELECT 'a@b.c', é, `a'b`, t.1a, 1e5, 1.5, .5 FROM t",
+        ] {
+            assert_eq!(eval(sql), Decision::Allow, "{sql}");
+        }
     }
 
     #[test]
@@ -1724,6 +1842,30 @@ mod tests {
             }
         )
         .is_allow());
+    }
+
+    #[test]
+    fn pg_denied_function_called_as_an_attribute() {
+        for sql in [
+            "SELECT ('s'::regclass).nextval",
+            "SELECT s.nextval FROM regclass('s') s",
+            "SELECT (ARRAY['s'::regclass])[1].nextval",
+            "SELECT s . \"nextval\" FROM regclass('s') s",
+            "SELECT 1 FROM regclass('s') s WHERE s.NEXTVAL > 0",
+        ] {
+            assert!(
+                !super::evaluate(sql, &Policy::ReadOnly, &PG_PROFILE).is_allow(),
+                "{sql}"
+            );
+        }
+        let nextval = "SELECT s.nextval FROM regclass('s') s";
+        assert!(super::evaluate(nextval, &Policy::ReadWrite, &PG_PROFILE).is_allow());
+        let file = "SELECT f.pg_read_file FROM unnest(ARRAY['/etc/passwd']) f";
+        assert!(!super::evaluate(file, &Policy::ReadWrite, &PG_PROFILE).is_allow());
+        // Without a dot it is only a column.
+        assert!(
+            super::evaluate("SELECT nextval FROM t", &Policy::ReadOnly, &PG_PROFILE).is_allow()
+        );
     }
 
     #[test]
