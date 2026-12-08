@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-418%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-430%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -64,7 +64,7 @@ the SHA-256, and extract the three binaries anywhere you like.
 Linux / macOS:
 
 ```sh
-ver=v0.6.2; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.3; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -74,7 +74,7 @@ tar -xzf "middlewhere-${ver}-${target}.tar.gz" -C /opt/middlewhere   # or any di
 Windows (PowerShell):
 
 ```powershell
-$ver = 'v0.6.2'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.3'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -331,12 +331,17 @@ A session that may have left state behind gets its connection reset first
 (`COM_RESET_CONNECTION` / the parts of `DISCARD ALL`). On MySQL, a session
 that only read does not: `SELECT`, `SHOW`, `EXPLAIN` (not `EXPLAIN ANALYZE`,
 which runs the query) or `DESCRIBE` calling only common built-in functions,
-with no warning, no error and no `USE`. Its
-connection goes back with no backend traffic, so over a busy bastion the
-next session does not wait behind a reset. What can still reach the next
-session on that connection: whatever a view or stored function reached from
-such a `SELECT` leaves behind (a `GET_LOCK`, a user variable), the session
-status counters, and `FOUND_ROWS()` / `ROW_COUNT()`. If an env's views or
+with no warning and no error. Picking a database (`mysql -D`, `USE`) is fine
+too. Its connection goes back with no backend traffic, so over a busy bastion
+the next session does not wait behind a reset. It stays on the database that
+was picked. Before its first statement the next session is moved to its own,
+which costs a `USE` only if that is another database, or if the last `USE` on
+the connection is over a minute old (MySQL checks database privileges there).
+On an env with no default database, a session that names none and gets a
+connection left on one waits for a `COM_CHANGE_USER` (a new login) instead.
+What can still reach the next session on that connection: whatever a view or
+stored function reached from such a `SELECT` leaves behind (a `GET_LOCK`, a
+user variable), the session status counters, and `FOUND_ROWS()` / `ROW_COUNT()`. If an env's views or
 functions do that, reset every session: `env set <env> --reset-on-release`
 (`--reset-on-release=off` to undo), or `env add --reset-on-release`.
 
@@ -344,7 +349,7 @@ Every env starts read-only. Allow writes at creation with
 `--policy read-write`, or flip it later:
 
 ```sh
-mwsqlctl policy <env> --read-write --i-know-what-im-doing
+mwsqlctl policy <env> --read-write --yolo
 ```
 
 ### Seeing and changing what you added
@@ -370,7 +375,7 @@ mwsqlctl bastion set <bastion> --host jump2.example.com --fingerprint <its key> 
 mwsqlctl bastion rotate <bastion>          # new password; --key-file to use a key
 mwsqlctl cred set <credential> --db-user app_ro
 mwsqlctl cred rotate <credential>          # new backend password
-mwsqlctl policy <env> --custom dml --i-know-what-im-doing   # dml, ddl, admin or none
+mwsqlctl policy <env> --custom dml --yolo   # dml, ddl, admin or none
 ```
 
 Remove things. A bastion or credential still referenced by an environment is
@@ -468,7 +473,7 @@ port). Secrets are read only for new bastions and credentials, all before the
 first change; change an existing one with `bastion rotate` or `cred rotate`.
 An unset variable is prompted for on a terminal, and stops `apply` without
 one. A password typed into the file is refused. A policy that lets clients
-write needs `--i-know-what-im-doing`, and changing a pinned host key needs
+write needs `--yolo`, and changing a pinned host key needs
 `--replace-host-keys`. If a change fails midway, fix the cause and run
 `apply` again: it picks up where it stopped.
 
@@ -718,10 +723,10 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   connecting in the clear.
 - Each client connection gets its own backend connection for its whole
   session, so `USE`, `SET`, transactions and temp tables behave as they would
-  on a direct connection, and nothing carries over to another client. When
-  the client disconnects outside a transaction, the backend connection is
-  reset and kept for the next session; otherwise it is closed. `max_pool`
-  (default 16) caps concurrent client sessions per environment.
+  on a direct connection. When the client disconnects outside a transaction,
+  the backend connection is kept for the next session, reset first if it may
+  hold state (what MySQL can still carry over: see `--reset-on-release`
+  above); otherwise it is closed. `max_pool` (default 16) caps concurrent client sessions per environment.
 - Read-only is the default and is enforced for every client, whatever the
   backend account can do.
 - Config changes from `mwsqlctl` or the standalone wizard apply live over the

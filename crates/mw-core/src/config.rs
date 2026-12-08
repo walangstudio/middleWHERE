@@ -267,8 +267,9 @@ pub struct PoolSettings {
     #[serde(default)]
     pub query_timeout_secs: u32,
     /// MySQL: reset every session's connection before the next session.
-    /// Off, a session that only read hands it back unreset, and some session
-    /// state can carry over; see the CHANGELOG for 0.6.2.
+    /// Off, a session that only read or picked a database hands it back
+    /// unreset, and some session state can carry over; see the CHANGELOG for
+    /// 0.6.2 and 0.6.3.
     #[serde(default)]
     pub reset_on_release: bool,
 }

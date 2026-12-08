@@ -5,6 +5,47 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.3] - 2026-12-08
+
+`mysql -D <db>` sessions back to back over a bastion no longer wait for a
+reset between them.
+
+### Changed
+
+- **A MySQL session that picked a database hands its connection back
+  unreset.** A handshake database, `COM_INIT_DB` or `USE <db>` no longer
+  counts as state to reset; the rest of the 0.6.2 rules stand. The connection
+  stays on that database, and the next session is moved to its own before its
+  first statement: no traffic if it is already there, one `USE` if not. A
+  session that names no database is moved to the env's default. With none
+  configured it gets a `COM_CHANGE_USER`, only if the connection is on another
+  database than its login left it on. `reset_on_release` envs still reset
+  after every session.
+- A connection that is lost, or does not answer within 5 seconds, while a
+  session is moved to its database is closed and another tried: at most
+  `max_pool` + 1 in all, and 10 seconds from the first move. Nothing of the
+  client's has run by then. `mwsqlctl status` shows the cause. A client's own
+  first `USE` is not retried.
+- The audit log has one `USE` line for every session that names a database at
+  login, also when the connection was already on it. Its duration includes
+  getting the connection.
+- What this can change for a session: MySQL checks a database and the login's
+  privileges on it at `USE`. A session that starts on a connection already on
+  its database skips the `USE` if the last one was under 60 seconds ago, so a
+  `REVOKE`, a dropped database or a new default charset can go unnoticed that
+  long. This is checked when a session starts: one already running keeps the
+  privileges it has, as on a direct connection. `SHOW WARNINGS` after a failed
+  first `USE` may be empty.
+- **`--i-know-what-im-doing` is now `--yolo`**, on `policy` and `apply`. The
+  old name still works.
+
+### Fixed
+
+- With a default database configured, a backend whose `init_connect` selects
+  another one no longer runs sessions there. They get the configured default.
+- **Dependency advisories fixed.** serde_json 1.0.154 to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.6.2] - 2026-12-07
 
 Back-to-back sessions over a bastion no longer wait for a reset between

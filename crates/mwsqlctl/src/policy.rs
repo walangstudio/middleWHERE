@@ -1,5 +1,5 @@
 //! Policy toggle for a single env. ReadOnly → ReadWrite requires the
-//! `--i-know-what-im-doing` confirmation flag. This is the only path
+//! `--yolo` confirmation flag. This is the only path
 //! mwsqlctl provides to relax the default deny-write posture, by design.
 //! The field rewrite lives in [`mw_core::mutate::set_policy`]; the confirmation
 //! gate stays here so the offline path fails before touching the keystore.
@@ -22,7 +22,7 @@ pub fn set(
     confirm_unsafe: bool,
 ) -> Result<()> {
     if target.allows_writes() && !confirm_unsafe {
-        bail!("a policy that allows writes requires --i-know-what-im-doing");
+        bail!("a policy that allows writes requires --yolo");
     }
     with_config(state_dir, ks, |cfg| {
         mw_core::mutate::set_policy(cfg, env_name, target)

@@ -310,12 +310,14 @@ impl Decision {
     }
 }
 
-/// Whether `sql` is exactly one `USE` statement, comments allowed.
-pub fn is_use(sql: &str, profile: &PolicyProfile) -> bool {
-    matches!(
-        Parser::parse_sql(profile.dialect, sql).as_deref(),
-        Ok([Statement::Use(_)])
-    )
+/// What allowed SQL leaves behind in a MySQL session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leaves {
+    Nothing,
+    /// Exactly one `USE` of a single identifier: its name, unquoted.
+    Database(String),
+    /// Anything else, or not known.
+    MaybeState,
 }
 
 /// Whether `sql` is only queries (SELECT, WITH, ...): no statement that
@@ -514,27 +516,27 @@ pub fn evaluate(sql: &str, policy: &Policy, profile: &PolicyProfile) -> Decision
 }
 
 /// [`evaluate`], plus what each statement does to the session's
-/// transaction, in order, and whether allowed `sql` leaves a MySQL session
-/// as it found it, from the same parse. A `name (` with a space or comment
+/// transaction, in order, and what allowed `sql` leaves behind in a MySQL
+/// session, from the same parse. A `name (` with a space or comment
 /// before the parenthesis counts as a stored function: with IGNORE_SPACE
 /// off, MySQL resolves `COUNT (1)` to one.
 pub fn check(
     sql: &str,
     policy: &Policy,
     profile: &PolicyProfile,
-) -> (Decision, Vec<TxnEffect>, bool) {
+) -> (Decision, Vec<TxnEffect>, Leaves) {
     // sqlparser cannot tell "not SQL" from "valid MySQL it doesn't model"
     // (DO, GRANT, XA, HANDLER, ...); both are denied, so don't claim either.
     const UNPARSED: Decision = Decision::Deny("statement not supported");
     // Tokenize once: the comment check reads the tokens, the parser reuses them.
     let Ok(tokens) = Tokenizer::new(profile.dialect, sql).tokenize() else {
-        return (UNPARSED, Vec::new(), false);
+        return (UNPARSED, Vec::new(), Leaves::MaybeState);
     };
     if (profile.hidden_code)(&tokens) {
         return (
             Decision::Deny("executable or nested comment not allowed"),
             Vec::new(),
-            false,
+            Leaves::MaybeState,
         );
     }
     let spaced = spaced_call(&tokens);
@@ -542,7 +544,7 @@ pub fn check(
         .with_tokens(tokens)
         .parse_statements()
     else {
-        return (UNPARSED, Vec::new(), false);
+        return (UNPARSED, Vec::new(), Leaves::MaybeState);
     };
     let effects: Vec<TxnEffect> = stmts.iter().map(txn_effect).collect();
     // The transaction status reported to the client is tracked per
@@ -559,12 +561,19 @@ pub fn check(
         return (
             Decision::Deny("transaction control must be sent as its own statement"),
             effects,
-            false,
+            Leaves::MaybeState,
         );
     }
     let decision = decide(&stmts, policy, profile);
-    let clean = decision.is_allow() && !spaced && leaves_no_state(&stmts);
-    (decision, effects, clean)
+    let leaves = match stmts.as_slice() {
+        _ if !decision.is_allow() || spaced => Leaves::MaybeState,
+        [Statement::Use(sqlparser::ast::Use::Object(ObjectName(name)))] if name.len() == 1 => {
+            Leaves::Database(name[0].value.clone())
+        }
+        s if leaves_no_state(s) => Leaves::Nothing,
+        _ => Leaves::MaybeState,
+    };
+    (decision, effects, leaves)
 }
 
 fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Decision {
@@ -1224,17 +1233,19 @@ mod tests {
         deny("SELECT * FROM t INTO OUTFILE '/tmp/x'");
     }
     #[test]
-    fn is_use_reads_the_parsed_statement() {
-        for sql in [
-            "USE db",
-            "/* app */ USE `db`",
-            "-- tag
-use db",
+    fn use_of_one_identifier_leaves_its_database() {
+        for (sql, db) in [
+            ("USE db", "db"),
+            ("/* app */ use `my-db`;", "my-db"),
+            ("-- tag\nuse db", "db"),
+            ("USE `a``b`", "a`b"),
         ] {
-            assert!(is_use(sql, &MYSQL_PROFILE), "{sql}");
+            let left = check(sql, &Policy::ReadOnly, &MYSQL_PROFILE).2;
+            assert_eq!(left, Leaves::Database(db.into()), "{sql}");
         }
-        for sql in ["SELECT USER()", "USE a; USE b", "useful", "ééé"] {
-            assert!(!is_use(sql, &MYSQL_PROFILE), "{sql}");
+        for sql in ["USE a.b", "USE a; USE b", "useful"] {
+            let left = check(sql, &Policy::ReadOnly, &MYSQL_PROFILE).2;
+            assert_eq!(left, Leaves::MaybeState, "{sql}");
         }
     }
 
@@ -1261,7 +1272,8 @@ use db",
 
     #[test]
     fn leaves_no_state_only_for_plain_reads() {
-        let leaves_no_state = |sql| check(sql, &Policy::ReadWrite, &MYSQL_PROFILE).2;
+        let leaves_no_state =
+            |sql| check(sql, &Policy::ReadWrite, &MYSQL_PROFILE).2 == Leaves::Nothing;
         for sql in [
             "SELECT 1",
             "select count(*), max(id), CONCAT(a, b) from t where d > NOW() group by a",

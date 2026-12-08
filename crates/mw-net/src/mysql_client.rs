@@ -5,7 +5,7 @@
 //! verify health when an idle conn is checked out, unless it was in use
 //! seconds ago.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deadpool::managed::{Manager, Metrics, Pool, RecycleError, RecycleResult};
 use mysql_async::{prelude::Queryable, Conn, OptsBuilder};
@@ -51,6 +51,62 @@ impl BackendOpts {
     }
 }
 
+/// A pooled connection and the database it is on, which a session may leave
+/// changed: the next one moves it only if it wants another, or if its
+/// privileges there may be out of date.
+pub struct BackendConn {
+    conn: Conn,
+    db: Option<String>,
+    /// When the server last checked `db`: at a login or a `USE` that worked.
+    pub db_checked: Instant,
+    /// Where the last login left it: normally none, or what `init_connect`
+    /// picked.
+    login_db: Option<String>,
+}
+
+/// The server checks the database and the login's privileges on it at `USE`
+/// only. A session starting on one checked longer ago sends it again.
+const DB_FRESH: Duration = Duration::from_secs(60);
+
+impl BackendConn {
+    /// A `USE db` just worked.
+    pub fn picked(&mut self, db: String) {
+        self.db = Some(db);
+        self.db_checked = Instant::now();
+    }
+
+    async fn use_db(&mut self, db: &str) -> Result<(), BackendError> {
+        let sql = crate::router::use_statement(db)
+            .ok_or_else(|| BackendError::Setup(format!("bad database {db:?}")))?;
+        self.query_drop(sql).await?;
+        self.picked(db.to_string());
+        Ok(())
+    }
+
+    /// Start a session on `db`. No traffic if the connection is on it and
+    /// [`DB_FRESH`]. Returns whether the `USE` left warnings.
+    pub async fn start_on(&mut self, db: &str) -> Result<bool, BackendError> {
+        if self.db.as_deref() == Some(db) && self.db_checked.elapsed() < DB_FRESH {
+            return Ok(false);
+        }
+        self.use_db(db).await?;
+        Ok(self.get_warnings() > 0)
+    }
+}
+
+impl std::ops::Deref for BackendConn {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for BackendConn {
+    fn deref_mut(&mut self) -> &mut Conn {
+        &mut self.conn
+    }
+}
+
 pub struct BackendManager {
     opts: BackendOpts,
     /// The server's `innodb_rollback_on_timeout` (global, read-only), seen at
@@ -62,7 +118,9 @@ pub struct BackendManager {
 }
 
 impl BackendManager {
-    pub fn new(opts: BackendOpts) -> Self {
+    pub fn new(mut opts: BackendOpts) -> Self {
+        // Envs added before 0.5.0 may store "" for none.
+        opts.database = opts.database.filter(|d| !d.is_empty());
         Self {
             opts,
             rollback_on_timeout: Default::default(),
@@ -163,10 +221,10 @@ fn unknown_variable(e: &mysql_async::Error) -> bool {
 }
 
 impl Manager for BackendManager {
-    type Type = Conn;
+    type Type = BackendConn;
     type Error = BackendError;
 
-    async fn create(&self) -> Result<Conn, BackendError> {
+    async fn create(&self) -> Result<BackendConn, BackendError> {
         let conn = self.connect().await;
         if let Err(e) = &conn {
             self.last_error.record(e);
@@ -174,7 +232,7 @@ impl Manager for BackendManager {
         conn
     }
 
-    async fn recycle(&self, conn: &mut Conn, m: &Metrics) -> RecycleResult<BackendError> {
+    async fn recycle(&self, conn: &mut BackendConn, m: &Metrics) -> RecycleResult<BackendError> {
         // Checked out under 5s ago, and live when returned: skip the round trip.
         // ponytail: one that died since (backend restart, KILL) fails the
         // next session's first statement instead of being replaced here.
@@ -193,31 +251,55 @@ impl BackendManager {
     /// the env's database (the reset keeps the session's). Two round trips.
     /// With no default database, a session that picked one costs a third:
     /// only COM_CHANGE_USER clears it.
-    pub async fn reset_for_reuse(&self, conn: &mut Conn) -> Result<(), BackendError> {
+    pub async fn reset_for_reuse(&self, conn: &mut BackendConn) -> Result<(), BackendError> {
         if !conn.reset().await? {
             return Err(BackendError::Setup(
                 "server has no COM_RESET_CONNECTION".into(),
             ));
         }
-        let db = pin_session(conn, self.opts.reset_on_release).await?;
-        match &self.opts.database {
-            Some(want) if db.as_deref() != Some(want.as_str()) => {
-                let sql = crate::router::use_statement(want)
-                    .ok_or_else(|| BackendError::Setup(format!("bad database {want:?}")))?;
-                conn.query_drop(sql).await?;
+        conn.db = pin_session(conn, self.opts.reset_on_release).await?;
+        if let Some(want) = &self.opts.database {
+            if conn.db.as_ref() != Some(want) {
+                conn.use_db(want).await?;
             }
-            Some(_) => {}
-            None if db.is_some() => {
-                conn.change_user(Default::default()).await?;
-                if pin_session(conn, self.opts.reset_on_release)
-                    .await?
-                    .is_some()
-                {
-                    return Err(BackendError::Setup("session kept a database".into()));
-                }
+        } else if conn.db.is_some() {
+            self.change_user(conn).await?;
+            if conn.db.is_some() {
+                return Err(BackendError::Setup("session kept a database".into()));
             }
-            None => {}
         }
+        Ok(())
+    }
+
+    /// [`BackendConn::start_on`] for a session that names no database: the
+    /// env's, else the one a login lands on, if any. After an error the
+    /// connection must be closed.
+    pub async fn start_on_default(&self, conn: &mut BackendConn) -> Result<bool, BackendError> {
+        if let Some(want) = &self.opts.database {
+            return conn.start_on(want).await;
+        }
+        if conn.db != conn.login_db {
+            let left = conn.db.clone();
+            self.change_user(conn).await?;
+            if conn.db.is_some() && conn.db == left {
+                return Err(BackendError::Setup("session kept a database".into()));
+            }
+            return Ok(false);
+        }
+        match conn.login_db.clone() {
+            Some(db) => conn.start_on(&db).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Log in again on the same connection: the only way to leave a database
+    /// for none. MySQL does not run `init_connect` again here, so `login_db`
+    /// is read back too.
+    async fn change_user(&self, conn: &mut BackendConn) -> Result<(), BackendError> {
+        conn.conn.change_user(Default::default()).await?;
+        conn.db = pin_session(conn, self.opts.reset_on_release).await?;
+        conn.login_db = conn.db.clone();
+        conn.db_checked = Instant::now();
         Ok(())
     }
 
@@ -225,11 +307,6 @@ impl BackendManager {
     /// that may have left state behind.
     pub fn reset_on_release(&self) -> bool {
         self.opts.reset_on_release
-    }
-
-    /// The database every connection is on when a session checks it out.
-    pub fn database(&self) -> Option<&str> {
-        self.opts.database.as_deref()
     }
 
     /// Stop the statement running on backend connection `id`, from a second
@@ -241,9 +318,9 @@ impl BackendManager {
         Ok(killed?)
     }
 
-    async fn connect(&self) -> Result<Conn, BackendError> {
+    async fn connect(&self) -> Result<BackendConn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
-        pin_session(&mut conn, self.opts.reset_on_release).await?;
+        let db = pin_session(&mut conn, self.opts.reset_on_release).await?;
         // Option<String>: query_first panics on a value it can't convert, and
         // a proxy may answer NULL or "ON".
         match conn
@@ -261,7 +338,12 @@ impl BackendManager {
             // Anything else may have left the connection broken.
             Err(e) => return Err(e.into()),
         }
-        Ok(conn)
+        Ok(BackendConn {
+            conn,
+            login_db: db.clone(),
+            db,
+            db_checked: Instant::now(),
+        })
     }
 }
 
@@ -283,6 +365,21 @@ pub fn build_pool(opts: BackendOpts, max_size: u32) -> BackendPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_default_database_is_none() {
+        for (stored, want) in [(Some(""), None), (Some("app"), Some("app")), (None, None)] {
+            let m = BackendManager::new(BackendOpts {
+                host: "h".into(),
+                port: 1,
+                user: "u".into(),
+                password: SecretStr::new("p"),
+                database: stored.map(str::to_string),
+                reset_on_release: false,
+            });
+            assert_eq!(m.opts.database.as_deref(), want);
+        }
+    }
 
     #[test]
     fn hang_up_codes_end_the_session() {

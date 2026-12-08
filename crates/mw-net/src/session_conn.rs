@@ -6,7 +6,8 @@
 //! the connection it first checks out. A session that ends cleanly outside a
 //! transaction has the engine reset the connection (COM_RESET_CONNECTION /
 //! the parts of DISCARD ALL, then the lexer pins again) and hands it back with
-//! [`SessionConn::return_to_pool`]. Every other end, including a task aborted
+//! [`SessionConn::return_to_pool`]; MySQL skips the reset when the session
+//! left nothing to clear. Every other end, including a task aborted
 //! mid-reset, drops it: detached from the pool and closed, never reused.
 
 use deadpool::managed::{Manager, Object, Pool, PoolError};
@@ -43,6 +44,18 @@ impl<'a, M: Manager> SessionConn<'a, M> {
         self.conn.as_deref_mut()
     }
 
+    /// Close the connection; the next [`Self::get`] checks out another. Only
+    /// while the session has no state on it.
+    pub fn discard(&mut self) {
+        if let Some(obj) = self.conn.take() {
+            drop(Object::take(obj));
+        }
+    }
+
+    pub fn max_size(&self) -> usize {
+        self.pool.status().max_size
+    }
+
     /// Never hand this connection to another session: something may still
     /// reach it that a reset cannot undo (a cancel in flight, a statement
     /// left prepared on the server).
@@ -51,7 +64,7 @@ impl<'a, M: Manager> SessionConn<'a, M> {
     }
 
     /// Hand the connection to the next session. Only for one the engine has
-    /// fully reset: until this runs, dropping the session closes it. A
+    /// reset or found clean: until this runs, dropping the session closes it. A
     /// retired connection is closed instead. `pool_retired` is asked once the
     /// connection is back: a pool retired meanwhile (on another thread) drops
     /// its idle connections, this one included.
@@ -67,9 +80,7 @@ impl<'a, M: Manager> SessionConn<'a, M> {
 
 impl<M: Manager> Drop for SessionConn<'_, M> {
     fn drop(&mut self) {
-        if let Some(obj) = self.conn.take() {
-            drop(Object::take(obj));
-        }
+        self.discard();
     }
 }
 
