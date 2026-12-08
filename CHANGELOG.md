@@ -5,7 +5,11 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
-## [Unreleased]
+## [0.6.5] - 2026-12-08
+
+Security release, with speed fixes for MySQL and for distant bastions. An env
+that clients use to write must be read-write; read-only is now enforced on the
+database too.
 
 ### Security
 

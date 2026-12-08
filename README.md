@@ -65,7 +65,7 @@ can replace that file gets your database logins.
 Linux / macOS:
 
 ```sh
-ver=v0.6.4; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.5; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -84,7 +84,7 @@ you create with `sudo mkdir -p /opt/middlewhere` instead.
 Windows (PowerShell, run as administrator):
 
 ```powershell
-$ver = 'v0.6.4'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.5'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -494,8 +494,11 @@ the next session does not wait behind a reset. It stays on the database that
 was picked. Before its first statement the next session is moved to its own,
 which costs a `USE` only if that is another database, or if the last `USE` on
 the connection is over a minute old (MySQL checks database privileges there).
-On an env with no default database, a session that names none and gets a
-connection left on one waits for a `COM_CHANGE_USER` (a new login) instead.
+A session gets a connection that is already on its database, if one is idle.
+On an env with no default database, one that names none opens its own
+connection, or at `max_pool` waits for a `COM_CHANGE_USER`; both are a new
+login. If clients use such an env without `-D`, give it a default database:
+`env set <env> --database <db>`.
 What can still reach the next session on that connection: whatever a view or
 stored function reached from such a `SELECT` leaves behind (a `GET_LOCK`, a
 user variable), the session status counters, and `FOUND_ROWS()` / `ROW_COUNT()`. If an env's views or
