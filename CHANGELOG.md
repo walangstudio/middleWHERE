@@ -43,6 +43,9 @@ versions are fixes only.
   nothing unsafe found, 1: unsafe, 2: something could not be checked.
 
 ### Changed
+- **Large results through a distant bastion arrive about twice as fast.** The SSH
+  window is now 8 MiB instead of 2 MiB. Measured with 45 MB at 280 ms: 5.8 s
+  instead of 14.6 s.
 - **MySQL sessions get a connection that is already on their database.** Over a
   distant link, a session without a database that followed one with a database
   paid for a new login every time. Now each kind keeps its own connection, as

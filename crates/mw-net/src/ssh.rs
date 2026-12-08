@@ -158,6 +158,9 @@ impl BastionSession {
             // Every channel shares this socket: Nagle delays one session's
             // small packets behind another's.
             nodelay: true,
+            // At most this much per round trip. russh's 2 MiB halves the speed
+            // of a large result at 280 ms. It buffers 100 packets either way.
+            window_size: 8 * 1024 * 1024,
             ..Default::default()
         });
         let captured = Arc::new(RwLock::new(None));
