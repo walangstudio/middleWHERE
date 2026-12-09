@@ -398,7 +398,8 @@ async fn query_timeout_kills_the_statement_and_keeps_the_session() {
     let addr = spawn_proxy_with(&url, 2, limits).await;
     let mut c = client(addr).await;
     let started = std::time::Instant::now();
-    let err = c.query_drop("SELECT SLEEP(5)").await.unwrap_err();
+    // Named: other tests sleep too.
+    let err = c.query_drop("SELECT SLEEP(5), 'mw_to'").await.unwrap_err();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(4),
         "{:?}",
@@ -416,7 +417,7 @@ async fn query_timeout_kills_the_statement_and_keeps_the_session() {
         .unwrap();
     let running: i64 = admin
         .query_first(
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP(5)%'",
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP(5), _mw!_to_' ESCAPE '!'",
         )
         .await
         .unwrap()
@@ -1627,6 +1628,57 @@ async fn stale_database_privileges_are_refreshed() {
     admin.query_drop("DROP USER 'mw_rv'@'%'").await.unwrap();
 }
 
+/// Only the server limits a packet: a row above the driver's default of 4 MiB
+/// arrives, and a statement above the server's limit ends the session, whose
+/// connection the server has closed.
+#[tokio::test]
+async fn packets_are_limited_by_the_server_only() {
+    let Some(url) = backend_url() else {
+        eprintln!("skipping: MYSQL_TEST_URL not set");
+        return;
+    };
+    let _globals = SERVER_GLOBALS.lock().await;
+    let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    let saved: u64 = admin
+        .query_first("SELECT @@GLOBAL.max_allowed_packet")
+        .await
+        .unwrap()
+        .unwrap();
+    let set = |n: u64| format!("SET GLOBAL max_allowed_packet = {n}");
+    admin.query_drop(set(8 << 20)).await.unwrap();
+    // A connection keeps the limit it logged in with.
+    let limits = mw_net::idle::SessionLimits::default();
+    let (addr, pool) = spawn_proxy_pool(&url, 1, limits, false).await;
+    let mut c = client(addr).await;
+    let len = 6 << 20;
+    let row: mysql_async::Result<Option<String>> =
+        c.query_first(format!("SELECT REPEAT('x', {len})")).await;
+    let first = conn_id(&mut c).await;
+    drop(c);
+    returned(&pool).await;
+    // Raw: the driver has a limit of its own.
+    let mut s = raw_client(addr, None).await;
+    let same = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
+    let long = format!("SELECT LENGTH('{}')", "x".repeat(9 << 20));
+    let refused = command(&mut s, 0x03, long.as_bytes()).await;
+    let mut seq = SequenceCounter::default();
+    let _ = write_packet(&mut s, &mut seq, b"\x03SELECT 1").await;
+    let next = read_packet(&mut s, &mut seq).await;
+    let mut c = client(addr).await;
+    let second = conn_id(&mut c).await;
+    admin.query_drop(set(saved)).await.unwrap();
+
+    assert_eq!(row.unwrap().map(|r| r.len()), Some(len));
+    assert_eq!(same, Some(first.to_string()));
+    assert_eq!(refused[0], 0xFF, "above the server's limit");
+    assert!(next.is_err(), "the session is over: {next:?}");
+    assert_ne!(first, second, "its connection is not reused");
+    drop(c);
+    returned(&pool).await;
+}
+
 /// What [`FakeBackend`] does with a `USE`.
 enum Trouble {
     Refuse,
@@ -1634,6 +1686,23 @@ enum Trouble {
     RefuseLate,
     Hang,
     HangUp,
+}
+
+/// How the statements of the proxy's first batch start, in order, but for the
+/// `USE` at the end.
+const PIN: &str = "SET NAMES";
+const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
+const READ_BACK: &str = "SELECT @@SESSION.sql_mode";
+const TAIL: &str = "SET profiling";
+const PROBE: &str = "SELECT @@GLOBAL.innodb_rollback_on_timeout";
+
+/// What [`FakeBackend`] does with a statement, every time.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Refuse(u16),
+    HangUp,
+    /// End the batch before it, without an error. Alone it works.
+    End,
 }
 
 /// A backend that fails on cue, and needs no MYSQL_TEST_URL. Knows databases
@@ -1645,6 +1714,17 @@ struct FakeBackend {
     keeps_db: bool,
     /// What `@@socket` answers.
     socket: Option<String>,
+    /// For statements that start with this.
+    fault: Option<(&'static str, Fault)>,
+    /// Refuses a batch with the probe in it.
+    short_batches: bool,
+    /// The client charset, whatever `SET NAMES` says.
+    charset: Option<&'static str>,
+    /// The answer to [`PROBE`].
+    probe: Option<&'static str>,
+    use_warnings: u8,
+    /// Every COM_QUERY since the last look.
+    seen: std::sync::Mutex<Vec<String>>,
     /// Accept the connections from this one on, but never greet them.
     mute_from: Option<u32>,
     /// For the next `USE`s of a known database, in order; then they work.
@@ -1695,7 +1775,6 @@ impl FakeBackend {
     }
 
     async fn serve(&self, mut s: tokio::net::TcpStream, id: u32) -> Option<()> {
-        const MORE_RESULTS: u16 = 0x0008;
         let auth = ClientAuth::NativePassword {
             double_sha1: double_sha1(CLIENT_TOKEN.as_bytes()),
         };
@@ -1709,72 +1788,118 @@ impl FakeBackend {
             .init_connect_db
             .map(str::to_string)
             .or_else(|| login_db.clone());
-        let ok = |more: u16| vec![0, 0, 0, 2 | more as u8, 0, 0, 0];
-        let err = |code: u16| [&[0xFF][..], &code.to_le_bytes(), b"#42000no"].concat();
+        let ok = || vec![0, 0, 0, 2, 0, 0, 0];
         loop {
             let mut seq = SequenceCounter::default();
             let pkt = read_packet(&mut s, &mut seq).await.ok()?;
-            let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
-            let reply = match pkt[0] {
+            match pkt[0] {
                 0x01 => return None,
                 0x11 => {
                     self.log("change user");
                     if !self.keeps_db {
                         db = login_db.clone();
                     }
-                    vec![ok(0)]
+                    write_packet(&mut s, &mut seq, &ok()).await.ok()?;
+                    continue;
                 }
                 0x1F => {
                     self.log("reset");
-                    vec![ok(0)]
+                    write_packet(&mut s, &mut seq, &ok()).await.ok()?;
+                    continue;
                 }
-                _ if sql.starts_with("SET NAMES") => {
-                    let row = [Some(String::new()), Some("utf8mb4".into()), db.clone()];
-                    let mut r = vec![ok(MORE_RESULTS)];
-                    r.extend(fake_rows(&row, MORE_RESULTS));
-                    r.push(ok(0));
-                    r
-                }
-                _ if sql.starts_with("SELECT @@") => {
-                    let row: Vec<_> = sql
-                        .split(',')
-                        .map(|v| match v.contains("socket") {
-                            true => self.socket.clone(),
-                            false => Some("1048576".to_string()),
-                        })
-                        .collect();
-                    fake_rows(&row, 0)
-                }
-                _ if sql == "SELECT DATABASE()" => fake_rows(&[db.clone()], 0),
-                _ if sql == "SELECT CONNECTION_ID()" => fake_rows(&[Some(id.to_string())], 0),
-                _ => {
-                    self.log(&sql);
-                    match sql.strip_prefix("USE ").map(|d| d.trim_matches('`')) {
-                        Some(d @ ("a" | "b" | "def")) => {
-                            let trouble = self.trouble.lock().unwrap().pop_front();
-                            if matches!(trouble, Some(Trouble::RefuseLate)) {
-                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                            }
-                            match trouble {
-                                Some(Trouble::Hang) => continue,
-                                Some(Trouble::HangUp) => return None,
-                                Some(Trouble::Refuse | Trouble::RefuseLate) => vec![err(1044)],
-                                None => {
-                                    db = Some(d.to_string());
-                                    vec![ok(0)]
-                                }
-                            }
-                        }
-                        Some(_) => vec![err(1049)],
-                        None => vec![ok(0)],
-                    }
-                }
+                _ => {}
+            }
+            let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
+            self.seen.lock().unwrap().push(sql.clone());
+            // Only the proxy sends batches.
+            let batch: Vec<&str> = match sql.starts_with("SET NAMES") {
+                true => sql.split("; ").collect(),
+                false => vec![&sql],
             };
-            for p in reply {
-                write_packet(&mut s, &mut seq, &p).await.ok()?;
+            if self.short_batches && batch.iter().any(|s| s.starts_with(PROBE)) && batch.len() > 1 {
+                write_packet(&mut s, &mut seq, &fake_err(1064)).await.ok()?;
+                continue;
+            }
+            for (i, stmt) in batch.iter().enumerate() {
+                let next = batch.get(i + 1);
+                let ends =
+                    |n: &&&str| matches!(self.fault, Some((at, Fault::End)) if n.starts_with(at));
+                let more = next.is_some() && next.filter(ends).is_none();
+                let reply = self.run(stmt, &mut db, id, more).await?;
+                for p in &reply {
+                    write_packet(&mut s, &mut seq, p).await.ok()?;
+                }
+                if !more || reply.last().is_none_or(|p| p[0] == 0xFF) {
+                    break;
+                }
             }
         }
     }
+
+    /// The reply to one statement, empty for none. `None` hangs up.
+    async fn run(
+        &self,
+        sql: &str,
+        db: &mut Option<String>,
+        id: u32,
+        more: bool,
+    ) -> Option<Vec<Vec<u8>>> {
+        let more = if more { 0x0008 } else { 0 };
+        let ok = |warnings: u8| vec![vec![0, 0, 0, 2 | more as u8, 0, warnings, 0]];
+        match self.fault {
+            Some((at, Fault::Refuse(code))) if sql.starts_with(at) => {
+                return Some(vec![fake_err(code)])
+            }
+            Some((at, Fault::HangUp)) if sql.starts_with(at) => return None,
+            _ => {}
+        }
+        Some(match sql {
+            _ if sql.starts_with("SET NAMES") || sql.starts_with(TAIL) || sql == READ_ONLY => ok(0),
+            _ if sql.starts_with(READ_BACK) => {
+                let charset = self.charset.unwrap_or("utf8mb4").to_string();
+                fake_rows(&[Some(String::new()), Some(charset), db.clone()], more)
+            }
+            _ if sql.starts_with(PROBE) => fake_rows(&[self.probe.map(str::to_string)], more),
+            _ if sql.starts_with("SELECT @@") => {
+                let row: Vec<_> = sql
+                    .split(',')
+                    .map(|v| match v.contains("socket") {
+                        true => self.socket.clone(),
+                        false => Some("1048576".to_string()),
+                    })
+                    .collect();
+                fake_rows(&row, more)
+            }
+            "SELECT DATABASE()" => fake_rows(std::slice::from_ref(db), more),
+            "SELECT CONNECTION_ID()" => fake_rows(&[Some(id.to_string())], more),
+            _ => {
+                self.log(sql);
+                match sql.strip_prefix("USE ").map(|d| d.trim_matches('`')) {
+                    Some(d @ ("a" | "b" | "def")) => {
+                        let trouble = self.trouble.lock().unwrap().pop_front();
+                        if matches!(trouble, Some(Trouble::RefuseLate)) {
+                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        }
+                        match trouble {
+                            Some(Trouble::Hang) => vec![],
+                            Some(Trouble::HangUp) => return None,
+                            Some(Trouble::Refuse | Trouble::RefuseLate) => vec![fake_err(1044)],
+                            None => {
+                                *db = Some(d.to_string());
+                                ok(self.use_warnings)
+                            }
+                        }
+                    }
+                    Some(_) => vec![fake_err(1049)],
+                    None => ok(0),
+                }
+            }
+        })
+    }
+}
+
+fn fake_err(code: u16) -> Vec<u8> {
+    [&[0xFF][..], &code.to_le_bytes(), b"#42000no"].concat()
 }
 
 /// A one-row text result set; `more` is added to its final status.
@@ -1796,6 +1921,140 @@ fn fake_rows(row: &[Option<String>], more: u16) -> Vec<Vec<u8>> {
     );
     p.push(wire::eof_packet(2 | more));
     p
+}
+
+/// What a first session on `db` with one query sent, with each batch of the
+/// proxy's reduced to its statement count, and the query's error, 0 for none.
+async fn first_session(fake: FakeBackend, db: &str) -> (Vec<String>, u16, Vec<String>) {
+    let (fake, addr, _pool) = fake.spawn("", 1).await;
+    let mut s = raw_client(addr, Some(db.as_bytes())).await;
+    let reply = command(&mut s, 0x03, WRITE.as_bytes()).await;
+    let code = if reply[0] == 0xFF {
+        err_code(&reply)
+    } else {
+        0
+    };
+    let seen = std::mem::take(&mut *fake.seen.lock().unwrap());
+    let short = seen
+        .iter()
+        .map(|sql| match sql.starts_with(PIN) {
+            true => format!("batch of {}", sql.split("; ").count()),
+            false => sql.clone(),
+        })
+        .collect();
+    (short, code, seen)
+}
+
+/// A new connection is set up and on its database after one round trip. What
+/// the server does not run of that batch is sent on its own, and nothing of
+/// the client's runs on a connection that is not pinned.
+#[tokio::test]
+async fn new_connection_takes_one_batch() {
+    const UNAVAILABLE: u16 = 1815;
+    let long = "batch of 5";
+    let alone = "USE `a`";
+    for (at, fault, want, code) in [
+        ("none", Fault::HangUp, &[long, WRITE][..], 0),
+        (PIN, Fault::HangUp, &[long], UNAVAILABLE),
+        (READ_BACK, Fault::HangUp, &[long], UNAVAILABLE),
+        (READ_BACK, Fault::End, &[long], UNAVAILABLE),
+        (TAIL, Fault::HangUp, &[long], UNAVAILABLE),
+        (PROBE, Fault::HangUp, &[long], UNAVAILABLE),
+        ("USE", Fault::HangUp, &[long], UNAVAILABLE),
+        // The server says it hangs up.
+        (PROBE, Fault::Refuse(1053), &[long], UNAVAILABLE),
+        ("USE", Fault::Refuse(1053), &[long], UNAVAILABLE),
+        // Refused: once more without the probe and the USE, then no.
+        (PIN, Fault::Refuse(1227), &[long, "batch of 3"], UNAVAILABLE),
+        (
+            READ_BACK,
+            Fault::Refuse(1193),
+            &[long, "batch of 3"],
+            UNAVAILABLE,
+        ),
+        (
+            TAIL,
+            Fault::Refuse(1227),
+            &[long, "batch of 3"],
+            UNAVAILABLE,
+        ),
+        // No profiling there.
+        (TAIL, Fault::Refuse(1193), &[long, PROBE, alone, WRITE], 0),
+        (PROBE, Fault::Refuse(1227), &[long, alone, WRITE], 0),
+        (PROBE, Fault::Refuse(1193), &[long, alone, WRITE], 0),
+        (TAIL, Fault::End, &[long, PROBE, alone, WRITE], 0),
+        (PROBE, Fault::End, &[long, PROBE, alone, WRITE], 0),
+        ("USE", Fault::End, &[long, alone, WRITE], 0),
+        ("USE", Fault::Refuse(1044), &[long, alone], 1044),
+    ] {
+        let fake = FakeBackend {
+            fault: Some((at, fault)),
+            ..Default::default()
+        };
+        let (seen, got, _) = first_session(fake, "a").await;
+        assert_eq!(
+            (seen.iter().map(String::as_str).collect::<Vec<_>>(), got),
+            (want.to_vec(), code),
+            "{at}: {fault:?}"
+        );
+    }
+    let fake = FakeBackend {
+        short_batches: true,
+        ..Default::default()
+    };
+    let (seen, got, _) = first_session(fake, "a").await;
+    assert_eq!(seen, [long, "batch of 3", PROBE, alone, WRITE]);
+    assert_eq!(got, 0);
+}
+
+/// In gbk the last byte of some characters is a backtick's partner: the
+/// doubled one no longer closes what it should. So a name that is not ASCII
+/// waits until the server has shown its charset.
+#[tokio::test]
+async fn database_name_is_not_sent_before_the_charset_is_known() {
+    let name = "\u{4e2d}`; DROP TABLE t -- ";
+    for (charset, sent, code) in [(Some("gbk"), false, 1815), (None, true, 1049)] {
+        let fake = FakeBackend {
+            charset,
+            ..Default::default()
+        };
+        let (_, got, seen) = first_session(fake, name).await;
+        assert!(seen[0].is_ascii() && !seen[0].contains("USE"), "{seen:?}");
+        let was_sent = seen.iter().any(|s| s.contains("DROP"));
+        assert_eq!((was_sent, got), (sent, code), "{charset:?}: {seen:?}");
+    }
+}
+
+/// The probe's answers, and the warnings of a `USE` sent with the batch, which
+/// the next session must not see.
+#[tokio::test]
+async fn first_batch_reports_what_it_found() {
+    for (probe, want) in [
+        (Some("1"), true),
+        (Some("ON"), true),
+        (Some("0"), false),
+        (None, false),
+    ] {
+        let fake = FakeBackend {
+            probe,
+            ..Default::default()
+        };
+        let (_fake, _addr, pool) = fake.spawn("", 1).await;
+        pool.checkout(None).await.unwrap();
+        let on = &pool.manager().rollback_on_timeout;
+        assert_eq!(on.load(std::sync::atomic::Ordering::Relaxed), want);
+    }
+    for (use_warnings, reset) in [(0, 0), (1, 1)] {
+        let fake = FakeBackend {
+            use_warnings,
+            ..Default::default()
+        };
+        let (fake, addr, pool) = fake.spawn("", 1).await;
+        raw_session(addr, &pool, Some("a"), &[]).await;
+        let log = fake.take_log();
+        assert_eq!(count(&log, "USE `a`"), 1, "{log:?}");
+        assert_eq!(count(&log, "reset"), reset, "{log:?}");
+    }
 }
 
 /// [`picked_database_stays_until_a_session_wants_another`] without a server.
@@ -2291,16 +2550,25 @@ async fn lost_connection_is_replaced_for_a_handshake_database() {
     let id = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
     assert_eq!(id.as_deref(), Some("2"));
 
-    let (fake, addr, _pool) = troubled([Trouble::HangUp, Trouble::HangUp, Trouble::Refuse])
-        .spawn("", 1)
-        .await;
+    // The replacement is lost too. Being new, it was lost while connecting,
+    // and that is not retried.
+    let (fake, addr, pool) = FakeBackend::default().spawn("", 1).await;
+    raw_session(addr, &pool, Some("b"), &[]).await;
+    fake.take_log();
+    fake.trouble.lock().unwrap().extend([
+        Trouble::HangUp,
+        Trouble::HangUp,
+        Trouble::Refuse,
+        Trouble::Refuse,
+    ]);
     let mut s = raw_client(addr, Some(b"a")).await;
     let (log, _) = unavailable(&fake, &mut s).await;
-    assert_eq!(count(&log, "login"), 2, "{log:?}");
+    assert_eq!(count(&log, "login"), 1, "{log:?}");
+    // Refused with the batch, then alone, whose error the client gets.
     let reply = command(&mut s, 0x03, WRITE.as_bytes()).await;
     assert_eq!(err_code(&reply), 1044);
     let log = fake.take_log();
-    assert_eq!(count(&log, "USE `a`"), 1, "{log:?}");
+    assert_eq!(count(&log, "USE `a`"), 2, "{log:?}");
     assert_eq!(count(&log, WRITE), 0, "{log:?}");
     runs_once(&fake, &mut s, "a").await;
 }

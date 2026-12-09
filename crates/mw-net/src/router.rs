@@ -16,7 +16,7 @@ use mw_core::policy::{self, Leaves, TxnState};
 
 use crate::framing::{read_packet, write_lenenc_int, write_packet, FramingError, SequenceCounter};
 use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, Stop, CANCEL_GRACE};
-use crate::mysql_client::{hangs_up, BackendError};
+use crate::mysql_client::{refused, BackendError};
 use crate::mysql_pool::{BackendPool, SessionLease};
 use crate::wire;
 
@@ -617,14 +617,14 @@ async fn select_start_db<'a>(
         StartDb::Handshake(db) => Some(db.as_str()),
         StartDb::Default => None,
     };
-    conn.get(want).await.map_err(|e| unavailable(&e))?;
+    conn.get_on(want).await.map_err(|e| unavailable(&e))?;
     let deadline = Instant::now() + 2 * RESET_TIMEOUT;
     let mut why = String::new();
     for _ in 0..=conn.pool().max_size() {
         if Instant::now() >= deadline {
             break;
         }
-        let c = match timeout_at(deadline, conn.get(want)).await {
+        let c = match timeout_at(deadline, conn.get_on(want)).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return Err(unavailable(&format!("{why}; then {e}"))),
             Err(_) => return Err(unavailable(&format!("{why}; then no connection in time"))),
@@ -655,7 +655,7 @@ async fn select_start_db<'a>(
 /// Whether the connection is gone or out of step after `e`, unlike after a
 /// server-side refusal.
 fn loses_conn(e: &mysql_async::Error) -> bool {
-    !matches!(e, mysql_async::Error::Server(_)) || hangs_up(e)
+    !refused(e)
 }
 
 fn audit_handshake_use(
