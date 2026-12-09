@@ -30,6 +30,8 @@ use peercred::{AuthDecision, PeerIdentity};
 
 pub(crate) mod handlers;
 pub(crate) mod peercred;
+#[cfg(test)]
+mod policy_tests;
 
 #[cfg(unix)]
 mod unix;

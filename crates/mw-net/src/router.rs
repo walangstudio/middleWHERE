@@ -15,9 +15,9 @@ use mw_core::config::Policy;
 use mw_core::policy::{self, Leaves, TxnState};
 
 use crate::framing::{read_packet, write_lenenc_int, write_packet, FramingError, SequenceCounter};
-use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
-use crate::mysql_client::{hangs_up, BackendError, BackendManager, BackendPool};
-use crate::session_conn::SessionConn;
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, Stop, CANCEL_GRACE};
+use crate::mysql_client::{hangs_up, BackendError};
+use crate::mysql_pool::{BackendPool, SessionLease};
 use crate::wire;
 
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +72,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut backend = Pinned {
-        conn: SessionConn::new(pool),
+        conn: SessionLease::new(pool),
         txn: TxnState::default(),
         last_statement: Instant::now(),
         // Some drivers send CONNECT_WITH_DB with an empty name for "none".
@@ -81,6 +81,7 @@ where
             None => StartDb::Default,
         }),
         query_timeout: limits.query,
+        stop: limits.stop,
         reusable: true,
         // Every session is reset, as if each one left state behind.
         dirty: pool.manager().reset_on_release(),
@@ -99,7 +100,7 @@ where
     if !backend.reusable {
         backend.conn.retire();
     }
-    let manager = backend.conn.manager();
+    let manager = pool.manager();
     if result.is_ok()
         && backend.reusable
         && !backend.txn.in_txn
@@ -122,14 +123,7 @@ where
                 }
             };
             match tokio::time::timeout(RESET_TIMEOUT, reset).await {
-                // Checked again: the pool may have been retired while the
-                // reset ran. Nothing awaits between this check and the return.
-                Ok(Ok(())) if !manager.retired.load(std::sync::atomic::Ordering::Relaxed) => {
-                    backend.conn.return_to_pool(|| {
-                        manager.retired.load(std::sync::atomic::Ordering::Relaxed)
-                    })
-                }
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => backend.conn.give_back(),
                 Ok(Err(e)) => debug!(env = env_name, err = %e, "backend conn not reusable"),
                 Err(_) => debug!(env = env_name, "backend conn reset timed out"),
             }
@@ -153,8 +147,12 @@ where
     loop {
         seq.reset();
         let wait = next_wait(idle_timeout, backend.txn.in_txn, backend.last_statement);
-        let Some(pkt) = within_idle(wait, read_packet(stream, &mut seq)).await else {
-            debug!(env = env_name, "closing idle session");
+        let Some(pkt) = within_idle(wait, &backend.stop, read_packet(stream, &mut seq)).await
+        else {
+            debug!(
+                env = env_name,
+                "closing session: idle, or its env's policy was tightened"
+            );
             return Ok(());
         };
         let pkt = match pkt {
@@ -169,6 +167,10 @@ where
             ))
             .into());
         };
+        let local = match cmd {
+            0x03 => local_answer(backend, &pkt[1..]),
+            _ => None,
+        };
         match cmd {
             0x01 => {
                 debug!(env = env_name, "COM_QUIT");
@@ -182,10 +184,10 @@ where
                 )
                 .await?;
             }
-            0x03 if pkt[1..].eq_ignore_ascii_case(VERSION_COMMENT_PROBE) => {
+            0x03 if local.is_some() => {
                 let started = Instant::now();
-                for p in version_comment_result(status_flags(&backend.txn)) {
-                    write_packet(stream, &mut seq, &p).await?;
+                for p in local.iter().flatten() {
+                    write_packet(stream, &mut seq, p).await?;
                 }
                 AuditEvent::new(
                     env_name,
@@ -262,13 +264,13 @@ where
 enum StartDb {
     /// Named in the handshake.
     Handshake(String),
-    /// See [`BackendManager::start_on_default`].
+    /// See [`crate::mysql_client::BackendManager::start_on_default`].
     Default,
 }
 
 /// The session's backend connection and the transaction state it is in.
 struct Pinned<'a> {
-    conn: SessionConn<'a, BackendManager>,
+    conn: SessionLease<'a>,
     txn: TxnState,
     /// When the backend last ran a statement; bounds idle-in-transaction.
     last_statement: Instant,
@@ -279,6 +281,7 @@ struct Pinned<'a> {
     pending_db: Option<StartDb>,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
+    stop: Stop,
     /// Cleared once a KILL QUERY was sent: if it reached the connection after
     /// the statement ended, the next session must not inherit it.
     reusable: bool,
@@ -336,18 +339,28 @@ where
         last_statement,
         pending_db,
         query_timeout,
+        stop,
         reusable,
         dirty,
     } = backend;
     // Read at error time: the first connect is what records the setting.
-    let manager = conn.manager();
+    let manager = conn.pool().manager();
     // The client's own USE replaces a database still pending, which is
     // cleared only once that USE succeeds: a failed one must not leave later
     // statements on whatever database the connection is on.
     let replaces_pending = pending_db.is_some() && matches!(leaves, Leaves::Database(_));
     let mut ready = Ok(());
     if let Some(start) = pending_db.as_ref().filter(|_| !replaces_pending) {
-        match select_start_db(conn, start, env_name).await {
+        let moved = stop.unless_set(select_start_db(conn, start, env_name));
+        let moved = match moved.await {
+            Some(moved) => moved,
+            None => {
+                // It may have been in the middle of a move.
+                conn.discard();
+                Err(NotSelected::Unavailable(stop.cut_reason(*query_timeout)))
+            }
+        };
+        match moved {
             Ok(warned) => {
                 if let StartDb::Handshake(db) = start {
                     audit_handshake_use(env_name, client_user, db, None, started);
@@ -364,13 +377,25 @@ where
         }
     }
     let checked_out = match ready {
-        Ok(()) => conn.get().await.map_err(|e| e.to_string()),
+        // Not the first checkout, unless the statement is the client's USE.
+        Ok(()) => {
+            let want = match &leaves {
+                Leaves::Database(db) => Some(db.as_str()),
+                _ => None,
+            };
+            match stop.unless_set(conn.get(want)).await {
+                Some(got) => got.map_err(|e| e.to_string()),
+                None => Err(stop.cut_reason(*query_timeout)),
+            }
+        }
         Err(why) => Err(why),
     };
     let conn = match checked_out {
         Ok(c) => c,
         Err(e) => {
-            warn!(env = env_name, err = %e, "pool exhausted / unreachable");
+            if !stop.is_set() {
+                warn!(env = env_name, err = %e, "pool exhausted / unreachable");
+            }
             AuditEvent::new(
                 env_name,
                 client_user,
@@ -384,12 +409,12 @@ where
             // Generic message to the client: the detail (host, schema,
             // mysql_async error) is in the audit log + warn! above, not on
             // the wire where the client could fingerprint the backend.
-            write_packet(
-                stream,
-                seq,
-                &err_packet(ER_INTERNAL, b"HY000", "backend unavailable"),
-            )
-            .await?;
+            let reply = if stop.is_set() {
+                cut_err_packet(stop)
+            } else {
+                err_packet(ER_INTERNAL, b"HY000", "backend unavailable")
+            };
+            write_packet(stream, seq, &reply).await?;
             return Ok(());
         }
     };
@@ -403,18 +428,9 @@ where
     let id = conn.id();
     let expired = std::sync::atomic::AtomicBool::new(false);
     let ran = with_deadline(
-        forward(
-            stream,
-            seq,
-            conn,
-            sql,
-            status_flags(&on_success),
-            &expired,
-            // A write that returns rows has run: its result is relayed whole.
-            // Only asked when a timeout can cut the statement (a second parse).
-            !query_timeout.is_zero() && policy::is_query(sql, &policy::MYSQL_PROFILE),
-        ),
+        forward(stream, seq, conn, sql, status_flags(&on_success), &expired),
         *query_timeout,
+        stop,
         &expired,
         || async {
             let killed = tokio::time::timeout(CANCEL_GRACE, manager.kill_query(id)).await;
@@ -436,8 +452,22 @@ where
     if expired.load(std::sync::atomic::Ordering::Relaxed) {
         *reusable = false;
     }
-    let timeout_reason = || format!("query timeout after {}s", query_timeout.as_secs());
+    let timeout_reason = || stop.cut_reason(*query_timeout);
     let Some(outcome) = ran else {
+        if !expired.load(std::sync::atomic::Ordering::Relaxed) {
+            AuditEvent::new(
+                env_name,
+                client_user,
+                sql,
+                AuditDecision::Error,
+                Some(format!("not sent: {}", timeout_reason())),
+                None,
+                started.elapsed(),
+            )
+            .emit();
+            write_packet(stream, seq, &cut_err_packet(stop)).await?;
+            return Ok(());
+        }
         // Still running after the kill: drop the connection, end the session.
         // No ERR: the dropped relay may have left a partial frame behind.
         let reason = format!("{}; still running on backend", timeout_reason());
@@ -495,7 +525,7 @@ where
             started.elapsed(),
         )
         .emit();
-        write_packet(stream, seq, &timeout_err_packet()).await?;
+        write_packet(stream, seq, &cut_err_packet(stop)).await?;
         return Ok(());
     }
     match outcome {
@@ -570,7 +600,7 @@ enum NotSelected<'a> {
 /// backend only: the caller sends the one reply. Returns whether the
 /// selection left warnings.
 async fn select_start_db<'a>(
-    conn: &mut SessionConn<'_, BackendManager>,
+    conn: &mut SessionLease<'_>,
     start: &'a StartDb,
     env_name: &str,
 ) -> Result<bool, NotSelected<'a>> {
@@ -580,17 +610,21 @@ async fn select_start_db<'a>(
             return Err(NotSelected::Refused(db, None));
         }
     }
-    let manager = conn.manager();
+    let manager = conn.pool().manager();
     // The first checkout has the pool's own timeouts, replacements share ours.
     let unavailable = |e: &dyn std::fmt::Display| NotSelected::Unavailable(e.to_string());
-    conn.get().await.map_err(|e| unavailable(&e))?;
+    let want = match start {
+        StartDb::Handshake(db) => Some(db.as_str()),
+        StartDb::Default => None,
+    };
+    conn.get(want).await.map_err(|e| unavailable(&e))?;
     let deadline = Instant::now() + 2 * RESET_TIMEOUT;
     let mut why = String::new();
-    for _ in 0..=conn.max_size() {
+    for _ in 0..=conn.pool().max_size() {
         if Instant::now() >= deadline {
             break;
         }
-        let c = match timeout_at(deadline, conn.get()).await {
+        let c = match timeout_at(deadline, conn.get(want)).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return Err(unavailable(&format!("{why}; then {e}"))),
             Err(_) => return Err(unavailable(&format!("{why}; then no connection in time"))),
@@ -688,7 +722,14 @@ where
     Ok(())
 }
 
-fn timeout_err_packet() -> Vec<u8> {
+fn cut_err_packet(stop: &Stop) -> Vec<u8> {
+    if stop.is_set() {
+        return err_packet(
+            ER_QUERY_INTERRUPTED,
+            b"70100",
+            "query interrupted: the policy of this env was changed",
+        );
+    }
     err_packet(
         ER_QUERY_TIMEOUT,
         b"HY000",
@@ -727,7 +768,6 @@ async fn forward<S>(
     sql: &str,
     status: u16,
     expired: &std::sync::atomic::AtomicBool,
-    cut: bool,
 ) -> Result<Result<Option<u64>, mysql_async::Error>, RouterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -745,9 +785,15 @@ where
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;
             let mut n: u64 = 0;
+            // A write that returns rows has run: its result is relayed whole.
+            let mut query = None;
+            let mut cut = || {
+                expired.load(std::sync::atomic::Ordering::Relaxed)
+                    && *query.get_or_insert_with(|| policy::is_query(sql, &policy::MYSQL_PROFILE))
+            };
             loop {
                 match qr.next().await {
-                    Ok(Some(_)) if cut && expired.load(std::sync::atomic::Ordering::Relaxed) => {}
+                    Ok(Some(_)) if cut() => {}
                     Ok(Some(row)) => {
                         write_packet(stream, seq, &wire::row_text_packet(&row)).await?;
                         n += 1;
@@ -756,7 +802,7 @@ where
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            if cut && expired.load(std::sync::atomic::Ordering::Relaxed) {
+            if cut() {
                 return Ok(Ok(None));
             }
             write_packet(stream, seq, &wire::eof_packet(status)).await?;
@@ -785,17 +831,43 @@ const VERSION_COMMENT_PROBE: &[u8] = b"select @@version_comment limit 1";
 const DOLLAR_PROBE: &[u8] = b"select $$";
 const DOLLAR_PROBE_ERR: &str = "Unknown column '$$' in 'field list'";
 
-fn version_comment_result(status: u16) -> [Vec<u8>; 5] {
-    let col = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING)
-        .with_name(b"@@version_comment")
-        .with_character_set(255)
-        .with_column_length(44);
-    let mut row = Vec::new();
-    write_lenenc_int(&mut row, b"middleWHERE".len() as u64);
-    row.extend_from_slice(b"middleWHERE");
+/// If `sql` is exactly `SELECT DATABASE()`, the column name it gets: the
+/// expression as written.
+fn database_probe(sql: &[u8]) -> Option<&[u8]> {
+    let sql = sql.trim_ascii();
+    let sql = sql.strip_suffix(b";").unwrap_or(sql);
+    sql.eq_ignore_ascii_case(b"SELECT DATABASE()")
+        .then(|| &sql[b"SELECT ".len()..])
+}
+
+/// The result of a query answered without the backend.
+fn local_answer(backend: &Pinned<'_>, sql: &[u8]) -> Option<[Vec<u8>; 5]> {
+    let status = status_flags(&backend.txn);
+    if sql.eq_ignore_ascii_case(VERSION_COMMENT_PROBE) {
+        let col = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING)
+            .with_name(b"@@version_comment")
+            .with_character_set(255)
+            .with_column_length(44);
+        let mut row = Vec::new();
+        write_lenenc_int(&mut row, b"middleWHERE".len() as u64);
+        row.extend_from_slice(b"middleWHERE");
+        return Some(one_value_result(&col, row, status));
+    }
+    // The `mysql` CLI asks this before its own USE. Forwarding it would take a
+    // connection that is on none, for the USE to move right after.
+    let name = database_probe(sql)?;
+    if !matches!(backend.pending_db, Some(StartDb::Default)) {
+        return None;
+    }
+    let col = backend.conn.pool().manager().starts_on_none()?;
+    // 0xFB: NULL.
+    Some(one_value_result(&col.with_name(name), vec![0xFB], status))
+}
+
+fn one_value_result(col: &mysql_async::Column, row: Vec<u8>, status: u16) -> [Vec<u8>; 5] {
     [
         wire::column_count_packet(1),
-        wire::column_def_packet(&col),
+        wire::column_def_packet(col),
         wire::eof_packet(status),
         row,
         wire::eof_packet(status),
@@ -836,6 +908,31 @@ fn err_packet(code: u16, sqlstate: &[u8; 5], msg: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_database_probe_is_answered_here() {
+        for (sql, name) in [
+            ("SELECT DATABASE()", "DATABASE()"),
+            (" select database() ;", "database() "),
+            ("SELECT DATABASE();\n", "DATABASE()"),
+        ] {
+            let got = database_probe(sql.as_bytes());
+            assert_eq!(got.is_some(), !name.ends_with(' '), "{sql:?}");
+            if let Some(got) = got {
+                assert_eq!(got, name.as_bytes());
+            }
+        }
+        for sql in [
+            "SELECT DATABASE() d",
+            "SELECT  DATABASE()",
+            "SELECT DATABASE();;",
+            "SELECT DATABASE(), 1",
+            "SELECT SCHEMA()",
+            "",
+        ] {
+            assert_eq!(database_probe(sql.as_bytes()), None, "{sql:?}");
+        }
+    }
 
     #[test]
     fn use_statement_quotes_and_validates() {

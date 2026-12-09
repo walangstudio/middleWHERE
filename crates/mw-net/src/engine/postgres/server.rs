@@ -20,7 +20,7 @@ use super::binary;
 use super::client::{PgManager, PgPool};
 use super::proto::{self, PgProtoError, Startup};
 use crate::engine::EngineError;
-use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, CANCEL_GRACE};
+use crate::idle::{next_wait, with_deadline, within_idle, SessionLimits, Stop, CANCEL_GRACE};
 use crate::session_conn::SessionConn;
 
 type PinnedConn<'a> = SessionConn<'a, PgManager>;
@@ -692,6 +692,8 @@ struct BackendFailure {
     state: Option<String>,
     reason: String,
     lost: Option<&'static str>,
+    /// The session was told to stop before anything was sent.
+    stopped: bool,
 }
 
 /// Whether the session's backend connection is lost: closed, or any other
@@ -702,6 +704,8 @@ fn connection_lost(e: &tokio_postgres::Error, client: &tokio_postgres::Client) -
     e.is_closed() || e.as_db_error().is_none() || client.is_closed()
 }
 
+const POLICY_CHANGED: &str = "terminating connection: the policy of this env was changed";
+
 /// Ask the backend to Parse+Describe the statement so we can report accurate
 /// ParameterDescription / RowDescription to the client (pgjdbc caches these
 /// for server-side prepared-statement reuse and then sends no further
@@ -711,6 +715,7 @@ async fn backend_describe(
     sql: &str,
     param_oids: &[u32],
     query_timeout: Duration,
+    stop: &Stop,
 ) -> Result<(Vec<i32>, Vec<(String, i32)>), BackendFailure> {
     // The client's declared types, as the backend should see them; 0 and
     // non-builtin OIDs go through as-is.
@@ -733,6 +738,7 @@ async fn backend_describe(
         state: None,
         reason: format!("pool: {e}"),
         lost: None,
+        stopped: false,
     })?;
     // Under the query timeout too: a prepare can wait on a lock.
     let expired = std::sync::atomic::AtomicBool::new(false);
@@ -740,17 +746,24 @@ async fn backend_describe(
     let prepared = with_deadline(
         client.prepare_typed(sql, &types),
         query_timeout,
+        stop,
         &expired,
         || cancel_backend(manager, cancel),
     )
     .await
-    .ok_or_else(|| BackendFailure {
-        state: Some(SQLSTATE_QUERY_CANCELED.into()),
-        reason: format!(
-            "query timeout after {}s; still running on backend",
-            query_timeout.as_secs()
-        ),
-        lost: Some(SQLSTATE_QUERY_CANCELED),
+    .ok_or_else(|| {
+        let sent = expired.load(std::sync::atomic::Ordering::Relaxed);
+        let why = stop.cut_reason(query_timeout);
+        BackendFailure {
+            state: Some(SQLSTATE_QUERY_CANCELED.into()),
+            reason: if sent {
+                format!("{why}; still running on backend")
+            } else {
+                format!("not sent: {why}")
+            },
+            lost: Some(SQLSTATE_QUERY_CANCELED),
+            stopped: !sent,
+        }
     })?;
     let described = prepared
         .map_err(|e| {
@@ -760,6 +773,7 @@ async fn backend_describe(
                 reason,
                 // Prepare runs nothing: safe to reconnect and retry.
                 lost: connection_lost(&e, client).then_some(SQLSTATE_CONNECTION_FAILURE),
+                stopped: false,
             }
         })
         .map(|stmt| {
@@ -866,6 +880,7 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     let ran = with_deadline(
         run_query(client, &forward),
         backend.query_timeout,
+        &backend.stop,
         &expired,
         || cancel_backend(manager, cancel),
     )
@@ -874,9 +889,14 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     if expired.load(std::sync::atomic::Ordering::Relaxed) {
         backend.reusable = false;
     }
-    let timeout_reason = || format!("query timeout after {}s", backend.query_timeout.as_secs());
+    let timeout_reason = || backend.stop.cut_reason(backend.query_timeout);
     let Some(ran) = ran else {
-        let reason = format!("{}; still running on backend", timeout_reason());
+        let sent = expired.load(std::sync::atomic::Ordering::Relaxed);
+        let reason = if sent {
+            format!("{}; still running on backend", timeout_reason())
+        } else {
+            format!("not sent: {}", timeout_reason())
+        };
         warn!(env = env_name, "{reason}");
         AuditEvent::new(
             env_name,
@@ -892,13 +912,19 @@ async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
             stream,
             &proto::fatal_response(
                 SQLSTATE_QUERY_CANCELED,
-                "canceling statement due to query timeout",
+                if backend.stop.is_set() {
+                    POLICY_CHANGED
+                } else {
+                    "canceling statement due to query timeout"
+                },
             ),
         )
         .await;
-        return Err(EngineError::Backend(
-            "query timeout: backend did not stop".into(),
-        ));
+        return Err(if sent {
+            EngineError::Backend("backend did not stop the statement".into())
+        } else {
+            EngineError::Stopped
+        });
     };
     // COMMIT of a failed transaction is a rollback; say so, as Postgres does.
     // The tag otherwise comes from the SQL text, which would claim "COMMIT".
@@ -1027,6 +1053,7 @@ struct Pinned<'a> {
     last_statement: std::time::Instant,
     /// Cancel a statement after this long; zero never does.
     query_timeout: Duration,
+    stop: Stop,
     /// Cleared when the next session must not get this connection: a cancel
     /// was sent (Postgres may apply it to a later statement), or a prepare
     /// failed (tokio-postgres then leaves its named statement on the server,
@@ -1108,6 +1135,7 @@ pub async fn serve(
         txn: TxnState::default(),
         last_statement: std::time::Instant::now(),
         query_timeout: limits.query,
+        stop: limits.stop,
         reusable: true,
     };
     let result = session_loop(
@@ -1175,7 +1203,11 @@ async fn session_loop(
     // effort: a backend that's down fails the first statement instead.
     // Postgres refuses the connection when it can't apply the startup
     // settings; so does the proxy, rather than run without them.
-    let client = match backend.conn.get().await {
+    let Some(got) = backend.stop.unless_set(backend.conn.get()).await else {
+        let _ = proto::write_raw(stream, &proto::fatal_response("57P01", POLICY_CHANGED)).await;
+        return Err(EngineError::Stopped);
+    };
+    let client = match got {
         Ok(c) => c,
         Err(e) => {
             warn!(env = env_name, err = %e, "pg backend unavailable at session start");
@@ -1188,6 +1220,9 @@ async fn session_loop(
         }
     };
     for (name, value) in settings {
+        if backend.stop.is_set() {
+            return Err(EngineError::Stopped);
+        }
         // Same gate and audit as a client's own SET.
         let started = std::time::Instant::now();
         let sql = format!("SET {name} = {}", quote_lit(value));
@@ -1227,19 +1262,23 @@ async fn session_loop(
 
     loop {
         let wait = next_wait(idle_timeout, backend.txn.in_txn, backend.last_statement);
-        let Some(msg) = within_idle(wait, proto::read_message(stream)).await else {
-            info!(env = env_name, "closing idle session");
+        let Some(msg) = within_idle(wait, &backend.stop, proto::read_message(stream)).await else {
+            info!(
+                env = env_name,
+                "closing session: idle, or its env's policy was tightened"
+            );
             // As Postgres's own idle timeouts say it. Best effort: the
             // client may be gone already.
             // Bounded: a client that stopped reading must not hold the
             // session (and its locks) open.
-            let state = if backend.txn.in_txn { "25P03" } else { "57P05" };
+            let (state, why) = match backend.txn.in_txn {
+                _ if backend.stop.is_set() => ("57P01", POLICY_CHANGED),
+                true => ("25P03", "terminating idle session"),
+                false => ("57P05", "terminating idle session"),
+            };
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
-                proto::write_raw(
-                    stream,
-                    &proto::fatal_response(state, "terminating idle session"),
-                ),
+                proto::write_raw(stream, &proto::fatal_response(state, why)),
             )
             .await;
             return Ok(());
@@ -1309,6 +1348,7 @@ async fn session_loop(
                     &forward,
                     &m.param_oids,
                     backend.query_timeout,
+                    &backend.stop,
                 )
                 .await
                 {
@@ -1327,6 +1367,7 @@ async fn session_loop(
                         state,
                         reason,
                         lost,
+                        stopped,
                     }) => {
                         // A pool error checked nothing out: nothing to retire.
                         if backend.conn.current().is_some() {
@@ -1347,8 +1388,16 @@ async fn session_loop(
                             std::time::Duration::ZERO,
                         )
                         .emit();
-                        let (frame, lost) =
-                            failure_frame(state.as_deref(), lost, "statement parse failed");
+                        let text = if backend.stop.is_set() {
+                            POLICY_CHANGED
+                        } else {
+                            "statement parse failed"
+                        };
+                        let (frame, lost) = failure_frame(state.as_deref(), lost, text);
+                        if stopped {
+                            let _ = proto::write_raw(stream, &frame).await;
+                            return Err(EngineError::Stopped);
+                        }
                         proto::write_raw(stream, &frame).await?;
                         if lost {
                             return Err(EngineError::Backend("backend connection lost".into()));

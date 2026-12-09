@@ -511,39 +511,51 @@ pub(crate) fn ensure_admins_group() -> Result<()> {
     Ok(())
 }
 
-/// Add the human operator (`$SUDO_USER` — whoever ran `sudo mwsqlctl init`) to
-/// `middlewhere-admins` so they can drive the control channel without sudo. Run
-/// as raw root (`operator` is `None`) it prints the manual command instead.
-/// Either way the operator must re-login for the new group to take effect.
-#[cfg(target_os = "linux")]
-pub(crate) fn add_operator_to_admins(operator: Option<&str>) -> Result<()> {
+/// `init --admin <user>`: let an account drive the control channel without
+/// elevation. The group must exist.
+pub(crate) fn add_admin(user: &str) -> Result<()> {
     let group = crate::installer::ADMIN_GROUP;
-    match operator {
-        Some(user) => {
-            let status = Command::new("usermod")
-                .args(["-aG", group, user])
-                .status()
-                .context("run usermod")?;
-            if !status.success() {
-                bail!(
-                    "usermod -aG {group} {user} failed (exit {:?})",
-                    status.code()
-                );
-            }
-            println!("Added {user} to {group} — log out and back in for it to take effect.");
+    if cfg!(target_os = "linux") {
+        run_cmd("usermod", &["-aG", group, user])?;
+    } else if cfg!(windows) {
+        let out = Command::new("net.exe")
+            .args(["localgroup", group, user, "/add"])
+            .output()
+            .context("run net.exe")?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && !already_member(&why, user) {
+            bail!("add {user} to {group}: {}", why.trim());
         }
-        None => {
-            println!(
-                "\nRan as root with no SUDO_USER, so no login account was added to \
-                 {group}.\nTo reach the control channel without sudo, run then re-login:\n  \
-                 sudo usermod -aG {group} <your-user>"
-            );
-        }
+    } else {
+        // macOS: init only prints its steps there, and the group is one of them.
+        println!("\n# ---- then, for --admin ----");
+        println!("sudo dscl . -append /Groups/{group} GroupMembership '{user}'");
+        return Ok(());
     }
+    println!(
+        "{user} can administer every env from the next login on. Treat that account like \
+         root: never run an AI agent as it."
+    );
     Ok(())
 }
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn add_operator_to_admins(_operator: Option<&str>) -> Result<()> {
+
+/// `net localgroup /add` on a member, in any language: `System error 1378 ...`.
+fn already_member(stderr: &str, user: &str) -> bool {
+    // Other errors repeat the name, which may have the number in it.
+    stderr
+        .replace(user, "")
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|n| n == "1378")
+}
+
+/// The name goes into a command line, and into a printed one on macOS.
+pub(crate) fn validate_admin(user: &str) -> Result<()> {
+    let ok = !user.is_empty()
+        && !user.starts_with(['-', '/'])
+        && !user.contains(|c: char| c.is_control() || "'\"`$;&|<>".contains(c));
+    if !ok {
+        bail!("--admin {user:?} is not an account name");
+    }
     Ok(())
 }
 
@@ -551,23 +563,10 @@ pub(crate) fn add_operator_to_admins(_operator: Option<&str>) -> Result<()> {
 
 /// Write the hardened (fixed-user) unit and `enable --now` on Linux when root;
 /// otherwise print the artifact + operator steps so the operator can apply it
-/// (macOS launchd / Windows service / a non-root run). `exec_path` defaults to
-/// the `mwsqld` sibling of this executable.
-pub(crate) fn install_and_enable_service(
-    service_name: &str,
-    exec_path: Option<&Path>,
-    state_dir: &Path,
-) -> Result<()> {
-    let exec = match exec_path {
-        Some(p) => p.to_path_buf(),
-        None => ops::default_daemon_path()?,
-    };
-    let params = InstallParams::new(
-        service_name,
-        exec.to_string_lossy().to_string(),
-        state_dir.to_string_lossy().to_string(),
-    );
-    let art = ops::build_service_artifact(&params, true)?;
+/// (macOS launchd / Windows service / a non-root run).
+pub(crate) fn install_and_enable_service(params: &InstallParams) -> Result<()> {
+    let service_name = params.service_name.as_str();
+    let art = ops::build_service_artifact(params, true)?;
 
     if cfg!(target_os = "linux") && is_root() {
         let unit_path = PathBuf::from(format!("/etc/systemd/system/{service_name}.service"));
@@ -579,12 +578,12 @@ pub(crate) fn install_and_enable_service(
         println!("\nFor raw `sudo mwsqlctl` commands against this deployment, export once:");
         println!(
             "  export MW_STATE_DIR={} MW_FILE_KEYSTORE=1",
-            state_dir.display()
+            params.state_dir
         );
     } else if cfg!(windows) && is_admin() {
         // Elevated already (UAC relaunch or an admin shell): run the generated
         // PowerShell registration for real instead of printing it.
-        register_windows_service(&art.artifact, service_name)?;
+        register_windows_service(&art.artifact, params)?;
         println!("\nService {service_name} installed and started.");
         println!("Inspect:  sc.exe query {service_name}");
     } else {
@@ -599,15 +598,23 @@ pub(crate) fn install_and_enable_service(
 /// otherwise print) and start the service. Idempotent-ish: a re-run where the
 /// service already exists surfaces the script's error.
 #[cfg(windows)]
-fn register_windows_service(script: &str, service_name: &str) -> Result<()> {
+fn register_windows_service(script: &str, params: &InstallParams) -> Result<()> {
+    let service_name = params.service_name.as_str();
     // Idempotent: if the service already exists, don't re-run `sc create` (which
-    // would fail) — just make sure it's started.
-    let exists = Command::new("sc.exe")
-        .args(["query", service_name])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if exists {
+    // would fail) - just make sure it's started, if it runs the checked binary.
+    if let Some(exe) = crate::exec_path::registered(service_name)? {
+        if !exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&params.exec_path)
+        {
+            bail!(
+                "the {service_name} service runs {}, not {}. Remove it and run init again; \
+                 the config is kept (PowerShell, as administrator):\n  \
+                 Stop-Service {service_name}\n  sc.exe delete {service_name}",
+                exe.display(),
+                params.exec_path,
+            );
+        }
         println!("Service {service_name} already registered — ensuring it is started.");
         let _ = Command::new("sc.exe")
             .args(["start", service_name])
@@ -626,7 +633,7 @@ fn register_windows_service(script: &str, service_name: &str) -> Result<()> {
     Ok(())
 }
 #[cfg(not(windows))]
-fn register_windows_service(_script: &str, _service_name: &str) -> Result<()> {
+fn register_windows_service(_script: &str, _params: &InstallParams) -> Result<()> {
     Ok(())
 }
 
@@ -763,6 +770,19 @@ pub(crate) fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_a_member_again_is_no_failure() {
+        assert!(already_member(
+            "System error 1378 has occurred.\r\n\r\nThe specified account name is already a member\r\n",
+            "ops"
+        ));
+        assert!(!already_member("System error 1376 has occurred.", "ops"));
+        assert!(!already_member(
+            "There is no such global user or group: team-1378.",
+            "team-1378"
+        ));
+    }
 
     #[test]
     fn service_name_validation_rejects_unsafe_names() {

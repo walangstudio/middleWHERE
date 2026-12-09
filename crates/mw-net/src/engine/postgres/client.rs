@@ -85,8 +85,19 @@ impl PgManager {
         // client_encoding to UTF8 at startup.)
         // DateStyle too: the greeting advertises ISO, and binary results are
         // encoded from ISO text. Clients may still SET it for their session.
-        pin_session(&client).await?;
+        self.pin_session(&client).await?;
         Ok(client)
+    }
+
+    /// [`BackendOpts::read_only`] makes the session's transactions read-only,
+    /// should a write pass the firewall.
+    async fn pin_session(&self, client: &Client) -> Result<(), tokio_postgres::Error> {
+        let mut pin =
+            "SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'".to_string();
+        if self.opts.read_only {
+            pin += "; SET default_transaction_read_only = on";
+        }
+        client.batch_execute(&pin).await
     }
 
     /// Make a session's connection fit for the next session (outside a
@@ -120,7 +131,7 @@ impl PgManager {
                 "a statement was prepared through SQL",
             ));
         }
-        pin_session(client).await?;
+        self.pin_session(client).await?;
         Ok(())
     }
 
@@ -155,12 +166,6 @@ where
     let mut eof = [0u8; 1];
     let _ = s.read(&mut eof).await;
     Ok(())
-}
-
-async fn pin_session(client: &Client) -> Result<(), tokio_postgres::Error> {
-    client
-        .batch_execute("SET standard_conforming_strings = on; SET DateStyle = 'ISO, MDY'")
-        .await
 }
 
 pub type PgPool = Pool<PgManager>;

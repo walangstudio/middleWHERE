@@ -1,4 +1,5 @@
-//! One backend connection per client session.
+//! One backend connection per client session, for Postgres. MySQL's is
+//! [`crate::mysql_pool::SessionLease`], with the same rules.
 //!
 //! A client's `USE`, `SET`, `BEGIN`, temp tables and locks live on the backend
 //! connection. Sharing pooled connections per statement leaked that state to

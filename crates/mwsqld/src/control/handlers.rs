@@ -590,14 +590,33 @@ async fn set_policy_req(
         Ok(c) => c,
         Err(e) => return fail(peer, "set_policy", &env, e),
     };
-    match cfg.envs.get(&env) {
-        Some(e) => {
-            let new_policy = e.policy.clone();
-            if let Err(err) = daemon.apply_swap_policy(&env, new_policy).await {
-                return persisted_but_apply_failed(peer, "set_policy", &env, &env, err);
-            }
+    let Some(e) = cfg.envs.get(&env) else {
+        return fail_msg(peer, "set_policy", &env, "env vanished after save");
+    };
+    if !daemon.has_env(&env).await {
+        let err = anyhow::anyhow!("env {env} is not being served");
+        return persisted_but_apply_failed(peer, "set_policy", &env, &env, err);
+    }
+    match daemon.apply_policy(&cfg, e, &env).await {
+        Ok(0) => {}
+        Ok(n) => {
+            let msg = format!(
+                "{SAVED_BUT} {n} session(s) did not end cleanly: a request they sent before \
+                 the change may still be running on the server. The new policy is live, and \
+                 every session from before is closed."
+            );
+            return fail_msg(peer, "set_policy", &env, &msg);
         }
-        None => return fail_msg(peer, "set_policy", &env, "env vanished after save"),
+        Err(err) if daemon.has_env(&env).await => {
+            return persisted_but_apply_failed(peer, "set_policy", &env, &env, err);
+        }
+        Err(err) => {
+            let msg = format!(
+                "{SAVED_BUT} env {env} could not be brought up with the new policy, so it was \
+                 stopped (restart mwsqld once fixed): {err:#}"
+            );
+            return fail_msg(peer, "set_policy", &env, &msg);
+        }
     }
     admin_event(peer, "set_policy", &env, Decision::Allow, None).emit();
     Response::Ok

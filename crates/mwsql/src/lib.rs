@@ -144,6 +144,20 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn mysql_opts(env_name: &str, cred: &StoredCred, database: Option<&str>) -> mysql_async::Opts {
+    mysql_async::OptsBuilder::default()
+        .ip_or_hostname(cred.host.clone())
+        .tcp_port(cred.port)
+        .user(Some(env_name))
+        .pass(Some(cred.token.clone()))
+        .db_name(database)
+        // The default logs in again at the path the database reports as its
+        // socket, on this host: whoever listens there gets the token.
+        .prefer_socket(false)
+        .stmt_cache_size(0)
+        .into()
+}
+
 /// Connect as `env_name` with the stored token, run `sql`, render results.
 /// The wrapper sends SQL verbatim — the daemon's policy engine is the gate.
 pub async fn run_sql_as(
@@ -153,18 +167,11 @@ pub async fn run_sql_as(
     sql: &str,
 ) -> Result<String> {
     use mysql_async::prelude::Queryable;
-    use mysql_async::{Conn, OptsBuilder, Value};
+    use mysql_async::{Conn, Value};
 
-    let mut b = OptsBuilder::default()
-        .ip_or_hostname(cred.host.clone())
-        .tcp_port(cred.port)
-        .user(Some(env_name.to_string()))
-        .pass(Some(cred.token.clone()))
-        .stmt_cache_size(0);
-    if let Some(db) = database {
-        b = b.db_name(Some(db.to_string()));
-    }
-    let mut conn = Conn::new(b).await.with_context(|| "connect to proxy")?;
+    let mut conn = Conn::new(mysql_opts(env_name, cred, database))
+        .await
+        .with_context(|| "connect to proxy")?;
     let mut qr = conn
         .query_iter(sql.to_string())
         .await
@@ -250,6 +257,16 @@ fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_follows_the_servers_socket_path() {
+        let cred = StoredCred {
+            token: "t".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        assert!(!mysql_opts("e", &cred, Some("d")).prefer_socket());
+    }
 
     #[test]
     fn file_store_roundtrip() {

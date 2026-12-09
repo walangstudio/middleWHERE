@@ -158,6 +158,9 @@ impl BastionSession {
             // Every channel shares this socket: Nagle delays one session's
             // small packets behind another's.
             nodelay: true,
+            // At most this much per round trip. russh's 2 MiB halves the speed
+            // of a large result at 280 ms. It buffers 100 packets either way.
+            window_size: 8 * 1024 * 1024,
             ..Default::default()
         });
         let captured = Arc::new(RwLock::new(None));
@@ -586,7 +589,8 @@ impl Drop for LocalForward {
 }
 
 /// Bind a local listener on 127.0.0.1:0 and start forwarding accepted conns
-/// through `slot`'s SSH session to `(target_host, target_port)`.
+/// through `slot`'s SSH session to `(target_host, target_port)`. Only this
+/// daemon's own: see [`crate::local_peer`].
 pub async fn start_local_forward(
     slot: Arc<BastionSlot>,
     target_host: String,
@@ -596,13 +600,24 @@ pub async fn start_local_forward(
     let local_port = listener.local_addr()?.port();
     let task = tokio::spawn(async move {
         loop {
-            let (mut client_sock, _peer) = match listener.accept().await {
+            let (mut client_sock, peer) = match listener.accept().await {
                 Ok(x) => x,
                 Err(e) => {
                     warn!(err = %e, "forwarder accept failed; exiting loop");
                     return;
                 }
             };
+            match crate::local_peer::is_ours(&client_sock) {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(%peer, "refused a connection to the tunnel: not this daemon's");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(%peer, err = %e, "refused a connection to the tunnel: owner unknown");
+                    continue;
+                }
+            }
             let slot = slot.clone();
             let target_host = target_host.clone();
             tokio::spawn(async move {

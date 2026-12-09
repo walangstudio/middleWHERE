@@ -6,7 +6,8 @@ use mw_core::config::{ClientAuth, Policy};
 use mw_core::secret::SecretStr;
 use mw_core::token::{double_sha1, native_response};
 use mw_net::framing::{read_packet, write_packet, SequenceCounter};
-use mw_net::mysql_client::{build_pool, BackendOpts};
+use mw_net::mysql_client::BackendOpts;
+use mw_net::mysql_pool::build_pool;
 use mw_net::mysql_server::{handshake, testing};
 use mw_net::router::serve_session;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -15,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 /// A pool pointing at an unreachable backend. The post-handshake tests here
 /// only exercise COM_PING / COM_QUIT, which `serve_session` answers without
 /// ever borrowing from the pool, so it is never connected.
-fn dead_pool() -> mw_net::mysql_client::BackendPool {
+fn dead_pool() -> mw_net::mysql_pool::BackendPool {
     build_pool(
         BackendOpts {
             host: "127.0.0.1".into(),
@@ -24,6 +25,7 @@ fn dead_pool() -> mw_net::mysql_client::BackendPool {
             password: SecretStr::new("x"),
             database: None,
             reset_on_release: false,
+            read_only: false,
         },
         1,
     )

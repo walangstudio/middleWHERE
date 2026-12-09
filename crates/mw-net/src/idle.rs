@@ -18,25 +18,88 @@ use std::time::Duration;
 // ponytail: fixed bound per frame, make it configurable if slow links need more.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// A session's time limits; zero disables each.
-#[derive(Debug, Clone, Copy, Default)]
+/// Tells the sessions of an env to end now, because its policy was tightened:
+/// once it is set, nothing more is sent to the backend for them. One per accept
+/// loop, shared by its sessions.
+#[derive(Debug, Clone)]
+pub struct Stop {
+    set: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    /// Held for reading by every running statement.
+    running: std::sync::Arc<tokio::sync::RwLock<()>>,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Self {
+            set: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
+            running: Default::default(),
+        }
+    }
+}
+
+impl Stop {
+    pub fn set(&self) {
+        self.set.send_replace(true);
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.set.borrow()
+    }
+
+    pub async fn wait(&self) {
+        // Never closed: `self` holds the sender.
+        let _ = self.set.subscribe().wait_for(|set| *set).await;
+    }
+
+    /// `fut`, or `None` as soon as this is set. `fut` is dropped, so only for
+    /// what leaves nothing running: a session waiting for its connection.
+    pub async fn unless_set<T>(&self, fut: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.wait() => None,
+            out = fut => Some(out),
+        }
+    }
+
+    /// Wait until the running statements have been cancelled. A session that
+    /// ends sooner frees its locks, and a write waiting for them completes
+    /// before its cancel arrives.
+    async fn others_cancelled(&self) {
+        let _ = tokio::time::timeout(CANCEL_GRACE, self.running.write()).await;
+    }
+
+    /// Why a statement was cut, for the audit log.
+    pub fn cut_reason(&self, limit: Duration) -> String {
+        if self.is_set() {
+            "the env's policy was tightened".into()
+        } else {
+            format!("query timeout after {}s", limit.as_secs())
+        }
+    }
+}
+
+/// What limits a session; zero disables each time.
+#[derive(Debug, Clone, Default)]
 pub struct SessionLimits {
     /// Close the session after this long without a command.
     pub idle: Duration,
     /// Cancel a statement on the backend after this long.
     pub query: Duration,
+    pub stop: Stop,
 }
 
 /// How long a statement may keep running after its cancel was sent.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
-/// Run a backend statement under `limit`. On expiry, set `expired`, run
-/// `cancel`, then keep polling the SAME future for [`CANCEL_GRACE`]: dropping
-/// it mid-exchange would leave the backend connection unusable. `None` means
-/// the statement was still running after that.
+/// Run a backend statement under `limit` and `stop`. On either, set `expired`,
+/// run `cancel`, then keep polling the SAME future for [`CANCEL_GRACE`]:
+/// dropping it mid-exchange would leave the backend connection unusable.
+/// `None` means the statement was still running after that, or, with
+/// `expired` unset, that `stop` came first and nothing was sent.
 pub async fn with_deadline<F, C>(
     fut: F,
     limit: Duration,
+    stop: &Stop,
     expired: &std::sync::atomic::AtomicBool,
     cancel: impl FnOnce() -> C,
 ) -> Option<F::Output>
@@ -45,12 +108,16 @@ where
     C: Future<Output = ()>,
 {
     let mut fut = std::pin::pin!(fut);
-    if limit.is_zero() {
-        return Some(fut.await);
+    let _running = stop.running.read().await;
+    if stop.is_set() {
+        return None;
     }
     tokio::select! {
+        // The statement first: what is cancelled below has been sent.
+        biased;
         out = &mut fut => return Some(out),
-        _ = tokio::time::sleep(limit) => {}
+        _ = stop.wait() => {}
+        _ = tokio::time::sleep(limit), if !limit.is_zero() => {}
     }
     expired.store(true, std::sync::atomic::Ordering::Relaxed);
     // Keep polling while the cancel is sent: the grace starts now, not after.
@@ -81,17 +148,23 @@ pub fn reaper_interval(min_idle_timeout: Duration) -> Duration {
     (min_idle_timeout / 2).clamp(Duration::from_secs(1), Duration::from_secs(60))
 }
 
-/// Await `fut`, or give up after `idle` (zero waits forever). Wraps the read
+/// Await `fut`, or give up after `idle` (zero waits forever) or on `stop`,
+/// which wins over a command that has already arrived. Wraps the read
 /// of a client's next command: an idle session would otherwise hold its pinned
 /// backend connection, one of max_pool, indefinitely.
 pub async fn within_idle<T>(
     idle: Duration,
+    stop: &Stop,
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    if idle.is_zero() {
-        Some(fut.await)
-    } else {
-        tokio::time::timeout(idle, fut).await.ok()
+    tokio::select! {
+        biased;
+        _ = stop.wait() => {
+            stop.others_cancelled().await;
+            None
+        }
+        out = fut => Some(out),
+        _ = tokio::time::sleep(idle), if !idle.is_zero() => None,
     }
 }
 
@@ -114,13 +187,14 @@ mod tests {
     /// The future is polled to completion after the cancel, not dropped.
     #[tokio::test(start_paused = true)]
     async fn deadline_cancels_then_keeps_polling() {
+        let stop = Stop::default();
         let expired = std::sync::atomic::AtomicBool::new(false);
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let slow = async {
             tokio::time::sleep(Duration::from_secs(3)).await;
             7
         };
-        let out = with_deadline(slow, Duration::from_secs(1), &expired, || async {
+        let out = with_deadline(slow, Duration::from_secs(1), &stop, &expired, || async {
             cancelled.store(true, std::sync::atomic::Ordering::Relaxed)
         })
         .await;
@@ -132,13 +206,48 @@ mod tests {
 
         let expired = std::sync::atomic::AtomicBool::new(false);
         let stuck = std::future::pending::<()>();
-        let out = with_deadline(stuck, Duration::from_secs(1), &expired, || async {}).await;
+        let out = with_deadline(stuck, Duration::from_secs(1), &stop, &expired, || async {}).await;
         assert!(out.is_none(), "still running after the grace");
 
         let expired = std::sync::atomic::AtomicBool::new(false);
-        let out = with_deadline(async { 1 }, Duration::ZERO, &expired, || async {}).await;
+        let out = with_deadline(async { 1 }, Duration::ZERO, &stop, &expired, || async {}).await;
         assert_eq!(out, Some(1));
         assert!(!expired.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Once set, a command that has already arrived is not read and a
+    /// statement is never polled, so nothing is sent. A running one is
+    /// cancelled, with no query timeout too.
+    #[tokio::test(start_paused = true)]
+    async fn stop_sends_nothing_and_cancels_what_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let stop = Stop::default();
+        let expired = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let run = with_deadline(
+            std::future::pending::<()>(),
+            Duration::ZERO,
+            &stop,
+            &expired,
+            || async { cancelled.store(true, Relaxed) },
+        );
+        // The idle session waits for the running one's cancel.
+        let idle = async {
+            stop.set();
+            let next = within_idle(Duration::ZERO, &stop, async { 1 }).await;
+            assert!(next.is_none() && cancelled.load(Relaxed));
+        };
+        let (out, _) = tokio::join!(run, idle);
+        assert!(out.is_none() && expired.load(Relaxed) && cancelled.load(Relaxed));
+
+        for limit in [Duration::ZERO, Duration::from_secs(9)] {
+            let expired = AtomicBool::new(false);
+            let sent = AtomicBool::new(false);
+            let send = async { sent.store(true, Relaxed) };
+            let out = with_deadline(send, limit, &stop, &expired, || async {}).await;
+            assert!(out.is_none() && !sent.load(Relaxed) && !expired.load(Relaxed));
+            assert!(within_idle(limit, &stop, async { 1 }).await.is_none());
+        }
     }
 
     /// A client that never drains its socket can't hold the session forever.

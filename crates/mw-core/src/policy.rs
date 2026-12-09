@@ -16,7 +16,7 @@ use core::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, ObjectName, OneOrManyWithParens, Query, SetExpr, Statement, TableFactor,
-    TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor,
+    TransactionAccessMode, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -36,7 +36,7 @@ pub struct PolicyProfile {
     safe_set_vars: &'static [&'static str],
     /// Text the backend executes but sqlparser reads as a comment. Checked on
     /// the tokens before parsing; the AST can't see it.
-    hidden_code: fn(&[Token]) -> bool,
+    hidden_code: fn(&[Token]) -> Option<&'static str>,
     /// Client charsets the session may switch to. See [`MYSQL_CHARSETS`].
     safe_charsets: &'static [&'static str],
     /// `x.f` and `(x).f` call the function `f` when `x` has no such column.
@@ -70,28 +70,40 @@ pub struct PolicyProfile {
 /// - `INTO@a`: a keyword and a variable to MySQL;
 /// - `1.5INTO`: a number and a keyword to MySQL;
 /// - `1e5L`: the L is sqlparser's number suffix, to MySQL it starts a word.
-fn mysql_hidden_code(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| match t {
+fn mysql_hidden_code(tokens: &[Token]) -> Option<&'static str> {
+    tokens.iter().enumerate().find_map(|(i, t)| match t {
         Token::Whitespace(Whitespace::MultiLineComment(c)) => {
-            c.starts_with('!')
-                || c.starts_with("M!")
-                || c.contains("/*")
-                || (c.starts_with('+') && c.to_ascii_lowercase().contains("set_var"))
+            if c.starts_with('!') || c.starts_with("M!") {
+                Some("a /*! comment that MySQL runs is not allowed")
+            } else if c.contains("/*") {
+                Some("a comment inside a comment is not allowed")
+            } else if c.starts_with('+') && c.to_ascii_lowercase().contains("set_var") {
+                Some("the SET_VAR hint is not allowed")
+            } else {
+                None
+            }
         }
         Token::Whitespace(Whitespace::SingleLineComment { prefix, comment }) => {
-            prefix == "--"
+            let code = prefix == "--"
                 && comment
                     .chars()
                     .next()
                     // ASCII only: MySQL ignores Unicode spaces here.
-                    .is_some_and(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+                    .is_some_and(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control());
+            code.then_some("a -- comment needs a space after the --")
         }
         Token::Word(w) if w.quote_style.is_none() => {
             let before = i.checked_sub(1).map(|i| &tokens[i]);
-            !is_mysql_word(&w.value, before)
+            if is_mysql_word(&w.value, before) {
+                None
+            } else if w.value.contains('@') {
+                Some("write an @ variable as a plain name with a space around it")
+            } else {
+                Some("put a space between a number and the word after it")
+            }
         }
-        Token::Number(_, long) => *long,
-        _ => false,
+        Token::Number(_, true) => Some("put a space between a number and the word after it"),
+        _ => None,
     })
 }
 
@@ -116,8 +128,8 @@ fn is_mysql_word(word: &str, before: Option<&Token>) -> bool {
 }
 
 /// Postgres gets [`crate::pg_text::canonical`] text, which holds no comments.
-fn no_hidden_code(_: &[Token]) -> bool {
-    false
+fn no_hidden_code(_: &[Token]) -> Option<&'static str> {
+    None
 }
 
 /// Functions that read the filesystem or shell out. Denied anywhere in any
@@ -133,7 +145,14 @@ const MYSQL_DANGEROUS_FUNCS: &[&str] = &[
 ];
 
 /// Named locks held for the whole (pinned) session.
-const MYSQL_WRITE_FUNCS: &[&str] = &["get_lock", "release_lock", "release_all_locks"];
+const MYSQL_WRITE_FUNCS: &[&str] = &[
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    // MariaDB sequences.
+    "nextval",
+    "setval",
+];
 
 /// Postgres adds server-side file/IO, admin, replication and out-of-band exec
 /// builtins. `COPY ... TO/FROM PROGRAM` is a `Statement::Copy`, already
@@ -571,15 +590,11 @@ pub fn check(
     let Ok(tokens) = Tokenizer::new(profile.dialect, sql).tokenize() else {
         return (UNPARSED, Vec::new(), Leaves::MaybeState);
     };
-    if (profile.hidden_code)(&tokens) {
-        return (
-            Decision::Deny("ambiguous comment, @ variable or number not allowed"),
-            Vec::new(),
-            Leaves::MaybeState,
-        );
+    if let Some(reason) = (profile.hidden_code)(&tokens) {
+        return (Decision::Deny(reason), Vec::new(), Leaves::MaybeState);
     }
     let spaced = spaced_call(&tokens);
-    let (allow_dml, ..) = allowed(policy);
+    let (allow_dml, ..) = policy.allowed();
     if profile.attribute_calls {
         if let Some(reason) = attribute_call(&tokens, allow_dml, profile) {
             return (Decision::Deny(reason), Vec::new(), Leaves::MaybeState);
@@ -621,19 +636,6 @@ pub fn check(
     (decision, effects, leaves)
 }
 
-/// (dml, ddl, admin)
-fn allowed(policy: &Policy) -> (bool, bool, bool) {
-    match policy {
-        Policy::ReadOnly => (false, false, false),
-        Policy::ReadWrite => (true, false, false),
-        Policy::Custom {
-            allow_dml,
-            allow_ddl,
-            allow_admin,
-        } => (*allow_dml, *allow_ddl, *allow_admin),
-    }
-}
-
 /// A denied function's name after a dot: `(x).nextval`, `x.nextval`. Looked
 /// for in the tokens because the AST has several shapes for it, and none says
 /// whether it is a column. A column of that name is refused too.
@@ -673,7 +675,7 @@ fn decide(stmts: &[Statement], policy: &Policy, profile: &PolicyProfile) -> Deci
     if stmts.is_empty() {
         return Decision::Deny("empty statement");
     }
-    let (allow_dml, allow_ddl, allow_admin) = allowed(policy);
+    let (allow_dml, allow_ddl, allow_admin) = policy.allowed();
     if stmts.len() > 1 && !(profile.batches && allow_dml && allow_ddl) {
         return Decision::Deny("multiple statements per request not allowed");
     }
@@ -1052,6 +1054,19 @@ fn check_statement(
         // Transactions: harmless under ReadOnly (no writes will succeed
         // anyway) but allowing them keeps clients that wrap SELECTs in
         // BEGIN/COMMIT working.
+        //
+        // A read-only env's sessions are read-only on the server too; the
+        // client must not switch that off.
+        StartTransaction { modes, .. } | SetTransaction { modes, .. }
+            if !allow_dml
+                && !allow_ddl
+                && !allow_admin
+                && modes.contains(&TransactionMode::AccessMode(
+                    TransactionAccessMode::ReadWrite,
+                )) =>
+        {
+            Decision::Deny("READ WRITE not allowed by policy")
+        }
         StartTransaction { .. } | Commit { .. } | Rollback { .. } | Savepoint { .. } => {
             Decision::Allow
         }
@@ -1241,6 +1256,70 @@ mod tests {
     fn allow(sql: &str) {
         let d = evaluate(sql, &Policy::ReadOnly);
         assert_eq!(d, Decision::Allow, "expected Allow for {sql:?}, got {d:?}");
+    }
+
+    /// A read-only env's sessions are read-only on the server: the client must
+    /// not switch that off.
+    #[test]
+    fn read_only_env_cannot_ask_for_read_write() {
+        let both = [&MYSQL_PROFILE, &PG_PROFILE];
+        let custom = Policy::Custom {
+            allow_dml: false,
+            allow_ddl: true,
+            allow_admin: false,
+        };
+        for sql in [
+            "START TRANSACTION READ WRITE",
+            "start transaction read write",
+            "BEGIN READ WRITE",
+            "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE",
+            "START TRANSACTION READ ONLY, READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "SET SESSION TRANSACTION READ WRITE",
+            "SET GLOBAL TRANSACTION READ WRITE",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET transaction_read_only = 0",
+            "SET SESSION transaction_read_only = 0",
+            "SET @@session.transaction_read_only = 0",
+            "SET tx_read_only = 0",
+            "SET default_transaction_read_only = off",
+            "SET default_transaction_read_only TO off",
+        ] {
+            for p in both {
+                assert!(
+                    !super::evaluate(sql, &Policy::ReadOnly, p).is_allow(),
+                    "{sql}"
+                );
+            }
+        }
+        let set_config = "SELECT set_config('transaction_read_only', 'off', false)";
+        assert!(!super::evaluate(set_config, &Policy::ReadOnly, &PG_PROFILE).is_allow());
+        for p in both {
+            for sql in [
+                "START TRANSACTION READ ONLY",
+                "BEGIN",
+                "SET TRANSACTION READ ONLY",
+            ] {
+                assert!(
+                    super::evaluate(sql, &Policy::ReadOnly, p).is_allow(),
+                    "{sql}"
+                );
+            }
+            let rw = "START TRANSACTION READ WRITE";
+            assert!(super::evaluate(rw, &Policy::ReadWrite, p).is_allow());
+            assert!(super::evaluate(rw, &custom, p).is_allow());
+        }
+        for sql in [
+            "SELECT NEXTVAL(s)",
+            "SELECT SETVAL(s, 5)",
+            "SELECT NEXT VALUE FOR s",
+        ] {
+            assert!(
+                !super::evaluate(sql, &Policy::ReadOnly, &MYSQL_PROFILE).is_allow(),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -1639,6 +1718,26 @@ mod tests {
     fn mysql_nested_comment_denied() {
         // MySQL ends the comment at the first `*/` and runs LOAD_FILE.
         deny("SELECT 1 /* /* */ , LOAD_FILE('/etc/passwd') # */");
+    }
+
+    #[test]
+    fn hidden_code_refusals_say_what_to_change() {
+        for (sql, says) in [
+            ("SELECT 1 /*!50000 , 2 */", "/*!"),
+            ("SELECT 1 /*M!100000 , 2 */", "/*!"),
+            ("SELECT 1 /* /* */ */", "inside a comment"),
+            ("SELECT /*+ SET_VAR(sort_buffer_size=1) */ 1", "SET_VAR"),
+            ("SELECT 1 --1", "after the --"),
+            ("SELECT @;", "@ variable"),
+            ("SELECT 1 INTO@a", "@ variable"),
+            ("SELECT 1.5INTO", "number"),
+            ("SELECT 1e5L", "number"),
+        ] {
+            match evaluate(sql, &Policy::ReadWrite) {
+                Decision::Deny(reason) => assert!(reason.contains(says), "{sql}: {reason}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
     }
 
     #[test]

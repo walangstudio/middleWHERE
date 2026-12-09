@@ -259,6 +259,32 @@ pub enum Policy {
     },
 }
 
+impl Policy {
+    /// (dml, ddl, admin)
+    pub fn allowed(&self) -> (bool, bool, bool) {
+        match self {
+            Policy::ReadOnly => (false, false, false),
+            Policy::ReadWrite => (true, false, false),
+            Policy::Custom {
+                allow_dml,
+                allow_ddl,
+                allow_admin,
+            } => (*allow_dml, *allow_ddl, *allow_admin),
+        }
+    }
+
+    /// Allows no write of any kind.
+    pub fn is_read_only(&self) -> bool {
+        self.allowed() == (false, false, false)
+    }
+
+    /// Whether `next` denies something this policy allows.
+    pub fn is_tightened_by(&self, next: &Policy) -> bool {
+        let (a, b) = (self.allowed(), next.allowed());
+        (a.0 && !b.0) || (a.1 && !b.1) || (a.2 && !b.2)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolSettings {
     pub max_size: u32,

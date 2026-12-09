@@ -51,6 +51,9 @@ pub enum EngineError {
     Unsupported,
     #[error("backend: {0}")]
     Backend(String),
+    /// Ended by [`crate::idle::Stop`], with nothing left running.
+    #[error("the env's policy was tightened")]
+    Stopped,
     #[error("{0}")]
     Other(String),
 }

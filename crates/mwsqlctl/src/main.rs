@@ -9,10 +9,9 @@ use mw_core::secret::SecretStr;
 use mw_core::state::{default_state_dir, env_flag, resolve_cli_target};
 
 use mwsqlctl::backend::Backend;
-use mwsqlctl::installer::InstallParams;
 use mwsqlctl::ops::{self, Target};
 use mwsqlctl::TokenSink;
-use mwsqlctl::{audit_tail, bastion, control_client, cred, envs, init, uninstall, wizard};
+use mwsqlctl::{audit_tail, bastion, control_client, cred, doctor, envs, init, uninstall, wizard};
 
 #[derive(Parser)]
 #[command(name = "mwsqlctl", version, about = "middleWHERE admin CLI")]
@@ -83,6 +82,10 @@ enum Cmd {
     Grant(GrantArgs),
     /// Import an existing `.env` + `secrets/` deployment into the sealed config.
     Import(ImportArgs),
+    /// Look for ways around middleWHERE. Run it as the account the AI agent
+    /// uses. Changes nothing. Exit code: 0 nothing unsafe found, 1 unsafe, 2
+    /// something could not be checked.
+    Doctor(DoctorArgs),
     /// Show what the running mwsqld is serving: each env's listener, backend
     /// connections, bastion state, and last backend error.
     Status,
@@ -107,9 +110,20 @@ struct InitArgs {
     #[arg(long, default_value = "mwsqld")]
     service_name: String,
     /// Path to the mwsqld binary baked into the unit. Defaults to a `mwsqld`
-    /// sibling of this executable.
+    /// sibling of this executable. Refused if anyone but root can replace it.
     #[arg(long)]
     exec_path: Option<PathBuf>,
+    /// Let this account administer middleWHERE without sudo. It can then turn
+    /// read-only off and redirect the logins: never the one an AI agent runs as.
+    #[arg(long, value_name = "USER")]
+    admin: Option<String>,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    /// The service to check.
+    #[arg(long, default_value = "mwsqld")]
+    service_name: String,
 }
 
 #[derive(Args)]
@@ -205,7 +219,8 @@ struct InstallServiceArgs {
     #[arg(long, default_value = "mwsqld")]
     service_name: String,
     /// Path to the mwsqld binary baked into the unit. Defaults to a
-    /// `mwsqld` sibling of this executable.
+    /// `mwsqld` sibling of this executable. Refused if anyone but root can
+    /// replace it.
     #[arg(long)]
     exec_path: Option<PathBuf>,
     /// Write the artifact here instead of printing it. Caller must already
@@ -526,6 +541,7 @@ fn main() -> Result<()> {
             file_keystore,
             service_name: a.service_name.clone(),
             exec_path: a.exec_path.clone(),
+            admin: a.admin.clone(),
             uac: cli.uac,
         });
     }
@@ -539,6 +555,10 @@ fn main() -> Result<()> {
             purge_audit: a.purge_audit,
             uac: cli.uac,
         });
+    }
+    if let Cmd::Doctor(a) = &cli.cmd {
+        let dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
+        std::process::exit(doctor::run(&a.service_name, &dir));
     }
     // install-service only renders an artifact from its args (it never reads the
     // sealed config), so it's dispatched directly, no mode/privilege gate.
@@ -631,7 +651,11 @@ fn main() -> Result<()> {
     let mut restart_hint = !use_channel && cmd_is_mutation(&cli.cmd);
 
     match cli.cmd {
-        Cmd::Wizard(_) | Cmd::Init(_) | Cmd::Uninstall(_) | Cmd::InstallService(_) => {
+        Cmd::Wizard(_)
+        | Cmd::Init(_)
+        | Cmd::Uninstall(_)
+        | Cmd::InstallService(_)
+        | Cmd::Doctor(_) => {
             unreachable!("handled above")
         }
         Cmd::Bastion(BastionCmd::Add(mut a)) => {
@@ -978,7 +1002,9 @@ fn main() -> Result<()> {
                 Err(control_client::CallError::Unreachable(_)) => {
                     bail!("the middleWHERE service is not running; status shows a running service")
                 }
-                Err(control_client::CallError::Failed(e)) => return Err(e),
+                Err(
+                    control_client::CallError::Denied(e) | control_client::CallError::Failed(e),
+                ) => return Err(e),
             };
             for row in rows {
                 println!("{row}");
@@ -1098,7 +1124,8 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Wizard(_)
         | Cmd::Init(_)
         | Cmd::Uninstall(_)
-        | Cmd::InstallService(_) => false,
+        | Cmd::InstallService(_)
+        | Cmd::Doctor(_) => false,
         Cmd::Bastion(_)
         | Cmd::Cred(_)
         | Cmd::Env(_)
@@ -1310,15 +1337,7 @@ fn run_install_service(a: &InstallServiceArgs, state_dir: Option<PathBuf>) -> Re
     // wins. This keeps the DynamicUser unit; the wizard generates the fixed-user
     // variant.
     let svc_state_dir = state_dir.unwrap_or_else(default_state_dir);
-    let exec_path = match a.exec_path.clone() {
-        Some(p) => p,
-        None => ops::default_daemon_path()?,
-    };
-    let params = InstallParams::new(
-        &a.service_name,
-        exec_path.to_string_lossy().to_string(),
-        svc_state_dir.to_string_lossy().to_string(),
-    );
+    let params = ops::service_params(&a.service_name, a.exec_path.as_deref(), &svc_state_dir)?;
     let art = ops::build_service_artifact(&params, false)?;
     if let Some(path) = a.write.clone() {
         ops::write_service_artifact(&path, &art.artifact, a.force)?;

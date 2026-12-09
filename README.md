@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-434%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-471%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -65,7 +65,7 @@ can replace that file gets your database logins.
 Linux / macOS:
 
 ```sh
-ver=v0.6.4; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.5; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -84,7 +84,7 @@ you create with `sudo mkdir -p /opt/middlewhere` instead.
 Windows (PowerShell, run as administrator):
 
 ```powershell
-$ver = 'v0.6.4'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.5'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -116,38 +116,43 @@ All of these must hold:
 4. **The database account can only read.** Read-only mode is a second lock,
    not the only one. See the grants below.
 5. **The database asks for a password, also from the bastion.** An env behind
-   a bastion opens a local tunnel port that any account on the machine can
-   connect to. With Postgres `trust` authentication that is full access.
+   a bastion opens a local tunnel port. On Linux only the service's own account
+   gets through it, on Windows only the service itself. On macOS any account
+   does, and with Postgres `trust` authentication that is full access.
 6. **No other copy of the login on the machine** that the agent can read:
    `.env` files, `~/.my.cnf`, `~/.pgpass`, shell history, the agent's config.
 
 Members of `middlewhere-admins` can turn read-only off, or point an env at
-another server and receive the login there. Treat membership like root.
+another server and receive the login there. Treat membership like root. Nobody
+is a member unless you add them.
 
 ### Linux, step by step
 
 As yourself, with `sudo`, after [installing](#install) to `/usr/local/bin`:
 
 ```sh
-/usr/local/bin/mwsqlctl init              # adds YOU to middlewhere-admins; log in again after
+/usr/local/bin/mwsqlctl init              # asks for sudo
 sudo useradd --create-home agent          # the account the agent will run as
 sudo /usr/local/bin/mwsqlctl grant <env>  # prints the token to give the agent
 ```
 
 Run the agent as `agent`, and give it only the host, port, env name and token.
 
-Check it:
+Check it, as the agent's account:
 
 ```sh
-id agent                                  # no sudo, wheel, docker, lxd, incus, middlewhere-admins
-sudo -l -U agent                          # must say it may not run sudo
-systemctl cat mwsqld | grep ExecStart     # the binary the service runs
-namei -l /usr/local/bin/mwsqld            # every line owned by root, none writable by group or others
-sudo -u agent /usr/local/bin/mwsqlctl status   # must be refused
+sudo -H -u agent /usr/local/bin/mwsqlctl doctor   # exit 0: nothing unsafe found, 1: unsafe, 2: could not check everything
+sudo -l -U agent                               # must say it may not run sudo
 ```
+
+`doctor` changes nothing. It checks points 1 to 3 above: whether this account
+can administer the service, is root in some other way, can read the service's
+files or replace its binaries. It leaves one line in the audit log. It does not
+look for other copies of the login, nor at the database account.
 
 On Windows, create a standard (non-administrator) user for the agent and keep
 the binaries in `C:\Program Files\middleWHERE`. On macOS, use a standard user.
+Run `mwsqlctl doctor` in a shell of that user.
 
 ### The database account
 
@@ -186,6 +191,23 @@ want, as the owner:
   `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`
 - Calling functions: `REVOKE EXECUTE` from `PUBLIC` on every `SECURITY DEFINER`
   function that writes.
+
+### What read-only means
+
+A read-only env has two locks besides the account above. The firewall refuses
+statements that write, and the database is told that every session is
+read-only, so it refuses a write that got past the firewall, also one inside a
+function. `SELECT` alone stays the first lock, because the others do not cover:
+
+- temporary tables, and effects outside transactions, such as locks;
+- a routine that switches its own session to read-write;
+- a pooler between middleWHERE and the database in transaction mode
+  (PgBouncer): it can lose the session setting.
+
+Taking a right away with `mwsqlctl policy` closes the env's open sessions, rolls
+back what they had not committed, and cancels what they were running. A request
+that was already sent can still win that race and finish. Giving a right applies
+to new sessions.
 
 ### Already installed?
 
@@ -228,10 +250,13 @@ than the agent share its machine and env; `mwsqlctl grant` replaces a token.
 
 `init` installs middleWHERE as a service. It self-elevates (asking first),
 creates the `mwsqld` system account, seeds the sealed config, writes a
-hardened service unit, starts it, and adds you to the `middlewhere-admins`
-group so you can configure it later without `sudo` (log in again for the
-membership to take effect). Members control every env, so never run an AI
-agent as that account: see [Safe setup for AI agents](#safe-setup-for-ai-agents).
+hardened service unit, and starts it. It refuses to install an `mwsqld` that
+anyone but root can replace.
+
+Configuring it later needs `sudo` (Windows: an elevated shell). `init --admin
+<user>` adds an account to the `middlewhere-admins` group, which can do it
+without, from its next login on. Members control every env, so never run an AI
+agent as such an account: see [Safe setup for AI agents](#safe-setup-for-ai-agents).
 
 `init` then asks **Configure connections now?** Answer yes and it walks you
 through bastions, credentials, and environments right there, still elevated,
@@ -469,8 +494,11 @@ the next session does not wait behind a reset. It stays on the database that
 was picked. Before its first statement the next session is moved to its own,
 which costs a `USE` only if that is another database, or if the last `USE` on
 the connection is over a minute old (MySQL checks database privileges there).
-On an env with no default database, a session that names none and gets a
-connection left on one waits for a `COM_CHANGE_USER` (a new login) instead.
+A session gets a connection that is already on its database, if one is idle.
+On an env with no default database, one that names none opens its own
+connection, or at `max_pool` waits for a `COM_CHANGE_USER`; both are a new
+login. If clients use such an env without `-D`, give it a default database:
+`env set <env> --database <db>`.
 What can still reach the next session on that connection: whatever a view or
 stored function reached from such a `SELECT` leaves behind (a `GET_LOCK`, a
 user variable), the session status counters, and `FOUND_ROWS()` / `ROW_COUNT()`. If an env's views or
@@ -893,6 +921,10 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
   redialing until the bastion is changed. An unpinned bastion accepted with
   `--allow-tofu` stays held to the key it first presented.
 - SSH bastions take a password or a private key.
+- Sessions behind one bastion share its SSH connection. A client that stops
+  reading a large result holds up the others until it reads on or is closed,
+  which takes up to 5 minutes. A policy change in that time may not be able to
+  cancel what the others are running; `mwsqlctl policy` then says so.
 
 ## License
 

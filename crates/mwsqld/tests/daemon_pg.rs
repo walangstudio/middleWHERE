@@ -558,6 +558,11 @@ async fn pg_direct(url: &str) -> tokio_postgres::Client {
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    // Another test turns it off for the whole database for a while.
+    client
+        .batch_execute("SET standard_conforming_strings = on")
+        .await
+        .unwrap();
     client
 }
 

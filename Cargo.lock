@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "mw-core"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -1865,12 +1865,13 @@ dependencies = [
 
 [[package]]
 name = "mw-net"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
  "deadpool",
+ "libc",
  "mw-core",
  "mysql_async",
  "mysql_common",
@@ -1883,11 +1884,12 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "mwsql"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -1906,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "mwsqlctl"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "base64",
@@ -1929,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "mwsqld"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "base64",

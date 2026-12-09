@@ -5,6 +5,78 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.5] - 2026-12-08
+
+Security release, with speed fixes for MySQL and for distant bastions. An env
+that clients use to write must be read-write; read-only is now enforced on the
+database too.
+
+### Security
+
+- **MySQL on Linux and macOS: another account on the same machine could get the
+  database password.** After connecting, the MySQL driver asked the server for
+  its socket path and logged in again at that path on our machine. Whoever was
+  listening there could ask for the password in clear. `mwsql` could lose an
+  env's token the same way. Neither follows that path any more.
+  - 0.6.4 and earlier are affected, where another account can create the path
+    the server reports (`SELECT @@socket`), such as `/tmp/mysql.sock`.
+  - The systemd service has a private `/tmp`, so a socket there did not reach
+    it. A daemon started by hand, in a container or on macOS has no such cover.
+    Change the database password if that was you and you do not trust every
+    account on the machine.
+- **A read-only env's sessions are read-only on the database too.** A write that
+  got past the firewall is refused by the server, and so is one inside a stored
+  function (MySQL error 1792, PostgreSQL 25006). See
+  [What read-only means](README.md#what-read-only-means) for what it does not
+  cover. MySQL 5.6.5 and MariaDB 10.0 are the oldest servers that support it.
+- **Taking a right away from an env now ends its open sessions.** They used to
+  keep the old policy until they disconnected. Running statements are cancelled
+  and open transactions rolled back. If the new policy cannot be brought up, the
+  env is stopped instead of serving the old one.
+- **The local tunnel port of an env behind a bastion refuses other accounts.**
+  It leads to the database without token or firewall, and any account on the
+  machine could connect. macOS is not covered. A per-user install on Linux
+  cannot tell its own daemon from other programs of that account.
+- `READ WRITE` in `BEGIN`, `START TRANSACTION` and `SET TRANSACTION` is refused
+  on a read-only env, and so are MariaDB's `NEXTVAL` and `SETVAL`.
+
+### Added
+- **`mwsqlctl doctor`**, run as the account an AI agent uses, looks for ways that
+  account has around middleWHERE: administering the service, being root in some
+  other way, reading the service's files, replacing its binaries. Exit code 0:
+  nothing unsafe found, 1: unsafe, 2: something could not be checked.
+
+### Changed
+- **Large results through a distant bastion arrive nearly twice as fast.** The SSH
+  window is now 8 MiB instead of 2 MiB. Measured with 45 MB at 280 ms: about
+  8 s instead of about 14.6 s.
+- **MySQL sessions get a connection that is already on their database.** Over a
+  distant link, a session without a database that followed one with a database
+  paid for a new login every time. Now each kind keeps its own connection, as
+  far as `max_pool` allows. The `SELECT DATABASE()` that the `mysql` CLI sends
+  before a `USE` is answered locally when the answer is known to be NULL.
+- **`mwsqlctl init` no longer makes you an administrator of middleWHERE.** It
+  used to add the account that ran it to `middlewhere-admins`, and an AI agent
+  under that account could then turn read-only off. Use `sudo mwsqlctl`, or
+  `init --admin <user>` for an account no agent uses. Existing members stay:
+  - Linux: `getent group middlewhere-admins`, `sudo gpasswd -d <user> middlewhere-admins`
+  - macOS: `dscl . -read /Groups/middlewhere-admins GroupMembership`,
+    `sudo dscl . -delete /Groups/middlewhere-admins GroupMembership <user>`
+  - Windows: `net localgroup middlewhere-admins`, `net localgroup middlewhere-admins <user> /delete`
+- A MySQL statement refused for a comment, an `@` variable or a number now gets a
+  message that says which of them it was and what to write instead.
+- **`init` and `install-service` refuse an `mwsqld` that anyone but root (Windows:
+  administrators) can replace**, or whose path the service files cannot hold, and
+  print what to do. On Windows `init` also refuses to start an existing service
+  that runs another file, or whose path has spaces and no quotes.
+
+### Known issue
+- Not new: a client that stops reading a large result holds up the other
+  sessions behind the same bastion. See "Good to know" in the README.
+
+### Fixed
+- The printed macOS steps quote the state folder, which has a space in its name.
+
 ## [0.6.4] - 2026-12-08
 
 Security release for every env, MySQL and PostgreSQL. Upgrade, and until then

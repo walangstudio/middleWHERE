@@ -11,7 +11,9 @@ New-Item -ItemType Directory -Force -Path $state | Out-Null
 # Admin group whose members drive the control pipe without elevation. The
 # daemon builds the pipe DACL granting this group at startup.
 New-LocalGroup -Name 'middlewhere-admins' -Description 'middleWHERE admins' -ErrorAction SilentlyContinue | Out-Null
-Add-LocalGroupMember -Group 'middlewhere-admins' -Member $env:USERNAME -ErrorAction SilentlyContinue
+# Optional: let an account configure envs without elevation. It can then turn
+# read-only off and redirect the logins, so never the one an AI agent runs as:
+# Add-LocalGroupMember -Group 'middlewhere-admins' -Member '<user>'   # applies at the next login
 
 # Create the service bound to a virtual service account.
 # \`" because Windows PowerShell does not escape quotes inside an argument, and
