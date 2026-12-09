@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -30,14 +30,43 @@ pub struct Flow {
 struct St {
     window: u32,
     buf: VecDeque<Bytes>,
+    /// Small packets, joined: the window counts bytes, not packets, and one
+    /// entry each would cost several times their size.
+    tail: BytesMut,
     consumed: u32,
     eof: bool,
     closed: bool,
+    /// The stream sent its EOF: what it queued before is still to go out.
+    shut: bool,
     reader: Option<Waker>,
     writer: Option<Waker>,
 }
 
+/// Packets below this are joined into chunks of up to `CHUNK`.
+const SMALL: usize = 1024;
+const CHUNK: usize = 16 * 1024;
+
 impl St {
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty() && self.tail.is_empty()
+    }
+
+    fn append(&mut self, data: Bytes) {
+        if data.len() < SMALL {
+            self.tail.extend_from_slice(&data);
+            if self.tail.len() < CHUNK {
+                return;
+            }
+        }
+        if !self.tail.is_empty() {
+            let joined = self.tail.split().freeze();
+            self.buf.push_back(joined);
+        }
+        if data.len() >= SMALL {
+            self.buf.push_back(data);
+        }
+    }
+
     /// Grant in quarters of the window: the server stalls only once all of
     /// it is buffered or consumed, and then a quarter is consumed.
     fn due(&self) -> bool {
@@ -56,9 +85,7 @@ impl Flow {
 
     pub(crate) fn push(&self, data: Bytes) {
         let mut st = self.st();
-        if !data.is_empty() {
-            st.buf.push_back(data);
-        }
+        st.append(data);
         if let Some(w) = st.reader.take() {
             w.wake();
         }
@@ -86,6 +113,10 @@ impl Flow {
         } else {
             0
         }
+    }
+
+    pub(crate) fn shut(&self) -> bool {
+        self.st().shut
     }
 
     fn close(&self) {
@@ -123,7 +154,7 @@ impl Drop for FlowGuard {
 }
 
 /// Wakes the session loop when dropped, after the fields before it.
-struct Poke(Arc<Notify>);
+pub(crate) struct Poke(pub(crate) Arc<Notify>);
 
 impl Drop for Poke {
     fn drop(&mut self) {
@@ -147,7 +178,7 @@ pub struct FlowStream {
 }
 
 impl FlowStream {
-    pub(crate) fn new(flow: Arc<Flow>, w: ChannelWriteHalf<Msg>, wake_loop: Arc<Notify>) -> Self {
+    pub(crate) fn new(flow: Arc<Flow>, w: ChannelWriteHalf<Msg>, poke: Poke) -> Self {
         let tx = ChannelTx::new(
             w.sender.clone(),
             w.id,
@@ -160,7 +191,7 @@ impl FlowStream {
             flow,
             tx,
             id: w.id,
-            poke: Poke(wake_loop),
+            poke,
         }
     }
 
@@ -193,8 +224,11 @@ impl AsyncRead for FlowStream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let mut st = self.flow.st();
-        if st.buf.is_empty() {
+        if st.is_empty() {
             if !(st.eof || st.closed) {
                 st.reader = Some(cx.waker().clone());
                 return Poll::Pending;
@@ -203,16 +237,23 @@ impl AsyncRead for FlowStream {
         }
         let mut n = 0;
         while out.remaining() > 0 {
-            let Some(front) = st.buf.front_mut() else {
+            if let Some(front) = st.buf.front_mut() {
+                let k = front.len().min(out.remaining());
+                #[allow(clippy::indexing_slicing)] // k is at most the length
+                out.put_slice(&front[..k]);
+                front.advance(k);
+                if front.is_empty() {
+                    st.buf.pop_front();
+                }
+                n += k;
+            } else {
+                let k = st.tail.len().min(out.remaining());
+                #[allow(clippy::indexing_slicing)] // k is at most the length
+                out.put_slice(&st.tail[..k]);
+                st.tail.advance(k);
+                n += k;
                 break;
-            };
-            let k = front.len().min(out.remaining());
-            out.put_slice(&front[..k]);
-            front.advance(k);
-            if front.is_empty() {
-                st.buf.pop_front();
             }
-            n += k;
         }
         st.consumed = st.consumed.saturating_add(n as u32);
         let due = st.due();
@@ -240,7 +281,11 @@ impl AsyncWrite for FlowStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.check_open(cx)?;
-        Pin::new(&mut self.tx).poll_shutdown(cx)
+        let r = ready!(Pin::new(&mut self.tx).poll_shutdown(cx));
+        if r.is_ok() {
+            self.flow.st().shut = true;
+        }
+        Poll::Ready(r)
     }
 }
 
@@ -270,6 +315,24 @@ mod tests {
         assert_eq!(f.take_due(), 0);
         f.discard(1);
         assert_eq!(f.take_due(), 1);
+    }
+
+    /// Bytes come out in order whatever the packet sizes, and tiny packets
+    /// share entries.
+    #[test]
+    fn small_packets_are_joined_in_order() {
+        let mut st = St::default();
+        let mut want = Vec::new();
+        for i in 0..40_000u32 {
+            let len = if i % 1000 == 0 { 5000 } else { 1 + (i % 3) as usize };
+            let data: Vec<u8> = (0..len).map(|j| (i as usize + j) as u8).collect();
+            want.extend_from_slice(&data);
+            st.append(Bytes::from(data));
+        }
+        assert!(st.buf.len() < 200, "{} entries", st.buf.len());
+        let mut got: Vec<u8> = st.buf.iter().flat_map(|b| b.iter().copied()).collect();
+        got.extend_from_slice(&st.tail);
+        assert_eq!(got, want);
     }
 
     #[test]

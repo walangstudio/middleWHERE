@@ -936,6 +936,9 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<FlowStream, crate::Error> {
+        // Before `flow`, so it is dropped after it: a cancelled open wakes
+        // the loop to close a channel confirmed meanwhile.
+        let poke = flow::Poke(self.flow_wake.clone());
         let (sender, receiver) = channel(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
@@ -958,7 +961,7 @@ impl<H: Handler> Handle<H> {
         // The receiver goes with the read half: the session's sends to it
         // then fail at once instead of waiting for a reader.
         let (_, write_half) = channel.split();
-        Ok(FlowStream::new(flow, write_half, self.flow_wake.clone()))
+        Ok(FlowStream::new(flow, write_half, poke))
     }
 
     pub async fn channel_open_direct_streamlocal<S: Into<String>>(
@@ -1414,6 +1417,9 @@ impl Session {
             )
             .await;
         trace!("disconnected");
+        // Before anything below can wait: streams and waiting opens end now.
+        self.flows.clear();
+        self.channels.clear();
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
@@ -1745,6 +1751,10 @@ impl Session {
                 channel_ref,
                 flow,
             } => {
+                // Cancelled while queued: nobody waits for it.
+                if flow.orphaned() {
+                    return Ok(());
+                }
                 let id = self.channel_open_direct_tcpip(
                     &host_to_connect,
                     port_to_connect,
@@ -2010,25 +2020,33 @@ impl Session {
     }
 
     /// Grant what flow readers consumed, and close the channels whose stream
-    /// (or open) was dropped, with what they still had to send: that can
+    /// (or open) was dropped. One that sent its EOF closes after what it
+    /// queued before; any other drops what it still had to send, which can
     /// wait behind a window the server never opens. Not before the
     /// messages the stream queued ahead of its drop are handled, unless
-    /// they are stuck behind that window anyway.
+    /// they are stuck behind that window anyway. That is the whole
+    /// session's queue: while another channel's output waits for its window,
+    /// the loop reads none of it, and such a close waits too. Its inbound
+    /// data is discarded and credited meanwhile.
     fn service_flows(&mut self) -> Result<(), crate::Error> {
         let Some(enc) = self.common.encrypted.as_mut() else {
             return Ok(());
         };
-        let queued = !self.receiver.is_empty();
-        let mut gone = Vec::new();
+        let (mut gone, mut forgotten) = (Vec::new(), Vec::new());
         for (id, flow) in &self.flows {
             let Some(params) = enc.channels.get(id) else {
+                // Closed by another path: nothing more will come for it.
+                forgotten.push(*id);
                 continue;
             };
             if !params.confirmed {
                 continue;
             }
             if flow.orphaned() {
-                if !queued || params.has_pending_data() {
+                // Pairs with the release in the stream's drop: what it queued
+                // before is visible below.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                if self.receiver.is_empty() || params.has_pending_data() {
                     gone.push(*id);
                 }
                 continue;
@@ -2038,8 +2056,20 @@ impl Session {
                 enc.grant_window(*id, n)?;
             }
         }
+        for id in forgotten {
+            self.channels.remove(&id);
+            self.flows.remove(&id);
+        }
         for id in gone {
-            self.close_flow(id)?;
+            if self.flows.get(&id).is_some_and(|f| f.shut()) {
+                if let Some(enc) = self.common.encrypted.as_mut() {
+                    enc.close(id)?;
+                }
+                self.channels.remove(&id);
+                self.flows.remove(&id);
+            } else {
+                self.close_flow(id)?;
+            }
         }
         Ok(())
     }
