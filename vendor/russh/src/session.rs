@@ -304,6 +304,42 @@ impl Encrypted {
         Ok(())
     }
 
+    /// Close now, dropping what the channel still had to send.
+    pub(crate) fn abandon(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        if let Some(c) = self.channels.get_mut(&channel) {
+            c.pending_data.clear();
+            c.pending_eof = false;
+            c.pending_close = false;
+        }
+        self.close(channel)
+    }
+
+    /// Spend `len` of the window granted to the peer. False if the data is
+    /// larger than the window or the packet limit: the peer broke the
+    /// protocol.
+    pub(crate) fn take_window(&mut self, channel: ChannelId, len: usize) -> bool {
+        self.channels.get_mut(&channel).is_some_and(|c| {
+            let fits = len <= c.sender_window_size as usize
+                && len <= c.sender_maximum_packet_size as usize;
+            if fits {
+                c.sender_window_size -= len as u32;
+            }
+            fits
+        })
+    }
+
+    pub(crate) fn grant_window(&mut self, channel: ChannelId, amount: u32) -> Result<(), crate::Error> {
+        if let Some(c) = self.channels.get_mut(&channel) {
+            push_packet!(self.write, {
+                self.write.push(msg::CHANNEL_WINDOW_ADJUST);
+                c.recipient_channel.encode(&mut self.write)?;
+                amount.encode(&mut self.write)?;
+            });
+            c.sender_window_size = c.sender_window_size.saturating_add(amount);
+        }
+        Ok(())
+    }
+
     pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         self.byte(channel, msg::CHANNEL_CLOSE)?;
         self.channels.remove(&channel);

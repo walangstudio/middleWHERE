@@ -559,7 +559,9 @@ impl Session {
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
-                if let Some(chan) = self.channels.get(&channel_num) {
+                if self.flows.remove(&channel_num).is_none()
+                    && let Some(chan) = self.channels.get(&channel_num)
+                {
                     let _ = chan.send(ChannelMsg::Close).await;
                 }
                 self.channels.remove(&channel_num);
@@ -572,7 +574,9 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                if let Some(chan) = self.channels.get(&channel_num) {
+                if let Some(flow) = self.flows.get(&channel_num) {
+                    flow.set_eof();
+                } else if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Eof).await;
                 }
                 client.channel_eof(channel_num, self).await
@@ -594,6 +598,7 @@ impl Session {
                 if let Some(ref mut enc) = self.common.encrypted {
                     enc.channels.remove(&channel_num);
                 }
+                self.flows.remove(&channel_num);
 
                 if let Some(sender) = self.channels.remove(&channel_num) {
                     let _ = sender
@@ -612,6 +617,9 @@ impl Session {
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
+                }
+                if self.flows.contains_key(&channel_num) {
+                    return self.flow_data(channel_num, data, false).map_err(H::Error::from);
                 }
                 let target = self.common.config.window_size;
                 #[allow(clippy::collapsible_if)]
@@ -639,6 +647,9 @@ impl Session {
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
+                }
+                if self.flows.contains_key(&channel_num) {
+                    return self.flow_data(channel_num, data, true).map_err(H::Error::from);
                 }
                 let target = self.common.config.window_size;
                 #[allow(clippy::collapsible_if)]

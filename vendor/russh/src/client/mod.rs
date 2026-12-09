@@ -54,7 +54,7 @@ use tokio::pin;
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 pub use crate::auth::AuthResult;
 use crate::cert::PublicKeyOrCertificate;
@@ -74,8 +74,11 @@ use crate::{
 };
 
 mod encrypted;
+mod flow;
 mod kex;
 mod session;
+
+pub use flow::FlowStream;
 
 #[cfg(test)]
 mod test;
@@ -92,6 +95,9 @@ pub struct Session {
     receiver: Receiver<Msg>,
     sender: UnboundedSender<Reply>,
     channels: HashMap<ChannelId, ChannelRef>,
+    /// Channels read through a [`FlowStream`], also in `channels`.
+    flows: HashMap<ChannelId, flow::FlowGuard>,
+    flow_wake: Arc<Notify>,
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
     pending_len: u32,
@@ -194,6 +200,14 @@ pub enum Msg {
     ChannelOpenDirectStreamLocal {
         socket_path: String,
         channel_ref: ChannelRef,
+    },
+    ChannelOpenDirectTcpIpStream {
+        host_to_connect: String,
+        port_to_connect: u32,
+        originator_address: String,
+        originator_port: u32,
+        channel_ref: ChannelRef,
+        flow: flow::FlowGuard,
     },
     TcpIpForward {
         /// Provide a channel for the reply result to request a reply from the server
@@ -320,6 +334,7 @@ pub struct Handle<H: Handler> {
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     channel_buffer_size: usize,
     agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
+    flow_wake: Arc<Notify>,
 }
 
 impl<H: Handler> Drop for Handle<H> {
@@ -910,6 +925,42 @@ impl<H: Handler> Handle<H> {
             .await
     }
 
+    /// [`Handle::channel_open_direct_tcpip`], as a stream that grants the
+    /// server's window only as it is read, so a reader that stops holds up
+    /// no other channel. At most one window (`Config::window_size`) is
+    /// buffered for it.
+    pub async fn channel_open_direct_tcpip_stream<A: Into<String>, B: Into<String>>(
+        &self,
+        host_to_connect: A,
+        port_to_connect: u32,
+        originator_address: B,
+        originator_port: u32,
+    ) -> Result<FlowStream, crate::Error> {
+        let (sender, receiver) = channel(self.channel_buffer_size);
+        let channel_ref = ChannelRef::new(sender);
+        let window_size_ref = channel_ref.window_size().clone();
+        let flow = Arc::new(flow::Flow::default());
+
+        self.sender
+            .send(Msg::ChannelOpenDirectTcpIpStream {
+                host_to_connect: host_to_connect.into(),
+                port_to_connect,
+                originator_address: originator_address.into(),
+                originator_port,
+                channel_ref,
+                flow: flow::FlowGuard(flow.clone()),
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        let channel = self
+            .wait_channel_confirmation(receiver, window_size_ref)
+            .await?;
+        // The receiver goes with the read half: the session's sends to it
+        // then fail at once instead of waiting for a reader.
+        let (_, write_half) = channel.split();
+        Ok(FlowStream::new(flow, write_half, self.flow_wake.clone()))
+    }
+
     pub async fn channel_open_direct_streamlocal<S: Into<String>>(
         &self,
         socket_path: S,
@@ -1236,6 +1287,7 @@ where
         );
     }
     let channel_buffer_size = config.channel_buffer_size;
+    let flow_wake = Arc::new(Notify::new());
     let mut session = Session::new(
         config.window_size,
         CommonSession {
@@ -1257,6 +1309,7 @@ where
         session_receiver,
         session_sender,
     );
+    session.flow_wake = flow_wake.clone();
     session.begin_rekey()?;
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
@@ -1278,6 +1331,7 @@ where
         join,
         channel_buffer_size,
         agent_session_binding,
+        flow_wake,
     })
 }
 
@@ -1331,6 +1385,8 @@ impl Session {
             inbound_channel_sender,
             inbound_channel_receiver,
             channels: HashMap::new(),
+            flows: HashMap::new(),
+            flow_wake: Arc::new(Notify::new()),
             pending_reads: Vec::new(),
             pending_len: 0,
             open_global_requests: VecDeque::new(),
@@ -1418,6 +1474,7 @@ impl Session {
 
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
+        let flow_wake = self.flow_wake.clone();
 
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
@@ -1523,6 +1580,7 @@ impl Session {
                     // eagerly take all outgoing messages so writes are batched
                     self.drain_priority_msgs()?;
                 }
+                () = flow_wake.notified() => {}
                 msg = self.inbound_channel_receiver.recv(), if can_receive_outbound => {
                     self.drain_priority_msgs()?;
                     match msg {
@@ -1541,6 +1599,7 @@ impl Session {
                 }
             };
 
+            self.service_flows()?;
             self.flush()?;
             crate::flush_or_timeout(
                 &mut self.common.packet_writer,
@@ -1677,6 +1736,24 @@ impl Session {
             } => {
                 let id = self.channel_open_direct_streamlocal(&socket_path)?;
                 self.channels.insert(id, channel_ref);
+            }
+            Msg::ChannelOpenDirectTcpIpStream {
+                host_to_connect,
+                port_to_connect,
+                originator_address,
+                originator_port,
+                channel_ref,
+                flow,
+            } => {
+                let id = self.channel_open_direct_tcpip(
+                    &host_to_connect,
+                    port_to_connect,
+                    &originator_address,
+                    originator_port,
+                )?;
+                flow.set_window(self.common.config.window_size);
+                self.channels.insert(id, channel_ref);
+                self.flows.insert(id, flow);
             }
             Msg::TcpIpForward {
                 reply_channel,
@@ -1929,6 +2006,81 @@ impl Session {
                 self.begin_rekey()?;
             }
         }
+        Ok(())
+    }
+
+    /// Grant what flow readers consumed, and close the channels whose stream
+    /// (or open) was dropped, with what they still had to send: that can
+    /// wait behind a window the server never opens. Not before the
+    /// messages the stream queued ahead of its drop are handled, unless
+    /// they are stuck behind that window anyway.
+    fn service_flows(&mut self) -> Result<(), crate::Error> {
+        let Some(enc) = self.common.encrypted.as_mut() else {
+            return Ok(());
+        };
+        let queued = !self.receiver.is_empty();
+        let mut gone = Vec::new();
+        for (id, flow) in &self.flows {
+            let Some(params) = enc.channels.get(id) else {
+                continue;
+            };
+            if !params.confirmed {
+                continue;
+            }
+            if flow.orphaned() {
+                if !queued || params.has_pending_data() {
+                    gone.push(*id);
+                }
+                continue;
+            }
+            let n = flow.take_due();
+            if n > 0 {
+                enc.grant_window(*id, n)?;
+            }
+        }
+        for id in gone {
+            self.close_flow(id)?;
+        }
+        Ok(())
+    }
+
+    /// Data for a flow channel spends its window, then goes to the stream,
+    /// or is credited if nobody will read it: extended data, or a dropped
+    /// stream. Data beyond the window or the packet limit closes the channel
+    /// and is not stored. Handler callbacks do not see it.
+    pub(crate) fn flow_data(
+        &mut self,
+        id: ChannelId,
+        data: bytes::Bytes,
+        extended: bool,
+    ) -> Result<(), crate::Error> {
+        let fits = self
+            .common
+            .encrypted
+            .as_mut()
+            .is_some_and(|enc| enc.take_window(id, data.len()));
+        if !fits {
+            warn!("channel {id:?}: data beyond the window or packet limit, closing");
+            return self.close_flow(id);
+        }
+        if let Some(flow) = self.flows.get(&id) {
+            if extended || flow.orphaned() {
+                flow.discard(data.len() as u32);
+            } else {
+                flow.push(data);
+            }
+        }
+        Ok(())
+    }
+
+    /// Close a flow channel now, dropping what it still had to send, and
+    /// forget it: the server's CLOSE that answers finds nothing.
+    pub(crate) fn close_flow(&mut self, id: ChannelId) -> Result<(), crate::Error> {
+        if let Some(enc) = self.common.encrypted.as_mut() {
+            enc.abandon(id)?;
+        }
+        self.channels.remove(&id);
+        self.flows.remove(&id);
         Ok(())
     }
 

@@ -515,6 +515,10 @@ pub(crate) struct ChannelParams {
 }
 
 impl ChannelParams {
+    pub(crate) fn has_pending_data(&self) -> bool {
+        !self.pending_data.is_empty()
+    }
+
     pub fn confirm(&mut self, c: &ChannelOpenConfirmation) {
         self.recipient_channel = c.sender_channel; // "sender" is the sender of the confirmation
         self.recipient_window_size = c.initial_window_size;

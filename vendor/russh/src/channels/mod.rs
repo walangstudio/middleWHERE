@@ -115,7 +115,7 @@ pub enum ChannelMsg {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WindowSizeRef {
-    value: Arc<Mutex<u32>>,
+    pub(crate) value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
 }
 
