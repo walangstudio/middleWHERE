@@ -875,7 +875,9 @@ async fn release_traffic(
 }
 
 fn is_reset_and_pin(traffic: &[(u64, String, String)]) -> bool {
-    traffic.iter().any(|e| e.1.eq_ignore_ascii_case("statement/com/Reset Connection"))
+    traffic
+        .iter()
+        .any(|e| e.1.eq_ignore_ascii_case("statement/com/Reset Connection"))
         && traffic.iter().any(|e| e.2.starts_with("SET NAMES utf8mb4"))
 }
 
