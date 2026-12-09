@@ -594,9 +594,11 @@ enum NotSelected<'a> {
 }
 
 /// Check out a connection and put it on the database the session starts on.
-/// One that cannot be moved is closed and another tried, which is safe because
-/// nothing has run on it for this session: at most one more than the pool
-/// holds, all within twice RESET_TIMEOUT of the first move. Talks to the
+/// A new connection selects it during its setup, and one that dies there ends
+/// the session as unavailable. A pooled one that cannot be moved is closed and
+/// another tried, which is safe because nothing has run on it for this
+/// session: at most one more than the pool holds, all within twice
+/// RESET_TIMEOUT of the first move. Talks to the
 /// backend only: the caller sends the one reply. Returns whether the
 /// selection left warnings.
 async fn select_start_db<'a>(

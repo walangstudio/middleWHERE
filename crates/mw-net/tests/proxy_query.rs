@@ -1698,27 +1698,34 @@ async fn packets_are_limited_by_the_server_only() {
         .unwrap();
     let set = |n: u64| format!("SET GLOBAL max_allowed_packet = {n}");
     admin.query_drop(set(8 << 20)).await.unwrap();
-    // A connection keeps the limit it logged in with.
+    // A connection keeps the limit it logged in with. Spawned, so that a
+    // panic in it still lets the global be restored below.
     let limits = mw_net::idle::SessionLimits::default();
     let (addr, pool) = spawn_proxy_pool(&url, 1, limits, false).await;
-    let mut c = client(addr).await;
-    let len = 6 << 20;
-    let row: mysql_async::Result<Option<String>> =
-        c.query_first(format!("SELECT REPEAT('x', {len})")).await;
-    let first = conn_id(&mut c).await;
-    drop(c);
-    returned(&pool).await;
-    // Raw: the driver has a limit of its own.
-    let mut s = raw_client(addr, None).await;
-    let same = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
-    let long = format!("SELECT LENGTH('{}')", "x".repeat(9 << 20));
-    let refused = command(&mut s, 0x03, long.as_bytes()).await;
-    let mut seq = SequenceCounter::default();
-    let _ = write_packet(&mut s, &mut seq, b"\x03SELECT 1").await;
-    let next = read_packet(&mut s, &mut seq).await;
-    let mut c = client(addr).await;
-    let second = conn_id(&mut c).await;
+    let watched = pool.clone();
+    let observed = tokio::spawn(async move {
+        let mut c = client(addr).await;
+        let len = 6 << 20;
+        let row: mysql_async::Result<Option<String>> =
+            c.query_first(format!("SELECT REPEAT('x', {len})")).await;
+        let first = conn_id(&mut c).await;
+        drop(c);
+        returned(&watched).await;
+        // Raw: the driver has a limit of its own.
+        let mut s = raw_client(addr, None).await;
+        let same = raw_value(&mut s, "SELECT CONNECTION_ID()").await;
+        let long = format!("SELECT LENGTH('{}')", "x".repeat(9 << 20));
+        let refused = command(&mut s, 0x03, long.as_bytes()).await;
+        let mut seq = SequenceCounter::default();
+        let _ = write_packet(&mut s, &mut seq, b"\x03SELECT 1").await;
+        let next = read_packet(&mut s, &mut seq).await;
+        let mut c = client(addr).await;
+        let second = conn_id(&mut c).await;
+        (len, row, first, same, refused, next, second, c)
+    })
+    .await;
     admin.query_drop(set(saved)).await.unwrap();
+    let (len, row, first, same, refused, next, second, c) = observed.unwrap();
 
     assert_eq!(row.unwrap().map(|r| r.len()), Some(len));
     assert_eq!(same, Some(first.to_string()));

@@ -924,7 +924,9 @@ fixes only. See [CHANGELOG.md](CHANGELOG.md).
 - Sessions behind one bastion share its SSH connection. A client that stops
   reading a large result stops only its own session: up to 8 MiB is held for
   it, and the others go on. This needs a patched copy of the SSH library,
-  kept in `vendor/` until upstream has the fix.
+  kept in `vendor/` until upstream has the fix. Not covered: a database that
+  stops reading a client's large upload still holds up the uploads of the
+  other sessions on that bastion.
 
 ## License
 

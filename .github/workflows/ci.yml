@@ -24,6 +24,12 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Excluded from the workspace: our patch to it, and its own tests.
+      - name: vendored russh (clippy + tests)
+        run: |
+          f="--manifest-path vendor/russh/Cargo.toml --locked --no-default-features --features flate2,rsa,ring"
+          cargo clippy $f --lib
+          cargo test $f --lib --tests
       # Installed here rather than via rustsec/audit-check, which runs an
       # unlocked `cargo install` and so resolves cargo-audit's deps to whatever
       # is newest - kstring 2.0.4 now requires rustc 1.96 and fails to compile
