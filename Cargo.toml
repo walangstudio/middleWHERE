@@ -7,9 +7,10 @@ members = [
     "crates/mwsqlctl",
     "crates/mwsql",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -54,6 +55,10 @@ sqlparser      = { version = "0.52", features = ["visitor"] }
 async-trait    = "0.1"
 russh          = { version = "0.65", default-features = false, features = ["flate2", "rsa", "ring"] }
 base64         = "0.22"
+
+# See vendor/README.md.
+[patch.crates-io]
+russh = { path = "vendor/russh" }
 
 [profile.release]
 opt-level = 3

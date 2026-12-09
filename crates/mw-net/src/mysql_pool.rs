@@ -143,6 +143,11 @@ impl BackendPool {
     /// database, else on none. It may still be on another: the caller moves it
     /// ([`BackendConn::start_on`], [`BackendManager::start_on_default`]).
     pub async fn checkout(&self, want: Option<&str>) -> Result<Lease, PoolError> {
+        self.lease(want, None).await
+    }
+
+    /// `select`: what a new connection selects while it is being opened.
+    async fn lease(&self, want: Option<&str>, select: Option<&str>) -> Result<Lease, PoolError> {
         let want = want.or(self.0.manager.default_database());
         let permit = timeout(WAIT_TIMEOUT, self.0.permits.clone().acquire_owned())
             .await
@@ -171,7 +176,7 @@ impl BackendPool {
             lease.conn = None;
         }
         lease.conn = Some(
-            timeout(CREATE_TIMEOUT, self.0.manager.create())
+            timeout(CREATE_TIMEOUT, self.0.manager.create(select))
                 .await
                 .map_err(|_| PoolError::ConnectTimeout)??,
         );
@@ -274,8 +279,23 @@ impl<'a> SessionLease<'a> {
 
     /// `want` chooses the connection at the first call only.
     pub async fn get(&mut self, want: Option<&str>) -> Result<&mut BackendConn, PoolError> {
+        self.get_or_open(want, None).await
+    }
+
+    /// [`Self::get`] for a caller that then sends `USE start`: a new connection
+    /// selects it with its first round trip. Not for the client's own `USE`,
+    /// which would run twice.
+    pub async fn get_on(&mut self, start: Option<&str>) -> Result<&mut BackendConn, PoolError> {
+        self.get_or_open(start, start).await
+    }
+
+    async fn get_or_open(
+        &mut self,
+        want: Option<&str>,
+        select: Option<&str>,
+    ) -> Result<&mut BackendConn, PoolError> {
         if self.lease.is_none() {
-            self.lease = Some(self.pool.checkout(want).await?);
+            self.lease = Some(self.pool.lease(want, select).await?);
         }
         Ok(self.lease.as_mut().expect("just set"))
     }

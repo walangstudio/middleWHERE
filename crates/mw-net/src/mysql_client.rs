@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use mysql_async::{prelude::Queryable, Column, Conn, OptsBuilder};
+use mysql_async::{prelude::Queryable, Column, Conn, OptsBuilder, Row};
 
 use mw_core::config::{Credential, Env};
 use mw_core::secret::SecretStr;
@@ -37,6 +37,18 @@ impl BackendOpts {
         }
     }
 
+    /// See [`pin_session`].
+    fn tail(&self) -> &'static [&'static str] {
+        // In this order, as two statements: MariaDB drops the history only at
+        // the end of a statement that profiling still records.
+        const TAIL: &[&str] = &["SET profiling_history_size = 0", "SET profiling = 0"];
+        if self.reset_on_release {
+            &[]
+        } else {
+            TAIL
+        }
+    }
+
     fn to_opts(&self) -> mysql_async::Opts {
         let mut b = OptsBuilder::default()
             .ip_or_hostname(self.host.clone())
@@ -46,6 +58,12 @@ impl BackendOpts {
             // The default logs in again at the path the server reports as its
             // socket, on this host: whoever listens there gets the password.
             .prefer_socket(false)
+            // Without these two the driver asks the server for them, a round
+            // trip. The first also limits what we receive: the protocol's
+            // maximum, so that only the server's own limit counts. The second
+            // is for the driver's pool, which we do not use.
+            .max_allowed_packet(Some(1 << 30))
+            .wait_timeout(Some(0))
             .stmt_cache_size(0);
         if let Some(db) = &self.database {
             b = b.db_name(Some(db.clone()));
@@ -65,6 +83,9 @@ pub struct BackendConn {
     /// Where the last login left it: normally none, or what `init_connect`
     /// picked.
     login_db: Option<String>,
+    /// The `USE` sent while connecting left warnings, which
+    /// [`Self::start_on`] has not reported yet.
+    use_warned: bool,
 }
 
 /// The server checks the database and the login's privileges on it at `USE`
@@ -98,7 +119,7 @@ impl BackendConn {
     /// [`DB_FRESH`]. Returns whether the `USE` left warnings.
     pub async fn start_on(&mut self, db: &str) -> Result<bool, BackendError> {
         if self.db.as_deref() == Some(db) && self.db_checked.elapsed() < DB_FRESH {
-            return Ok(false);
+            return Ok(std::mem::take(&mut self.use_warned));
         }
         self.use_db(db).await?;
         Ok(self.get_warnings() > 0)
@@ -151,6 +172,9 @@ pub enum BackendError {
     Mysql(#[from] mysql_async::Error),
     #[error("mysql backend session setup: {0}")]
     Setup(String),
+    /// A batch with more than the pins, refused at its first statement.
+    #[error("mysql backend: {0}")]
+    BatchRefused(mysql_async::Error),
 }
 
 /// sql_mode flags that change how MySQL lexes SQL away from what the firewall
@@ -159,8 +183,15 @@ pub enum BackendError {
 /// `ANSI_QUOTES`.
 const LEXER_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
 
+/// The server's `innodb_rollback_on_timeout`.
+const PROBE: &str = "SELECT @@GLOBAL.innodb_rollback_on_timeout";
+
 /// The selected database, and the column the server described it with.
 type Selected = (Option<String>, Option<Column>);
+
+/// What a statement of a batch did: its rows and warning count, or the
+/// server's refusal, after which the connection is still good.
+type Ran = Result<(Vec<Row>, u16), mysql_async::Error>;
 
 /// Make the backend lex like the firewall: utf8mb4 client charset, and none of
 /// [`LEXER_MODES`], whatever the server or `init_connect` configured. One
@@ -178,17 +209,25 @@ type Selected = (Option<String>, Option<Column>);
 /// [`BackendOpts::read_only`] makes the session's transactions read-only, on
 /// every pin: a reset undoes it. A server that refuses fails the pin.
 async fn pin_session(conn: &mut Conn, opts: &BackendOpts) -> Result<Selected, BackendError> {
-    let tail = (!opts.reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0");
-    pin_session_then(conn, opts.read_only, tail).await
+    Ok(pin_session_then(conn, opts.read_only, opts.tail(), &[])
+        .await?
+        .0)
 }
 
-/// [`pin_session`], with `tail` run last in the same batch. A `tail` naming a
-/// variable the server lacks (1193) is skipped; any other error fails.
+/// [`pin_session`], with `tail` and then `after` run last in the same batch. A
+/// `tail` statement naming a variable the server lacks (1193) ends the batch,
+/// which is no error; any other error fails, as does a `tail` statement that
+/// did not run otherwise. Returns what each of `after` did, up to the first
+/// refusal: after a skipped `tail` there may be fewer, or none.
+///
+/// The whole batch is sent before the pins are read back, so `after` must not
+/// depend on them.
 async fn pin_session_then(
     conn: &mut Conn,
     read_only: bool,
-    tail: Option<&str>,
-) -> Result<Selected, BackendError> {
+    tail: &[&str],
+    after: &[&str],
+) -> Result<(Selected, Vec<Ran>), BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
     // a known start, whatever init_connect or the server default says.
     const PIN: &str = "SET NAMES utf8mb4, autocommit = 1, \
@@ -197,17 +236,20 @@ async fn pin_session_then(
         ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ','))";
     const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
     const READ_BACK: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
-    let sql = [
-        Some(PIN),
-        read_only.then_some(READ_ONLY),
-        Some(READ_BACK),
-        tail,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("; ");
-    let mut batch = conn.query_iter(sql).await?;
+    let sql = [Some(PIN), read_only.then_some(READ_ONLY), Some(READ_BACK)]
+        .into_iter()
+        .flatten()
+        .chain(tail.iter().copied())
+        .chain(after.iter().copied())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut batch = conn.query_iter(sql).await.map_err(|e| {
+        if refused(&e) && !after.is_empty() {
+            BackendError::BatchRefused(e)
+        } else {
+            e.into()
+        }
+    })?;
     // An error is queued when the result before it ends, and returned by the
     // next collect: READ_ONLY's by its own.
     batch.collect::<mysql_async::Row>().await?;
@@ -222,10 +264,36 @@ async fn pin_session_then(
     let read: Vec<(Option<String>, Option<String>, Option<String>)> = batch.collect().await?;
     // The tail's error is queued when the SELECT ends and returned here; the
     // server sends nothing after it, so the connection is in sync either way.
-    batch
-        .drop_result()
-        .await
-        .or_else(|e| if unknown_variable(&e) { Ok(()) } else { Err(e) })?;
+    // `columns` tells a statement that ran from one that is not there because
+    // the batch ended early. `collect` returns no rows for both.
+    let mut skipped = false;
+    for _ in tail {
+        let there = batch.columns().is_some();
+        match batch.collect::<Row>().await {
+            Ok(_) if there => {}
+            Ok(_) => return Err(BackendError::Setup("the batch ended early".into())),
+            Err(e) if unknown_variable(&e) => {
+                skipped = true;
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut ran = Vec::new();
+    for _ in after.iter().filter(|_| !skipped) {
+        let there = batch.columns().is_some();
+        let warnings = batch.warnings();
+        match batch.collect::<Row>().await {
+            Ok(rows) if there => ran.push(Ok((rows, warnings))),
+            Ok(_) => break,
+            Err(e) if refused(&e) => {
+                ran.push(Err(e));
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    batch.drop_result().await?;
     let Some((mode, charset, db)) = read.into_iter().next() else {
         return Err(BackendError::Setup("session settings not read back".into()));
     };
@@ -236,14 +304,19 @@ async fn pin_session_then(
             "backend kept sql_mode {mode:?} / charset {charset:?}"
         )));
     }
-    Ok((db, column))
+    Ok(((db, column), ran))
 }
 
 /// Server errors sent right before the server closes the connection:
-/// shutdown, killed connection (MariaDB) or session, offline mode, idle
-/// timeout.
+/// shutdown, statement over its `max_allowed_packet`, killed connection
+/// (MariaDB) or session, offline mode, idle timeout.
 pub fn hangs_up(e: &mysql_async::Error) -> bool {
-    matches!(e, mysql_async::Error::Server(se) if matches!(se.code, 1053 | 1927 | 3032 | 3169 | 4031))
+    matches!(e, mysql_async::Error::Server(se) if matches!(se.code, 1053 | 1153 | 1927 | 3032 | 3169 | 4031))
+}
+
+/// The server said no and the connection is still good.
+pub fn refused(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(_)) && !hangs_up(e)
 }
 
 /// ER_UNKNOWN_SYSTEM_VARIABLE: the server has no such variable to pin.
@@ -252,8 +325,9 @@ fn unknown_variable(e: &mysql_async::Error) -> bool {
 }
 
 impl BackendManager {
-    pub(crate) async fn create(&self) -> Result<BackendConn, BackendError> {
-        let conn = self.connect().await;
+    /// A new connection, if possible on `start`: see [`Self::connect`].
+    pub(crate) async fn create(&self, start: Option<&str>) -> Result<BackendConn, BackendError> {
+        let conn = self.connect(start).await;
         if let Err(e) = &conn {
             self.last_error.record(e);
         }
@@ -348,35 +422,68 @@ impl BackendManager {
         Ok(killed?)
     }
 
-    async fn connect(&self) -> Result<BackendConn, BackendError> {
+    /// Log in, then pin, probe and select `start` in one round trip. If the
+    /// `USE` is refused or did not run, the connection is where the login
+    /// left it, and the caller's [`BackendConn::start_on`] sends it again.
+    ///
+    /// `USE` is last: the client chooses the name, and a refusal ends the
+    /// batch, which must not skip the profiling pin. It is also sent before
+    /// the charset is read back, so only an ASCII name goes along: in gbk and
+    /// the like, a multi-byte character can swallow one of two backticks, and
+    /// the rest of the name would run as SQL.
+    async fn connect(&self, start: Option<&str>) -> Result<BackendConn, BackendError> {
         let mut conn = Conn::new(self.opts.to_opts()).await?;
-        let (db, column) = pin_session(&mut conn, &self.opts).await?;
-        // Option<String>: query_first panics on a value it can't convert, and
-        // a proxy may answer NULL or "ON".
-        match conn
-            .query_first::<Option<String>, _>("SELECT @@GLOBAL.innodb_rollback_on_timeout")
-            .await
-        {
-            Ok(Some(Some(v))) => self
-                .rollback_on_timeout
-                .store(v == "1" || v.eq_ignore_ascii_case("on"), Relaxed),
+        let start = start.filter(|db| db.is_ascii() && Some(*db) != self.default_database());
+        let use_start = start.and_then(crate::router::use_statement);
+        let after: Vec<&str> = [Some(PROBE), use_start.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let pinned = pin_session_then(&mut conn, self.opts.read_only, self.opts.tail(), &after);
+        let ((login_db, column), ran) = match pinned.await {
+            // Perhaps a proxy that refuses the whole batch for one of `after`.
+            Err(BackendError::BatchRefused(_)) => {
+                (pin_session(&mut conn, &self.opts).await?, Vec::new())
+            }
+            pinned => pinned?,
+        };
+        let mut ran = ran.into_iter();
+        let probed = match ran.next() {
+            Some(probed) => probed.map(|(rows, _)| rows),
+            None => conn.query(PROBE).await,
+        };
+        match probed {
+            // A proxy may answer NULL, "ON" or nothing.
+            Ok(rows) => {
+                let v = rows.first().and_then(|r| r.get_opt::<String, _>(0)?.ok());
+                if let Some(v) = v {
+                    self.rollback_on_timeout
+                        .store(v == "1" || v.eq_ignore_ascii_case("on"), Relaxed);
+                }
+            }
             // A server, or a proxy in front of one, that refuses the probe
             // keeps what an earlier connection saw. Only tunes rollback tracking.
-            Ok(_) => {}
-            Err(e) if matches!(e, mysql_async::Error::Server(_)) && !hangs_up(&e) => {}
+            Err(e) if refused(&e) => {}
             // Anything else may have left the connection broken.
             Err(e) => return Err(e.into()),
         }
         *self
             .login_on_none
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = column.filter(|_| db.is_none());
-        Ok(BackendConn {
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            column.filter(|_| login_db.is_none());
+        let mut conn = BackendConn {
             conn,
-            login_db: db.clone(),
-            db,
+            db: login_db.clone(),
+            login_db,
             db_checked: Instant::now(),
-        })
+            use_warned: false,
+        };
+        if let (Some(db), Some(Ok((_, warnings)))) = (start, ran.next()) {
+            conn.picked(db.to_string());
+            conn.use_warned = warnings > 0;
+        }
+        Ok(conn)
     }
 }
 
@@ -410,7 +517,7 @@ mod tests {
                 state: "HY000".into(),
             })
         };
-        for code in [1053, 1927, 3032, 3169, 4031] {
+        for code in [1053, 1153, 1927, 3032, 3169, 4031] {
             assert!(hangs_up(&server(code)), "{code}");
         }
         // Deadlock, duplicate key: the connection is still good.
@@ -431,17 +538,20 @@ mod tests {
         let want_db = opts.db_name().map(str::to_owned);
         let mut conn = Conn::new(opts).await.unwrap();
 
-        let (db, _) = pin_session_then(&mut conn, false, Some("SET mw_no_such_variable = 0"))
+        let skipped = &["SET mw_no_such_variable = 0", "SET profiling = 0"];
+        let ((db, _), ran) = pin_session_then(&mut conn, false, skipped, &["SELECT 1"])
             .await
             .unwrap();
         assert_eq!(db, want_db);
+        assert!(ran.is_empty(), "the skipped tail ends the batch: {ran:?}");
         let charset: Option<String> = conn
             .query_first("SELECT @@SESSION.character_set_client")
             .await
             .unwrap();
         assert_eq!(charset.as_deref(), Some("utf8mb4"));
 
-        let err = pin_session_then(&mut conn, false, Some("SET SESSION autocommit = 'bogus'"))
+        let bad = &["SET SESSION autocommit = 'bogus'"];
+        let err = pin_session_then(&mut conn, false, bad, &[])
             .await
             .unwrap_err();
         assert!(
