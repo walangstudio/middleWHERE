@@ -158,8 +158,9 @@ impl BastionSession {
             // Every channel shares this socket: Nagle delays one session's
             // small packets behind another's.
             nodelay: true,
-            // At most this much per round trip. russh's 2 MiB halves the speed
-            // of a large result at 280 ms. It buffers 100 packets either way.
+            // At most this much per round trip, and buffered per tunnel whose
+            // client does not read. russh's 2 MiB halves the speed of a large
+            // result at 280 ms.
             window_size: 8 * 1024 * 1024,
             ..Default::default()
         });
@@ -242,10 +243,10 @@ impl BastionSession {
         &self,
         target_host: &str,
         target_port: u16,
-    ) -> Result<russh::Channel<client::Msg>> {
+    ) -> Result<client::FlowStream> {
         let ch = self
             .handle
-            .channel_open_direct_tcpip(target_host, target_port as u32, "127.0.0.1", 0)
+            .channel_open_direct_tcpip_stream(target_host, target_port as u32, "127.0.0.1", 0)
             .await
             .with_context(|| format!("direct-tcpip {}:{}", target_host, target_port))?;
         Ok(ch)
@@ -467,7 +468,7 @@ impl BastionSlot {
     /// session is dead. A channel the bastion refuses (backend down) is the
     /// backend's failure, not the session's: no redial, so one env's dead
     /// backend never makes every connect redial the shared bastion.
-    pub async fn open_channel(&self, host: &str, port: u16) -> Result<russh::Channel<client::Msg>> {
+    pub async fn open_channel(&self, host: &str, port: u16) -> Result<client::FlowStream> {
         let mut redialed = false;
         loop {
             let session = self.session().await?;
@@ -621,14 +622,13 @@ pub async fn start_local_forward(
             let slot = slot.clone();
             let target_host = target_host.clone();
             tokio::spawn(async move {
-                let ch = match slot.open_channel(&target_host, target_port).await {
+                let mut server_stream = match slot.open_channel(&target_host, target_port).await {
                     Ok(c) => c,
                     Err(e) => {
                         warn!(err = %e, "direct-tcpip open failed");
                         return;
                     }
                 };
-                let mut server_stream = ch.into_stream();
                 if let Err(e) = copy_bidirectional(&mut client_sock, &mut server_stream).await {
                     debug!(err = %e, "tunnel closed");
                 }

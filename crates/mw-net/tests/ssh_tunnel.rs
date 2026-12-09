@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use mw_core::config::{Bastion, BastionAuth, HostKeyFingerprint};
 use mw_core::secret::SecretStr;
-use mw_net::ssh::{start_local_forward, BastionRegistry};
+use mw_net::ssh::{start_local_forward, BastionRegistry, LocalForward};
 
 const SSH_USER: &str = "tester";
 const SSH_PASSWORD: &str = "tunnel-pw-9f7a1d";
@@ -98,15 +98,34 @@ impl server::Handler for TestSshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         // Like OpenSSH: reach the target first, refuse the channel if it is down.
-        let Ok(mut upstream) = TcpStream::connect((host_to_connect, port_to_connect as u16)).await
+        let Ok(upstream) = TcpStream::connect((host_to_connect, port_to_connect as u16)).await
         else {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
         reply.accept().await;
+        // Like OpenSSH: EOF half-closes the target, CLOSE drops it.
         tokio::spawn(async move {
-            let mut stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            let (mut rx, tx) = channel.split();
+            let (mut up_r, mut up_w) = upstream.into_split();
+            let mut w = tx.make_writer();
+            let down = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut up_r, &mut w).await;
+                let _ = w.shutdown().await;
+            });
+            while let Some(msg) = rx.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } if up_w.write_all(&data).await.is_err() => {
+                        break
+                    }
+                    russh::ChannelMsg::Eof => {
+                        let _ = up_w.shutdown().await;
+                    }
+                    russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            down.abort();
         });
         Ok(())
     }
@@ -557,4 +576,205 @@ async fn any_of_several_pins_is_accepted() {
         .await
         .expect("the second pin matches");
     assert_eq!(slot.dials(), 1);
+}
+
+/// A server that sends `len` bytes (byte i is `i % 251`) to each connection,
+/// then closes it. Returns its port, the bytes it has sent so far, and
+/// whether each connection took all.
+async fn spawn_flood_server(
+    len: usize,
+) -> (
+    u16,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::mpsc::UnboundedReceiver<bool>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let counter = sent.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (tx, counter) = (tx.clone(), counter.clone());
+            tokio::spawn(async move {
+                let mut at = 0;
+                while at < len {
+                    let n = (len - at).min(64 * 1024);
+                    let chunk: Vec<u8> = (at..at + n).map(|i| (i % 251) as u8).collect();
+                    if sock.write_all(&chunk).await.is_err() {
+                        let _ = tx.send(false);
+                        return;
+                    }
+                    at += n;
+                    counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = tx.send(true);
+            });
+        }
+    });
+    (port, sent, rx)
+}
+
+/// Reads a length (8 bytes LE) and that many bytes, then answers whether
+/// they are the flood pattern.
+async fn spawn_sink_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut len = [0u8; 8];
+                if sock.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut got = vec![0u8; u64::from_le_bytes(len) as usize];
+                if sock.read_exact(&mut got).await.is_ok() {
+                    let _ = sock.write_all(&[u8::from(is_flood(&got))]).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+fn is_flood(got: &[u8]) -> bool {
+    got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8)
+}
+
+const FLOOD: usize = 32 * 1024 * 1024;
+
+/// One tunnel to a flood server and one to an echo server, both on one
+/// bastion session: (flood port, echo port, what the flood server saw, and
+/// what keeps them up).
+async fn flood_and_echo(
+    bastion_port: Option<u16>,
+) -> (u16, u16, Flood, (LocalForward, LocalForward)) {
+    flood_and(bastion_port, FLOOD, spawn_echo_server().await).await
+}
+
+type Flood = (
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::mpsc::UnboundedReceiver<bool>,
+);
+
+async fn flood_and(
+    bastion_port: Option<u16>,
+    len: usize,
+    echo_port: u16,
+) -> (u16, u16, Flood, (LocalForward, LocalForward)) {
+    let (flood_port, sent, took) = spawn_flood_server(len).await;
+    let (sshd_port, fp) = spawn_sshd().await;
+    let bastion = build_bastion(bastion_port.unwrap_or(sshd_port), vec![fp]).await;
+    let slot = BastionRegistry::new()
+        .get_or_open("test", &bastion, false)
+        .await
+        .unwrap();
+    let flood = start_local_forward(slot.clone(), "127.0.0.1".into(), flood_port)
+        .await
+        .unwrap();
+    let echo = start_local_forward(slot, "127.0.0.1".into(), echo_port)
+        .await
+        .unwrap();
+    (
+        flood.local_port,
+        echo.local_port,
+        (sent, took),
+        (flood, echo),
+    )
+}
+
+/// A tunnel whose client stops reading holds up no other tunnel on the same
+/// bastion, and its client later gets every byte, then EOF. russh 0.65.4
+/// stopped the whole session once 100 packets waited for that client.
+#[tokio::test]
+async fn stalled_client_holds_up_no_other_tunnel() {
+    let (flood, echo, (sent, _), _up) = flood_and_echo(None).await;
+    let mut stalled = TcpStream::connect(("127.0.0.1", flood)).await.unwrap();
+    // Long enough for a stock client to fill its queue and stop.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let early = sent.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("sent before the client read: {early}");
+    assert!(early < FLOOD, "buffered without bound: {early}");
+    for i in 0..3 {
+        let msg = format!("ping-{i}");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            echo_round_trip(echo, msg.as_bytes()),
+        )
+        .await
+        .expect("the other tunnel answers while one client stalls")
+        .unwrap();
+        assert_eq!(got, msg.as_bytes());
+    }
+
+    let mut got = Vec::with_capacity(FLOOD);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        stalled.read_to_end(&mut got),
+    )
+    .await
+    .expect("the stalled client reads on")
+    .unwrap();
+    assert_eq!(got.len(), FLOOD);
+    assert!(is_flood(&got));
+}
+
+/// A stalled client that leaves closes its channel, so the backend sees its
+/// connection end, and the session goes on.
+#[tokio::test]
+async fn stalled_client_that_leaves_closes_its_channel() {
+    // Sends until the connection ends.
+    let (flood, echo, (_, mut took), _up) =
+        flood_and(None, usize::MAX, spawn_echo_server().await).await;
+    let stalled = TcpStream::connect(("127.0.0.1", flood)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    drop(stalled);
+    let took = tokio::time::timeout(std::time::Duration::from_secs(10), took.recv())
+        .await
+        .expect("the backend connection ends");
+    assert_eq!(took, Some(false), "the backend did not get to send it all");
+    assert_eq!(echo_round_trip(echo, b"after").await.unwrap(), b"after");
+}
+
+/// When the bastion goes, a stalled client still reads what was buffered
+/// for it, then the end, in bounded time.
+#[tokio::test]
+async fn stalled_client_gets_its_bytes_then_the_end_when_the_bastion_drops() {
+    let sshd = {
+        let (port, _) = spawn_sshd().await;
+        port
+    };
+    let link = Link::up(0, sshd).await;
+    let (flood, _, _, _up) = flood_and_echo(Some(link.port)).await;
+    let mut stalled = TcpStream::connect(("127.0.0.1", flood)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    link.cut().await;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stalled.read_to_end(&mut got),
+    )
+    .await
+    .expect("the stalled client sees the end");
+    assert!(!got.is_empty() && got.len() < FLOOD, "{}", got.len());
+    assert!(is_flood(&got));
+}
+
+/// A large upload, then the answer.
+#[tokio::test]
+async fn large_upload_through_one_tunnel() {
+    const LEN: usize = 16 * 1024 * 1024;
+    let (_, sink, _, _up) = flood_and(None, 0, spawn_sink_server().await).await;
+    let mut c = TcpStream::connect(("127.0.0.1", sink)).await.unwrap();
+    let sent: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+    let mut answer = [0u8; 1];
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        c.write_all(&(LEN as u64).to_le_bytes()).await?;
+        c.write_all(&sent).await?;
+        c.read_exact(&mut answer).await
+    })
+    .await
+    .expect("the upload is answered")
+    .unwrap();
+    assert_eq!(answer, [1], "the sink got every byte in order");
 }

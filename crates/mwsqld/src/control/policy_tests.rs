@@ -606,10 +606,13 @@ async fn pg_flip(t: &'static str, bastion: bool) {
     pg_teardown(&admin, t).await;
 }
 
-/// A client that stops reading holds up everything on its bastion, the cancels
-/// too. The change must not wait for it, and must say if it left something.
+/// A client that stops reading holds up nothing else on its bastion: the
+/// change cancels the writer behind the same bastion at once, and no write is
+/// left running. In 0.6.5 the cancel waited behind the stalled client. The
+/// stalled client's own query may still count as not ended cleanly: MySQL
+/// does not stop a statement blocked in a send at once.
 #[tokio::test]
-async fn mysql_tightening_with_a_stalled_bastion_tells_the_truth() {
+async fn mysql_tightening_with_a_stalled_client_on_the_bastion() {
     let Some(s) = mysql_server() else { return };
     const T: &str = "mw_ro_stall";
     let mut admin = mysql_direct(&s).await;
@@ -635,26 +638,26 @@ async fn mysql_tightening_with_a_stalled_bastion_tells_the_truth() {
 
     let started = Instant::now();
     let r = p.try_policy(PolicyTarget::ReadOnly).await;
-    assert!(started.elapsed() < Duration::from_secs(30), "{r:?}");
-    assert!(writer.await.unwrap().is_err());
+    assert!(
+        started.elapsed() < NOT_WAITED_FOR,
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&r, Response::Ok)
+            || matches!(&r, Response::Error(m) if m.contains("1 session(s) did not end cleanly")),
+        "{r:?}"
+    );
+    // Cancelled, MySQL ends SLEEP and still inserts; MariaDB fails it.
+    let _ = writer.await.unwrap();
     let running: Vec<u64> = admin
         .query(format!(
             "SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO {T}%'"
         ))
         .await
         .unwrap();
-    eprintln!("{r:?}, still running: {running:?}");
-    if !running.is_empty() {
-        assert!(
-            format!("{r:?}").contains("may still be running"),
-            "{r:?}: {running:?}"
-        );
-    }
-    for id in running {
-        let _ = admin.query_drop(format!("KILL {id}")).await;
-    }
+    assert!(running.is_empty(), "write left running: {running:?}");
     drop(unread);
-    // The new policy is live either way.
     let mut c = p.mysql().await;
     assert!(c
         .query_drop(format!("INSERT INTO {T} VALUES (1)"))

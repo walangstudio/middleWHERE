@@ -5,6 +5,34 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.6] - 2026-12-09
+
+Fixes the two known issues of 0.6.5.
+
+### Fixed
+- **A client that stops reading a large result no longer holds up the other
+  sessions behind the same bastion.** Only its own session waits, with up to
+  8 MiB held for it; the others go on, and a policy change cancels what they
+  run at once. The SSH library (russh) refilled a channel's window when data
+  arrived, not when it was read. middleWHERE carries a patched copy of it in
+  `vendor/russh` until upstream has the fix.
+- **A new MySQL connection takes fewer round trips:** two fewer, three with a
+  database (`-D`). At 280 ms to the bastion, the first query of a new
+  connection took 2.6-3.1 s in 0.6.5 and takes 1.7-2.3 s now.
+- MariaDB: a connection returned to the pool without a reset kept its
+  profiling history (`SHOW PROFILES`) for the next session.
+
+### Changed
+- A statement larger than the server's `max_allowed_packet` now reaches the
+  server, which refuses it and ends the session (error 1153). That connection
+  is not reused.
+- A new connection that dies while selecting the client's database: "backend
+  unavailable" at once, where 0.6.5 tried another connection. One whose
+  database selection hangs gives up after 15 s, as for the rest of its setup;
+  0.6.5 gave up after 5 s and tried another.
+- Memory: up to 8 MiB per tunneled connection whose client does not read, up
+  from about 3 MiB.
+
 ## [0.6.5] - 2026-12-08
 
 Security release, with speed fixes for MySQL and for distant bastions. An env
