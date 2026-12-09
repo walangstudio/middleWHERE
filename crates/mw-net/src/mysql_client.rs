@@ -38,8 +38,15 @@ impl BackendOpts {
     }
 
     /// See [`pin_session`].
-    fn tail(&self) -> Option<&'static str> {
-        (!self.reset_on_release).then_some("SET profiling = 0, profiling_history_size = 0")
+    fn tail(&self) -> &'static [&'static str] {
+        // In this order, as two statements: MariaDB drops the history only at
+        // the end of a statement that profiling still records.
+        const TAIL: &[&str] = &["SET profiling_history_size = 0", "SET profiling = 0"];
+        if self.reset_on_release {
+            &[]
+        } else {
+            TAIL
+        }
     }
 
     fn to_opts(&self) -> mysql_async::Opts {
@@ -208,16 +215,17 @@ async fn pin_session(conn: &mut Conn, opts: &BackendOpts) -> Result<Selected, Ba
 }
 
 /// [`pin_session`], with `tail` and then `after` run last in the same batch. A
-/// `tail` naming a variable the server lacks (1193) is skipped; any other
-/// error fails. Returns what each of `after` did, up to the first refusal. A
-/// skipped `tail` ends the batch too, so there may be fewer, or none.
+/// `tail` statement naming a variable the server lacks (1193) ends the batch,
+/// which is no error; any other error fails, as does a `tail` statement that
+/// did not run otherwise. Returns what each of `after` did, up to the first
+/// refusal: after a skipped `tail` there may be fewer, or none.
 ///
 /// The whole batch is sent before the pins are read back, so `after` must not
 /// depend on them.
 async fn pin_session_then(
     conn: &mut Conn,
     read_only: bool,
-    tail: Option<&str>,
+    tail: &[&str],
     after: &[&str],
 ) -> Result<(Selected, Vec<Ran>), BackendError> {
     // autocommit too: the proxy reports the session's transaction state from
@@ -228,17 +236,13 @@ async fn pin_session_then(
         ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',ANSI,', ','))";
     const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
     const READ_BACK: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, DATABASE()";
-    let sql = [
-        Some(PIN),
-        read_only.then_some(READ_ONLY),
-        Some(READ_BACK),
-        tail,
-    ]
-    .into_iter()
-    .flatten()
-    .chain(after.iter().copied())
-    .collect::<Vec<_>>()
-    .join("; ");
+    let sql = [Some(PIN), read_only.then_some(READ_ONLY), Some(READ_BACK)]
+        .into_iter()
+        .flatten()
+        .chain(tail.iter().copied())
+        .chain(after.iter().copied())
+        .collect::<Vec<_>>()
+        .join("; ");
     let mut batch = conn.query_iter(sql).await.map_err(|e| {
         if refused(&e) && !after.is_empty() {
             BackendError::BatchRefused(e)
@@ -262,17 +266,21 @@ async fn pin_session_then(
     // server sends nothing after it, so the connection is in sync either way.
     // `columns` tells a statement that ran from one that is not there because
     // the batch ended early. `collect` returns no rows for both.
-    if tail.is_some() {
+    let mut skipped = false;
+    for _ in tail {
         let there = batch.columns().is_some();
         match batch.collect::<Row>().await {
             Ok(_) if there => {}
             Ok(_) => return Err(BackendError::Setup("the batch ended early".into())),
-            Err(e) if unknown_variable(&e) => {}
+            Err(e) if unknown_variable(&e) => {
+                skipped = true;
+                break;
+            }
             Err(e) => return Err(e.into()),
         }
     }
     let mut ran = Vec::new();
-    for _ in after {
+    for _ in after.iter().filter(|_| !skipped) {
         let there = batch.columns().is_some();
         let warnings = batch.warnings();
         match batch.collect::<Row>().await {
@@ -530,7 +538,7 @@ mod tests {
         let want_db = opts.db_name().map(str::to_owned);
         let mut conn = Conn::new(opts).await.unwrap();
 
-        let skipped = Some("SET mw_no_such_variable = 0");
+        let skipped = &["SET mw_no_such_variable = 0", "SET profiling = 0"];
         let ((db, _), ran) = pin_session_then(&mut conn, false, skipped, &["SELECT 1"])
             .await
             .unwrap();
@@ -542,7 +550,7 @@ mod tests {
             .unwrap();
         assert_eq!(charset.as_deref(), Some("utf8mb4"));
 
-        let bad = Some("SET SESSION autocommit = 'bogus'");
+        let bad = &["SET SESSION autocommit = 'bogus'"];
         let err = pin_session_then(&mut conn, false, bad, &[])
             .await
             .unwrap_err();

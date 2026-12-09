@@ -786,8 +786,31 @@ async fn dollar_probe_keeps_the_pending_database() {
     assert_eq!(err_code(&command(&mut s, 0x03, b"SELECT 1").await), 1049);
 }
 
+/// Whether the server keeps statement history in performance_schema, which
+/// [`backend_log`] reads. MySQL does by default. MariaDB has performance_schema
+/// off unless started with it, and then records statements only with the
+/// consumers turned on here. Tests that need it skip without it.
+async fn records_statements(admin: &mut Conn) -> bool {
+    let on: Option<i64> = admin
+        .query_first("SELECT @@performance_schema")
+        .await
+        .unwrap();
+    if on != Some(1) {
+        eprintln!("skipping: the server runs without performance_schema");
+        return false;
+    }
+    admin
+        .query_drop(
+            "UPDATE performance_schema.setup_consumers SET ENABLED = 'YES' \
+             WHERE NAME IN ('events_statements_current', 'events_statements_history')",
+        )
+        .await
+        .unwrap();
+    true
+}
+
 /// Statements the backend finished on connection `id`, oldest first, from
-/// performance_schema (on by default): (event id, event name, SQL text).
+/// performance_schema: (event id, event name, SQL text).
 async fn backend_log(admin: &mut Conn, id: u32) -> Vec<(u64, String, String)> {
     let log: Vec<(u64, String, Option<String>)> = admin
         .exec(
@@ -852,7 +875,7 @@ async fn release_traffic(
 }
 
 fn is_reset_and_pin(traffic: &[(u64, String, String)]) -> bool {
-    traffic.iter().any(|e| e.1.contains("Reset Connection"))
+    traffic.iter().any(|e| e.1.eq_ignore_ascii_case("statement/com/Reset Connection"))
         && traffic.iter().any(|e| e.2.starts_with("SET NAMES utf8mb4"))
 }
 
@@ -871,6 +894,9 @@ async fn clean_session_skips_the_reset() {
     let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
         .await
         .unwrap();
+    if !records_statements(&mut admin).await {
+        return;
+    }
     admin
         .query_drop("CREATE DATABASE IF NOT EXISTS mw_fast_db")
         .await
@@ -1020,6 +1046,9 @@ async fn spaced_call_to_a_stored_function_is_dirty() {
     let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
         .await
         .unwrap();
+    if !records_statements(&mut admin).await {
+        return;
+    }
     admin
         .query_drop(
             "DROP FUNCTION IF EXISTS count; \
@@ -1331,6 +1360,9 @@ async fn picked_database_stays_until_a_session_wants_another() {
     let mut admin = Conn::new(mysql_async::Opts::from_url(&url).unwrap())
         .await
         .unwrap();
+    if !records_statements(&mut admin).await {
+        return;
+    }
     admin.query_drop(TRACK_DBS).await.unwrap();
     let limits = mw_net::idle::SessionLimits::default();
     let (a, b, q) = (Some("mw_td_a"), Some("mw_td_b"), Some("mw_td`q"));
@@ -1592,6 +1624,9 @@ async fn stale_database_privileges_are_refreshed() {
     let _globals = SERVER_GLOBALS.lock().await;
     let opts = mysql_async::Opts::from_url(&url).unwrap();
     let mut admin = Conn::new(opts.clone()).await.unwrap();
+    if !records_statements(&mut admin).await {
+        return;
+    }
     admin
         .query_drop(
             "CREATE DATABASE IF NOT EXISTS mw_rv; \
@@ -1977,7 +2012,7 @@ async fn new_connection_takes_one_batch() {
     for (read_only, reset_on_release) in
         [(false, false), (true, false), (false, true), (true, true)]
     {
-        let pins = 2 + usize::from(read_only) + usize::from(!reset_on_release);
+        let pins = 2 + usize::from(read_only) + 2 * usize::from(!reset_on_release);
         let (short, long) = (format!("batch of {pins}"), format!("batch of {}", pins + 2));
         let (short, long) = (&*short, &*long);
         let env = || FakeBackend {
