@@ -31,7 +31,8 @@ fn peer_is_ours(peer: SocketAddrV4, here: SocketAddrV4) -> io::Result<bool> {
 }
 
 /// The account that owns the established connection `from` -> `to` in a
-/// `/proc/net/tcp` table, if there is exactly one.
+/// `/proc/net/tcp` table. The table is read in pieces: while other sockets come
+/// and go, the kernel can list this one several times.
 #[cfg(target_os = "linux")]
 fn owner(table: &str, from: SocketAddrV4, to: SocketAddrV4) -> Option<u32> {
     // The address is printed as the number it is in memory.
@@ -44,10 +45,8 @@ fn owner(table: &str, from: SocketAddrV4, to: SocketAddrV4) -> Option<u32> {
         let f: Vec<&str> = line.split_ascii_whitespace().collect();
         (f.len() > 7 && f[1] == from && f[2] == to && f[3] == "01").then(|| f[7].parse().ok())
     });
-    match (uids.next(), uids.next()) {
-        (Some(uid), None) => uid,
-        _ => None,
-    }
+    let uid = uids.next()??;
+    uids.all(|u| u == Some(uid)).then_some(uid)
 }
 
 #[cfg(windows)]
@@ -162,7 +161,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
-    fn proc_table_needs_one_exact_established_match() {
+    fn proc_table_needs_an_exact_established_match() {
         let row = |l: &str, r: &str, st: &str| {
             format!("   0: {l} {r} {st} 00000000:00000000 00:00000000 00000000     7        0 1\n")
         };
@@ -177,10 +176,13 @@ mod tests {
         let (a, b) = ("0100007F:1000", "0100007F:0CEA");
         let hit = row(a, b, "01");
         assert_eq!(find(hit.clone()), Some(7));
-        // The accepting end, another state, two matches, nothing.
+        assert_eq!(find(hit.clone() + &hit), Some(7), "listed twice");
+        let other = hit.replace("     7 ", "     8 ");
+        assert_eq!(find(other.clone()), Some(8));
+        assert_eq!(find(hit + &other), None);
+        // The accepting end, another state, nothing.
         assert_eq!(find(row(b, a, "01")), None);
         assert_eq!(find(row(a, b, "06")), None);
-        assert_eq!(find(hit.clone() + &hit), None);
         assert_eq!(find(String::new()), None);
     }
 }
