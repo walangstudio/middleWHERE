@@ -393,7 +393,9 @@ where
     let conn = match checked_out {
         Ok(c) => c,
         Err(e) => {
-            warn!(env = env_name, err = %e, "pool exhausted / unreachable");
+            if !stop.is_set() {
+                warn!(env = env_name, err = %e, "pool exhausted / unreachable");
+            }
             AuditEvent::new(
                 env_name,
                 client_user,

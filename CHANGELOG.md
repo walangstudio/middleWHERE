@@ -68,7 +68,7 @@ database too.
 - **`init` and `install-service` refuse an `mwsqld` that anyone but root (Windows:
   administrators) can replace**, or whose path the service files cannot hold, and
   print what to do. On Windows `init` also refuses to start an existing service
-  that runs another file.
+  that runs another file, or whose path has spaces and no quotes.
 
 ### Known issue
 - Not new: a client that stops reading a large result holds up the other

@@ -523,7 +523,7 @@ pub(crate) fn add_admin(user: &str) -> Result<()> {
             .output()
             .context("run net.exe")?;
         let why = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() && !already_member(&why) {
+        if !out.status.success() && !already_member(&why, user) {
             bail!("add {user} to {group}: {}", why.trim());
         }
     } else {
@@ -540,8 +540,10 @@ pub(crate) fn add_admin(user: &str) -> Result<()> {
 }
 
 /// `net localgroup /add` on a member, in any language: `System error 1378 ...`.
-fn already_member(stderr: &str) -> bool {
+fn already_member(stderr: &str, user: &str) -> bool {
+    // Other errors repeat the name, which may have the number in it.
     stderr
+        .replace(user, "")
         .split(|c: char| !c.is_ascii_digit())
         .any(|n| n == "1378")
 }
@@ -772,10 +774,14 @@ mod tests {
     #[test]
     fn adding_a_member_again_is_no_failure() {
         assert!(already_member(
-            "System error 1378 has occurred.\r\n\r\nThe specified account name is already a member\r\n"
+            "System error 1378 has occurred.\r\n\r\nThe specified account name is already a member\r\n",
+            "ops"
         ));
-        assert!(!already_member("System error 1376 has occurred."));
-        assert!(!already_member("There is no such global user or group: x."));
+        assert!(!already_member("System error 1376 has occurred.", "ops"));
+        assert!(!already_member(
+            "There is no such global user or group: team-1378.",
+            "team-1378"
+        ));
     }
 
     #[test]

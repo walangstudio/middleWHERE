@@ -70,6 +70,8 @@ pub fn problems(path: &Path) -> Result<Vec<String>> {
     let mut todo = vec![path.to_path_buf()];
     let mut links = 0;
     while let Some(path) = todo.pop() {
+        // Without this, `link/` and `link/.` are seen as what they lead to.
+        let path: PathBuf = path.components().collect();
         for (depth, p) in path.ancestors().enumerate() {
             let check = || format!("check {}", p.display());
             if p.symlink_metadata().with_context(check)?.is_symlink() {
@@ -477,7 +479,7 @@ mod tests {
         }
         let dir = tempfile::Builder::new()
             .prefix("mw")
-            .tempdir_in("/opt")
+            .tempdir_in("/var/lib")
             .unwrap();
         let mode = |p: &Path, m| std::fs::set_permissions(p, PermissionsExt::from_mode(m)).unwrap();
         let sub = dir.path().join("bin");
@@ -499,6 +501,17 @@ mod tests {
         assert!(problems(&good).unwrap().is_empty());
         symlink(&link, dir.path().join("link2")).unwrap();
         assert!(!problems(&dir.path().join("link2")).unwrap().is_empty());
+        // current -> alias/ -> a link others can replace -> bin
+        let folder = links.path().join("bin");
+        symlink(&sub, &folder).unwrap();
+        symlink(&folder, dir.path().join("alias")).unwrap();
+        for end in ["", "/", "/.", "//./"] {
+            let current = dir.path().join("current");
+            symlink(format!("{}/alias{end}", dir.path().display()), &current).unwrap();
+            let found = problems(&current.join("mwsqld")).unwrap();
+            assert!(!found.is_empty(), "alias{end}");
+            std::fs::remove_file(&current).unwrap();
+        }
         for p in [dir.path(), &sub, &file] {
             for bad in [0o775, 0o757] {
                 mode(p, bad);
