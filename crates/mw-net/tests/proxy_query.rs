@@ -148,19 +148,32 @@ async fn spawn_proxy_pool(
     limits: mw_net::idle::SessionLimits,
     reset_on_release: bool,
 ) -> (std::net::SocketAddr, BackendPool) {
+    let opts = BackendOpts {
+        reset_on_release,
+        ..backend_opts(url)
+    };
+    spawn_proxy_opts(opts, max_pool, limits).await
+}
+
+fn backend_opts(url: &str) -> BackendOpts {
     let opts = mysql_async::Opts::from_url(url).expect("valid MYSQL_TEST_URL");
-    let pool = build_pool(
-        BackendOpts {
-            host: opts.ip_or_hostname().to_string(),
-            port: opts.tcp_port(),
-            user: opts.user().unwrap_or("").to_string(),
-            password: mw_core::secret::SecretStr::new(opts.pass().unwrap_or("")),
-            database: opts.db_name().map(|s| s.to_string()),
-            reset_on_release,
-            read_only: false,
-        },
-        max_pool,
-    );
+    BackendOpts {
+        host: opts.ip_or_hostname().to_string(),
+        port: opts.tcp_port(),
+        user: opts.user().unwrap_or("").to_string(),
+        password: mw_core::secret::SecretStr::new(opts.pass().unwrap_or("")),
+        database: opts.db_name().map(|s| s.to_string()),
+        reset_on_release: false,
+        read_only: false,
+    }
+}
+
+async fn spawn_proxy_opts(
+    opts: BackendOpts,
+    max_pool: u32,
+    limits: mw_net::idle::SessionLimits,
+) -> (std::net::SocketAddr, BackendPool) {
+    let pool = build_pool(opts, max_pool);
     let served = pool.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1714,6 +1727,9 @@ struct FakeBackend {
     keeps_db: bool,
     /// What `@@socket` answers.
     socket: Option<String>,
+    /// Of the proxy in front.
+    read_only: bool,
+    reset_on_release: bool,
     /// For statements that start with this.
     fault: Option<(&'static str, Fault)>,
     /// Refuses a batch with the probe in it.
@@ -1721,7 +1737,7 @@ struct FakeBackend {
     /// The client charset, whatever `SET NAMES` says.
     charset: Option<&'static str>,
     /// The answer to [`PROBE`].
-    probe: Option<&'static str>,
+    probe: std::sync::Mutex<Option<&'static str>>,
     use_warnings: u8,
     /// Every COM_QUERY since the last look.
     seen: std::sync::Mutex<Vec<String>>,
@@ -1735,7 +1751,6 @@ struct FakeBackend {
 }
 
 impl FakeBackend {
-    /// A proxy with no reset_on_release in front of it.
     async fn spawn(
         self,
         default_db: &str,
@@ -1762,7 +1777,12 @@ impl FakeBackend {
         });
         let url = format!("mysql://fake:{CLIENT_TOKEN}@127.0.0.1:{port}/{default_db}");
         let limits = mw_net::idle::SessionLimits::default();
-        let (addr, pool) = spawn_proxy_pool(&url, max_pool, limits, false).await;
+        let opts = BackendOpts {
+            read_only: fake.read_only,
+            reset_on_release: fake.reset_on_release,
+            ..backend_opts(&url)
+        };
+        let (addr, pool) = spawn_proxy_opts(opts, max_pool, limits).await;
         (fake, addr, pool)
     }
 
@@ -1859,7 +1879,9 @@ impl FakeBackend {
                 let charset = self.charset.unwrap_or("utf8mb4").to_string();
                 fake_rows(&[Some(String::new()), Some(charset), db.clone()], more)
             }
-            _ if sql.starts_with(PROBE) => fake_rows(&[self.probe.map(str::to_string)], more),
+            _ if sql.starts_with(PROBE) => {
+                fake_rows(&[self.probe.lock().unwrap().map(str::to_string)], more)
+            }
             _ if sql.starts_with("SELECT @@") => {
                 let row: Vec<_> = sql
                     .split(',')
@@ -1951,60 +1973,65 @@ async fn first_session(fake: FakeBackend, db: &str) -> (Vec<String>, u16, Vec<St
 #[tokio::test]
 async fn new_connection_takes_one_batch() {
     const UNAVAILABLE: u16 = 1815;
-    let long = "batch of 5";
     let alone = "USE `a`";
-    for (at, fault, want, code) in [
-        ("none", Fault::HangUp, &[long, WRITE][..], 0),
-        (PIN, Fault::HangUp, &[long], UNAVAILABLE),
-        (READ_BACK, Fault::HangUp, &[long], UNAVAILABLE),
-        (READ_BACK, Fault::End, &[long], UNAVAILABLE),
-        (TAIL, Fault::HangUp, &[long], UNAVAILABLE),
-        (PROBE, Fault::HangUp, &[long], UNAVAILABLE),
-        ("USE", Fault::HangUp, &[long], UNAVAILABLE),
-        // The server says it hangs up.
-        (PROBE, Fault::Refuse(1053), &[long], UNAVAILABLE),
-        ("USE", Fault::Refuse(1053), &[long], UNAVAILABLE),
-        // Refused: once more without the probe and the USE, then no.
-        (PIN, Fault::Refuse(1227), &[long, "batch of 3"], UNAVAILABLE),
-        (
-            READ_BACK,
-            Fault::Refuse(1193),
-            &[long, "batch of 3"],
-            UNAVAILABLE,
-        ),
-        (
-            TAIL,
-            Fault::Refuse(1227),
-            &[long, "batch of 3"],
-            UNAVAILABLE,
-        ),
-        // No profiling there.
-        (TAIL, Fault::Refuse(1193), &[long, PROBE, alone, WRITE], 0),
-        (PROBE, Fault::Refuse(1227), &[long, alone, WRITE], 0),
-        (PROBE, Fault::Refuse(1193), &[long, alone, WRITE], 0),
-        (TAIL, Fault::End, &[long, PROBE, alone, WRITE], 0),
-        (PROBE, Fault::End, &[long, PROBE, alone, WRITE], 0),
-        ("USE", Fault::End, &[long, alone, WRITE], 0),
-        ("USE", Fault::Refuse(1044), &[long, alone], 1044),
-    ] {
-        let fake = FakeBackend {
-            fault: Some((at, fault)),
+    for (read_only, reset_on_release) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let pins = 2 + usize::from(read_only) + usize::from(!reset_on_release);
+        let (short, long) = (format!("batch of {pins}"), format!("batch of {}", pins + 2));
+        let (short, long) = (&*short, &*long);
+        let env = || FakeBackend {
+            read_only,
+            reset_on_release,
             ..Default::default()
         };
+        for (at, fault, want, code) in [
+            ("none", Fault::HangUp, &[long, WRITE][..], 0),
+            (PIN, Fault::HangUp, &[long], UNAVAILABLE),
+            (READ_ONLY, Fault::HangUp, &[long], UNAVAILABLE),
+            (READ_BACK, Fault::HangUp, &[long], UNAVAILABLE),
+            (TAIL, Fault::HangUp, &[long], UNAVAILABLE),
+            (PROBE, Fault::HangUp, &[long], UNAVAILABLE),
+            ("USE", Fault::HangUp, &[long], UNAVAILABLE),
+            // The server says it hangs up.
+            (PIN, Fault::Refuse(1053), &[long], UNAVAILABLE),
+            (PROBE, Fault::Refuse(1053), &[long], UNAVAILABLE),
+            ("USE", Fault::Refuse(1053), &[long], UNAVAILABLE),
+            // Not pinned. A refusal of the first may be one of the whole batch.
+            (PIN, Fault::Refuse(1227), &[long, short], UNAVAILABLE),
+            (READ_ONLY, Fault::Refuse(1193), &[long], UNAVAILABLE),
+            (READ_BACK, Fault::Refuse(1193), &[long], UNAVAILABLE),
+            (TAIL, Fault::Refuse(1227), &[long], UNAVAILABLE),
+            (READ_ONLY, Fault::End, &[long], UNAVAILABLE),
+            (READ_BACK, Fault::End, &[long], UNAVAILABLE),
+            (TAIL, Fault::End, &[long], UNAVAILABLE),
+            // No profiling there.
+            (TAIL, Fault::Refuse(1193), &[long, PROBE, alone, WRITE], 0),
+            (PROBE, Fault::Refuse(1227), &[long, alone, WRITE], 0),
+            (PROBE, Fault::Refuse(1193), &[long, alone, WRITE], 0),
+            (PROBE, Fault::End, &[long, PROBE, alone, WRITE], 0),
+            ("USE", Fault::End, &[long, alone, WRITE], 0),
+            ("USE", Fault::Refuse(1044), &[long, alone], 1044),
+        ] {
+            if (at == READ_ONLY && !read_only) || (at == TAIL && reset_on_release) {
+                continue;
+            }
+            let fake = FakeBackend {
+                fault: Some((at, fault)),
+                ..env()
+            };
+            let (seen, got, _) = first_session(fake, "a").await;
+            assert_eq!(seen, want, "{at}: {fault:?}, {long}");
+            assert_eq!(got, code, "{at}: {fault:?}, {long}");
+        }
+        let fake = FakeBackend {
+            short_batches: true,
+            ..env()
+        };
         let (seen, got, _) = first_session(fake, "a").await;
-        assert_eq!(
-            (seen.iter().map(String::as_str).collect::<Vec<_>>(), got),
-            (want.to_vec(), code),
-            "{at}: {fault:?}"
-        );
+        assert_eq!(seen, [long, short, PROBE, alone, WRITE]);
+        assert_eq!(got, 0);
     }
-    let fake = FakeBackend {
-        short_batches: true,
-        ..Default::default()
-    };
-    let (seen, got, _) = first_session(fake, "a").await;
-    assert_eq!(seen, [long, "batch of 3", PROBE, alone, WRITE]);
-    assert_eq!(got, 0);
 }
 
 /// In gbk the last byte of some characters is a backtick's partner: the
@@ -2029,20 +2056,29 @@ async fn database_name_is_not_sent_before_the_charset_is_known() {
 /// the next session must not see.
 #[tokio::test]
 async fn first_batch_reports_what_it_found() {
-    for (probe, want) in [
-        (Some("1"), true),
-        (Some("ON"), true),
-        (Some("0"), false),
-        (None, false),
-    ] {
+    for (read_only, reset_on_release) in [(false, false), (true, true)] {
         let fake = FakeBackend {
-            probe,
+            read_only,
+            reset_on_release,
             ..Default::default()
         };
-        let (_fake, _addr, pool) = fake.spawn("", 1).await;
-        pool.checkout(None).await.unwrap();
-        let on = &pool.manager().rollback_on_timeout;
-        assert_eq!(on.load(std::sync::atomic::Ordering::Relaxed), want);
+        let (fake, _addr, pool) = fake.spawn("", 1).await;
+        // NULL keeps what an earlier connection saw.
+        for (probe, want) in [
+            (None, false),
+            (Some("1"), true),
+            (None, true),
+            (Some("0"), false),
+            (Some("ON"), true),
+            (Some("OFF"), false),
+        ] {
+            *fake.probe.lock().unwrap() = probe;
+            // Dropped, so each one is a new connection.
+            drop(pool.checkout(None).await.unwrap());
+            let on = &pool.manager().rollback_on_timeout;
+            let on = on.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(on, want, "{probe:?}");
+        }
     }
     for (use_warnings, reset) in [(0, 0), (1, 1)] {
         let fake = FakeBackend {

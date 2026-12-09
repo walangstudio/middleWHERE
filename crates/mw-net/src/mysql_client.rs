@@ -165,6 +165,9 @@ pub enum BackendError {
     Mysql(#[from] mysql_async::Error),
     #[error("mysql backend session setup: {0}")]
     Setup(String),
+    /// A batch with more than the pins, refused at its first statement.
+    #[error("mysql backend: {0}")]
+    BatchRefused(mysql_async::Error),
 }
 
 /// sql_mode flags that change how MySQL lexes SQL away from what the firewall
@@ -236,7 +239,13 @@ async fn pin_session_then(
     .chain(after.iter().copied())
     .collect::<Vec<_>>()
     .join("; ");
-    let mut batch = conn.query_iter(sql).await?;
+    let mut batch = conn.query_iter(sql).await.map_err(|e| {
+        if refused(&e) && !after.is_empty() {
+            BackendError::BatchRefused(e)
+        } else {
+            e.into()
+        }
+    })?;
     // An error is queued when the result before it ends, and returned by the
     // next collect: READ_ONLY's by its own.
     batch.collect::<mysql_async::Row>().await?;
@@ -251,19 +260,19 @@ async fn pin_session_then(
     let read: Vec<(Option<String>, Option<String>, Option<String>)> = batch.collect().await?;
     // The tail's error is queued when the SELECT ends and returned here; the
     // server sends nothing after it, so the connection is in sync either way.
+    // `columns` tells a statement that ran from one that is not there because
+    // the batch ended early. `collect` returns no rows for both.
     if tail.is_some() {
-        batch.collect::<Row>().await.map(drop).or_else(|e| {
-            if unknown_variable(&e) {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
+        let there = batch.columns().is_some();
+        match batch.collect::<Row>().await {
+            Ok(_) if there => {}
+            Ok(_) => return Err(BackendError::Setup("the batch ended early".into())),
+            Err(e) if unknown_variable(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let mut ran = Vec::new();
     for _ in after {
-        // Not there if the batch ended early. `collect` does not tell: it
-        // returns no rows then, as it does for a statement without any.
         let there = batch.columns().is_some();
         let warnings = batch.warnings();
         match batch.collect::<Row>().await {
@@ -424,8 +433,8 @@ impl BackendManager {
             .collect();
         let pinned = pin_session_then(&mut conn, self.opts.read_only, self.opts.tail(), &after);
         let ((login_db, column), ran) = match pinned.await {
-            // A proxy may refuse the whole batch for one of `after`.
-            Err(BackendError::Mysql(e)) if refused(&e) => {
+            // Perhaps a proxy that refuses the whole batch for one of `after`.
+            Err(BackendError::BatchRefused(_)) => {
                 (pin_session(&mut conn, &self.opts).await?, Vec::new())
             }
             pinned => pinned?,
