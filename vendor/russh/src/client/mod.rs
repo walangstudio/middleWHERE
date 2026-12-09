@@ -1423,6 +1423,10 @@ impl Session {
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
+        // Queued opens hold their reply senders: drop them too.
+        while self.receiver.try_recv().is_ok() {}
+        while self.priority_receiver.try_recv().is_ok() {}
+        while self.inbound_channel_receiver.try_recv().is_ok() {}
         map_err!(stream_write.shutdown().await)?;
         match result {
             Ok(v) => {
@@ -2046,7 +2050,10 @@ impl Session {
                 // Pairs with the release in the stream's drop: what it queued
                 // before is visible below.
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                if self.receiver.is_empty() || params.has_pending_data() {
+                // A shut stream closes after all it queued, so it waits for
+                // the queue; any other may drop what is stuck.
+                let stuck = !flow.shut() && params.has_pending_data();
+                if self.receiver.is_empty() || stuck {
                     gone.push(*id);
                 }
                 continue;
