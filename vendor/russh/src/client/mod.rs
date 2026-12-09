@@ -1420,13 +1420,11 @@ impl Session {
         // Before anything below can wait: streams and waiting opens end now.
         self.flows.clear();
         self.channels.clear();
-        self.receiver.close();
-        self.priority_receiver.close();
-        self.inbound_channel_receiver.close();
-        // Queued opens hold their reply senders: drop them too.
-        while self.receiver.try_recv().is_ok() {}
-        while self.priority_receiver.try_recv().is_ok() {}
-        while self.inbound_channel_receiver.try_recv().is_ok() {}
+        // Drop the queues, not just close them: queued opens, and any sent
+        // later on a permit taken before, drop their reply senders now.
+        self.receiver = channel(1).1;
+        self.priority_receiver = unbounded_channel().1;
+        self.inbound_channel_receiver = channel(1).1;
         map_err!(stream_write.shutdown().await)?;
         match result {
             Ok(v) => {
