@@ -64,10 +64,10 @@ jobs:
       - run: cargo build --release --locked -p mwsqld -p mwsqlctl
       - name: init, then check the running service
         run: |
-          # The runner's /usr/local/bin is world-writable, which init refuses.
-          sudo install -d -m 0755 /opt/mw
-          sudo install -m 0755 target/release/mwsqld target/release/mwsqlctl /opt/mw/
-          sudo /opt/mw/mwsqlctl init </dev/null
+          # The runner makes /usr/local/bin and /opt world-writable, which init refuses.
+          sudo install -d -m 0755 /usr/lib/mw
+          sudo install -m 0755 target/release/mwsqld target/release/mwsqlctl /usr/lib/mw/
+          sudo /usr/lib/mw/mwsqlctl init </dev/null
           sleep 10
           systemctl show mwsqld -p ActiveState -p NRestarts
           test "$(systemctl show mwsqld -p ActiveState --value)" = active
@@ -77,7 +77,7 @@ jobs:
           test "$(sudo stat -c '%G %a' /run/middlewhere)" = "middlewhere-admins 710"
           test "$(sudo stat -c '%G %a' /run/middlewhere/mwsqld.sock)" = "middlewhere-admins 660"
           # Flagless, so it goes through the socket, not the file.
-          sudo /opt/mw/mwsqlctl env list
+          sudo /usr/lib/mw/mwsqlctl env list
       - if: failure()
         run: sudo journalctl -u mwsqld --no-pager | tail -50
 
