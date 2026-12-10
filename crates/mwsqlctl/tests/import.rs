@@ -208,3 +208,12 @@ fn port_base_moves_the_imported_ports() {
     let err = import_poc::build_from_dir(poc.path(), u16::MAX).unwrap_err();
     assert!(err.to_string().contains("--port-base"), "{err}");
 }
+
+#[test]
+fn checklist_asks_to_pin_only_when_a_key_is_unpinned() {
+    use mwsqlctl::import_poc::decommission_checklist;
+    assert!(decommission_checklist(true).contains("5. Pin any UNPINNED"));
+    assert!(decommission_checklist(true).contains("6. Remove the old .env"));
+    assert!(!decommission_checklist(false).contains("UNPINNED"));
+    assert!(decommission_checklist(false).contains("5. Remove the old .env"));
+}

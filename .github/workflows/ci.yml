@@ -52,6 +52,35 @@ jobs:
       - name: workflow / build-script guards
         run: bash tests/workflow_test.sh
 
+  # The service as `init` installs it, under a real systemd: the sandbox must
+  # let the daemon start and give its socket to the admins group.
+  systemd:
+    name: systemd service
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p mwsqld -p mwsqlctl
+      - name: init, then check the running service
+        run: |
+          # The runner makes /usr/local/bin and /opt world-writable, which init refuses.
+          sudo install -d -m 0755 /usr/lib/mw
+          sudo install -m 0755 target/release/mwsqld target/release/mwsqlctl /usr/lib/mw/
+          sudo /usr/lib/mw/mwsqlctl init </dev/null
+          sleep 10
+          systemctl show mwsqld -p ActiveState -p NRestarts
+          test "$(systemctl show mwsqld -p ActiveState --value)" = active
+          test "$(systemctl show mwsqld -p NRestarts --value)" = 0
+          sudo journalctl -u mwsqld --no-pager > unit.log
+          if grep -E 'status=31|chgrp runtime dir|chown control socket' unit.log; then exit 1; fi
+          test "$(sudo stat -c '%G %a' /run/middlewhere)" = "middlewhere-admins 710"
+          test "$(sudo stat -c '%G %a' /run/middlewhere/mwsqld.sock)" = "middlewhere-admins 660"
+          # Flagless, so it goes through the socket, not the file.
+          sudo /usr/lib/mw/mwsqlctl env list
+      - if: failure()
+        run: sudo journalctl -u mwsqld --no-pager | tail -50
+
   # The tests that need a real server: how it splits a statement is what the
   # firewall depends on, so the oldest and the newest supported one.
   postgres:

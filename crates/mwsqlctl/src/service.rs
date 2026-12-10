@@ -572,14 +572,13 @@ pub(crate) fn install_and_enable_service(params: &InstallParams) -> Result<()> {
         let unit_path = PathBuf::from(format!("/etc/systemd/system/{service_name}.service"));
         ops::write_service_artifact(&unit_path, &art.artifact, true)?;
         run_cmd("systemctl", &["daemon-reload"])?;
-        run_cmd("systemctl", &["enable", "--now", service_name])?;
-        println!("\nService {service_name} installed and started.");
+        run_cmd("systemctl", &["enable", service_name])?;
+        // Restart, not `enable --now`: a daemon already running keeps its old
+        // unit and state dir, and the wait below would pass on it.
+        run_cmd("systemctl", &["restart", service_name])?;
+        wait_until_serving(service_name, Path::new(&params.state_dir))?;
         println!("Follow logs:  journalctl -u {service_name} -f");
-        println!("\nFor raw `sudo mwsqlctl` commands against this deployment, export once:");
-        println!(
-            "  export MW_STATE_DIR={} MW_FILE_KEYSTORE=1",
-            params.state_dir
-        );
+        println!("Configure it with flagless `sudo mwsqlctl ...`: it talks to the service.");
     } else if cfg!(windows) && is_admin() {
         // Elevated already (UAC relaunch or an admin shell): run the generated
         // PowerShell registration for real instead of printing it.
@@ -592,6 +591,59 @@ pub(crate) fn install_and_enable_service(params: &InstallParams) -> Result<()> {
         println!("\n# ---- operator steps (run elevated) ----\n{}", art.steps);
     }
     Ok(())
+}
+
+/// Wait until the daemon answers on its control socket. It binds the socket
+/// only after dialing every bastion (up to 15 s each), so a unit still active
+/// at the deadline counts as started; a new restart or any other state fails.
+fn wait_until_serving(svc: &str, state_dir: &Path) -> Result<()> {
+    let failed = || {
+        anyhow::anyhow!(
+            "service {svc} did not start; see `systemctl status {svc}` and `journalctl -u {svc}`"
+        )
+    };
+    let (_, restarts) = unit_state(svc)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if crate::control_client::is_reachable(state_dir) {
+            println!("\nService {svc} installed and started.");
+            return Ok(());
+        }
+        let (state, n) = unit_state(svc)?;
+        if n > restarts || state == "failed" {
+            return Err(failed());
+        }
+        if std::time::Instant::now() >= deadline {
+            if state != "active" {
+                return Err(failed());
+            }
+            println!("\nService {svc} installed and started; still connecting to its bastions.");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn unit_state(svc: &str) -> Result<(String, u64)> {
+    let out = Command::new("systemctl")
+        .args(["show", "-p", "ActiveState", "-p", "NRestarts", svc])
+        .output()
+        .context("run systemctl show")?;
+    parse_unit_state(&String::from_utf8_lossy(&out.stdout))
+        .with_context(|| format!("systemctl show {svc} gave no state"))
+}
+
+fn parse_unit_state(out: &str) -> Option<(String, u64)> {
+    let mut state = None;
+    let mut restarts = None;
+    for line in out.lines() {
+        match line.split_once('=') {
+            Some(("ActiveState", v)) => state = Some(v.to_string()),
+            Some(("NRestarts", v)) => restarts = v.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    Some((state?, restarts?))
 }
 
 /// Run the generated install script (single source of truth — the same text we
@@ -770,6 +822,16 @@ pub(crate) fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_state_parses_systemctl_show() {
+        assert_eq!(
+            parse_unit_state("NRestarts=3\nActiveState=activating\n"),
+            Some(("activating".into(), 3))
+        );
+        assert_eq!(parse_unit_state("ActiveState=active\n"), None);
+        assert_eq!(parse_unit_state(""), None);
+    }
 
     #[test]
     fn adding_a_member_again_is_no_failure() {

@@ -5,6 +5,24 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.6.7] - 2026-12-10
+
+### Fixed
+- **The Linux service that `mwsqlctl init` installs no longer crash-loops.**
+  Its syscall filter denied the `chown` calls the daemon makes to give its
+  runtime dir and control socket to `middlewhere-admins`, and the kernel
+  killed it for them. The unit now allows them (with no capabilities, only a
+  chgrp to the daemon's own groups) and returns EPERM for any filtered call
+  instead of killing the daemon. Reinstall with `sudo mwsqlctl init`, which
+  reuses the existing config.
+- `init` waits until the service answers before saying it started, and fails
+  if it does not. A daemon already running is restarted, so it runs the new
+  unit.
+- `init` no longer suggests exporting `MW_STATE_DIR`: with it set, commands
+  edit the config file instead of going through the service, which refuses
+  that while it runs.
+- `import` asks to pin bastion host keys only when one is unpinned.
+
 ## [0.6.6] - 2026-12-09
 
 Fixes the two known issues of 0.6.5.
