@@ -1326,7 +1326,11 @@ fn print_import_report(report: &mwsqlctl::import_poc::ImportReport) {
             eprintln!("  ! {w}");
         }
     }
-    eprintln!("\n{}", mwsqlctl::import_poc::decommission_checklist());
+    let unpinned = report.warnings.iter().any(|w| w.contains("UNPINNED"));
+    eprintln!(
+        "\n{}",
+        mwsqlctl::import_poc::decommission_checklist(unpinned)
+    );
 }
 
 /// Render the service artifact for the current platform from `install-service`'s

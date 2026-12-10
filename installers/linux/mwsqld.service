@@ -41,6 +41,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# mwsqld chgrps its runtime dir and socket; with no capabilities @chown allows
+# only that. A filtered call fails with EPERM instead of killing the daemon.
+SystemCallFilter=@chown
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
 

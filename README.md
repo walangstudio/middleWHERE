@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-479%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-482%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -65,7 +65,7 @@ can replace that file gets your database logins.
 Linux / macOS:
 
 ```sh
-ver=v0.6.6; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.6.7; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -84,7 +84,7 @@ you create with `sudo mkdir -p /opt/middlewhere` instead.
 Windows (PowerShell, run as administrator):
 
 ```powershell
-$ver = 'v0.6.6'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.6.7'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS

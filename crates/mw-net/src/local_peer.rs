@@ -112,10 +112,12 @@ mod tests {
     async fn our_own_connection_passes_and_a_closed_one_does_not() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-        let (accepted, _) = l.accept().await.unwrap();
+        let (mut accepted, _) = l.accept().await.unwrap();
         assert!(is_ours(&accepted).unwrap());
         drop(client);
-        accepted.readable().await.unwrap();
+        // The end of the stream, not `readable()`, which can wake early.
+        use tokio::io::AsyncReadExt;
+        assert_eq!(accepted.read(&mut [0]).await.unwrap(), 0);
         assert!(!is_ours(&accepted).unwrap());
     }
 

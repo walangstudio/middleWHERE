@@ -366,14 +366,21 @@ pub fn import(
     Ok(report)
 }
 
-pub fn decommission_checklist() -> &'static str {
-    "\
+pub fn decommission_checklist(unpinned: bool) -> String {
+    let pin = if unpinned {
+        "5. Pin any UNPINNED bastion host keys (see warnings above).\n"
+    } else {
+        ""
+    };
+    let last = if unpinned { 6 } else { 5 };
+    format!(
+        "\
 # Source decommission checklist
 1. Verify each env: mwsqlctl env list
 2. Mint + distribute client tokens:  mwsqlctl grant <env>   (per env)
 3. Smoke test through the daemon before retiring the old source.
 4. Shred the old plaintext secrets:  the old secrets/*_password files are
    now superseded — securely delete the entire old secrets/ directory.
-5. Pin any UNPINNED bastion host keys (see warnings above).
-6. Remove the old .env (it still contains host/topology metadata)."
+{pin}{last}. Remove the old .env (it still contains host/topology metadata)."
+    )
 }

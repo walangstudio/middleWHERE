@@ -90,6 +90,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# mwsqld chgrps its runtime dir and socket; with no capabilities @chown allows
+# only that. A filtered call fails with EPERM instead of killing the daemon.
+SystemCallFilter=@chown
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
 
@@ -154,6 +158,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# mwsqld chgrps its runtime dir and socket; with no capabilities @chown allows
+# only that. A filtered call fails with EPERM instead of killing the daemon.
+SystemCallFilter=@chown
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
 
@@ -415,6 +423,16 @@ mod tests {
                 u.contains(needle),
                 "fixed-user unit missing {needle:?}\n{u}"
             );
+        }
+    }
+
+    #[test]
+    fn units_allow_the_chgrp_the_daemon_makes() {
+        for u in [systemd_unit(&params()), systemd_unit_fixed_user(&params())] {
+            let deny = u.find("SystemCallFilter=~@privileged").expect("deny line");
+            let allow = u.find("SystemCallFilter=@chown").expect("@chown line");
+            assert!(allow > deny, "@chown must come after the deny line\n{u}");
+            assert!(u.contains("SystemCallErrorNumber=EPERM"), "{u}");
         }
     }
 
