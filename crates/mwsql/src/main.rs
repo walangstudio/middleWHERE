@@ -1,23 +1,35 @@
 //! `mwsql` — the client-user wrapper.
 //!
 //!   mwsql login  <env> --port <p> [--host 127.0.0.1]   # store token
+//!         [--token-stdin | --token-file <path>]
 //!   mwsql logout <env>
+//!   mwsql envs                                          # list stored envs
+//!   mwsql ping <env> [--timeout 5]                      # exit 0 if reachable
 //!   mwsql <env> [--db <name>] -e "SELECT 1"             # run
+//!
+//! Tokens live in the OS keyring. On a machine without a secret service pass
+//! `--file-store` (or set `MWSQL_FILE_STORE=1`) on every command to use the
+//! 0700 file store instead; there is no automatic fallback either way.
 //!
 //! Any plain MySQL client also works (`mysql -h 127.0.0.1 -P <port> -u <env>
 //! -p<token>`); this wrapper just keeps the token out of shell history and
 //! argv by reading it from the OS keyring.
 
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use mwsql::{ClientTokenStore, OsClientStore, StoredCred};
+use mwsql::{ClientTokenStore, FileClientStore, OsClientStore, StoredCred};
 
 #[derive(Parser)]
 #[command(name = "mwsql", version, about = "middleWHERE client wrapper")]
 struct Cli {
+    /// Use the file store instead of the OS keyring.
+    #[arg(long, global = true, env = "MWSQL_FILE_STORE")]
+    file_store: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -28,6 +40,10 @@ enum Cmd {
     Login(LoginArgs),
     /// Remove a stored env token.
     Logout { env: String },
+    /// List the envs stored in the selected store.
+    Envs,
+    /// Check that an env's proxy accepts the stored token (exit 0 or 1).
+    Ping(PingArgs),
     /// Run SQL against an env (default action for a bare env name).
     Run(RunArgs),
 }
@@ -42,6 +58,17 @@ struct LoginArgs {
     /// Read the token from stdin instead of an interactive prompt.
     #[arg(long)]
     token_stdin: bool,
+    /// Read the token from a file instead of an interactive prompt.
+    #[arg(long, conflicts_with = "token_stdin")]
+    token_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct PingArgs {
+    env: String,
+    /// Give up after this many seconds.
+    #[arg(long, default_value_t = 5)]
+    timeout: u64,
 }
 
 #[derive(Args)]
@@ -57,9 +84,15 @@ struct RunArgs {
 
 /// Bare `mwsql <env> ...` defaults to the `run` subcommand.
 fn default_to_run(argv: &mut Vec<std::ffi::OsString>) {
-    if let Some(first) = argv.get(1).and_then(|s| s.to_str()) {
-        if !first.starts_with('-') && !["login", "logout", "run", "help"].contains(&first) {
-            argv.insert(1, "run".into());
+    let at = if argv.get(1).is_some_and(|s| s == "--file-store") {
+        2
+    } else {
+        1
+    };
+    if let Some(first) = argv.get(at).and_then(|s| s.to_str()) {
+        let known = ["login", "logout", "envs", "ping", "run", "help"];
+        if !first.starts_with('-') && !known.contains(&first) {
+            argv.insert(at, "run".into());
         }
     }
 }
@@ -68,35 +101,68 @@ fn main() -> Result<()> {
     let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     default_to_run(&mut argv);
     let cli = Cli::parse_from(argv);
-    let store = OsClientStore::new();
+    let store: Box<dyn ClientTokenStore> = if cli.file_store {
+        Box::new(FileClientStore::new(FileClientStore::default_dir()?))
+    } else {
+        Box::new(OsClientStore::new())
+    };
 
     match cli.cmd {
         Cmd::Login(a) => {
-            let token = if a.token_stdin {
+            let token = if let Some(path) = &a.token_file {
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("read {}", path.display()))?
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string()
+            } else if a.token_stdin {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s)?;
                 s.trim_end_matches(['\n', '\r']).to_string()
             } else if std::io::stdin().is_terminal() {
                 rpassword::prompt_password(format!("token for {}: ", a.env))?
             } else {
-                bail!("stdin is not a terminal; pass --token-stdin");
+                bail!("stdin is not a terminal; pass --token-stdin or --token-file");
             };
             if token.is_empty() {
                 bail!("empty token");
             }
-            store.save(
-                &a.env,
-                &StoredCred {
-                    token,
-                    host: a.host,
-                    port: a.port,
-                },
-            )?;
+            let cred = StoredCred {
+                token,
+                host: a.host,
+                port: a.port,
+            };
+            store.save(&a.env, &cred).map_err(|e| {
+                if cli.file_store {
+                    e
+                } else {
+                    e.context("no usable keyring or secret service? re-run with --file-store")
+                }
+            })?;
             eprintln!("stored credentials for env {:?}", a.env);
         }
         Cmd::Logout { env } => {
             store.delete(&env)?;
             eprintln!("removed credentials for env {:?}", env);
+        }
+        Cmd::Envs => {
+            for (env, c) in store.list()? {
+                println!("{env}\t{}\t{}", c.host, c.port);
+            }
+        }
+        Cmd::Ping(a) => {
+            let ping = || -> Result<()> {
+                let cred = store.load(&a.env)?;
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(mwsql::ping_as(
+                    &a.env,
+                    &cred,
+                    Duration::from_secs(a.timeout),
+                ))
+            };
+            if let Err(e) = ping() {
+                eprintln!("ping {}: {}", a.env, format!("{e:#}").replace('\n', " "));
+                std::process::exit(1);
+            }
         }
         Cmd::Run(a) => {
             let cred = store.load(&a.env)?;
@@ -142,6 +208,9 @@ mod tests {
         for args in [
             vec!["mwsql", "login", "stage1", "--port", "6433"],
             vec!["mwsql", "logout", "stage1"],
+            vec!["mwsql", "envs"],
+            vec!["mwsql", "ping", "stage1", "--timeout", "2"],
+            vec!["mwsql", "--file-store", "envs"],
             vec!["mwsql", "run", "stage1", "-e", "SELECT 1"],
             vec!["mwsql", "help"],
             vec!["mwsql", "--help"],
@@ -166,6 +235,42 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn file_store_flag_before_bare_env_still_runs() {
+        assert_eq!(
+            rewritten(&["mwsql", "--file-store", "stage1", "-e", "SELECT 1"]),
+            ["mwsql", "--file-store", "run", "stage1", "-e", "SELECT 1"]
+        );
+    }
+
+    #[test]
+    fn new_flags_and_commands_parse() {
+        let cli = Cli::try_parse_from(["mwsql", "--file-store", "envs"]).unwrap();
+        assert!(cli.file_store && matches!(cli.cmd, Cmd::Envs));
+        let cli = Cli::try_parse_from(["mwsql", "ping", "e", "--file-store"]).unwrap();
+        let Cmd::Ping(a) = cli.cmd else {
+            panic!("expected Ping")
+        };
+        assert!(cli.file_store && a.timeout == 5);
+        let cli = Cli::try_parse_from(["mwsql", "login", "e", "--port", "1", "--token-file", "t"])
+            .unwrap();
+        let Cmd::Login(a) = cli.cmd else {
+            panic!("expected Login")
+        };
+        assert_eq!(a.token_file, Some(PathBuf::from("t")));
+        assert!(Cli::try_parse_from([
+            "mwsql",
+            "login",
+            "e",
+            "--port",
+            "1",
+            "--token-file",
+            "t",
+            "--token-stdin"
+        ])
+        .is_err());
     }
 
     #[test]

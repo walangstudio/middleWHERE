@@ -357,12 +357,48 @@ fn replaceable(what: &str, exe: &Path) -> Finding {
     // As registered, not as resolved: a symlink on the way can be replaced too.
     match exec_path::resolve(exe).and_then(|_| exec_path::problems(exe)) {
         Ok(p) if p.is_empty() => Fine(format!("only an administrator can replace {what}")),
-        Ok(p) => Unsafe(format!(
-            "{what} can be replaced by others:\n           {}",
-            p.join("\n           ")
-        )),
+        Ok(p) => Unsafe(replace_report(what, &p, my_uid())),
         Err(e) => Unknown(format!("who can replace {what}: {e:#}")),
     }
+}
+
+#[cfg(unix)]
+fn my_uid() -> Option<u32> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    Some(unsafe { libc::geteuid() })
+}
+
+#[cfg(not(unix))]
+fn my_uid() -> Option<u32> {
+    None
+}
+
+/// Paths owned by `uid` (see `exec_path::who_else`) get their own heading.
+fn replace_report(what: &str, found: &[String], uid: Option<u32>) -> String {
+    let mine = uid.map(|u| format!(": owned by uid {u}, not root"));
+    let (own, others): (Vec<&String>, Vec<&String>) = found
+        .iter()
+        .partition(|l| mine.as_ref().is_some_and(|m| l.ends_with(m.as_str())));
+    let section = |heading: &str, lines: Vec<&String>| {
+        let lines: Vec<&str> = lines.into_iter().map(String::as_str).collect();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "{what} {heading}:\n           {}",
+                lines.join("\n           ")
+            )
+        })
+    };
+    [
+        section("can be replaced by others", others),
+        section(
+            "can be replaced by this account (and so by an agent running as it)",
+            own,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n         ")
 }
 
 #[cfg(windows)]
@@ -455,6 +491,20 @@ mod tests {
             replaceable("it", &dir.path().join("gone")),
             Unknown(_)
         ));
+    }
+
+    #[test]
+    fn own_paths_are_reported_apart_from_others() {
+        let found = [
+            "/a/b: owned by uid 1000, not root".to_string(),
+            "/a: writable by group or others (mode 0775)".to_string(),
+        ];
+        let r = replace_report("it", &found, Some(1000));
+        assert!(r.contains("it can be replaced by this account (and so by an agent running as it):\n           /a/b:"));
+        assert!(r.contains("it can be replaced by others:\n           /a:"));
+        let r = replace_report("it", &found, Some(1001));
+        assert!(!r.contains("this account"));
+        assert!(r.contains("can be replaced by others:\n           /a/b:"));
     }
 
     #[test]

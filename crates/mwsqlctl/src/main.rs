@@ -158,6 +158,9 @@ struct ImportArgs {
     /// First client port; imported envs take consecutive ports from here.
     #[arg(long, default_value_t = mwsqlctl::import_poc::DEFAULT_PORT_BASE)]
     port_base: u16,
+    /// Per-statement timeout for the imported envs, in seconds (0 = none).
+    #[arg(long, default_value_t = mwsqlctl::import_poc::DEFAULT_QUERY_TIMEOUT_SECS)]
+    query_timeout_secs: u32,
 }
 
 #[derive(Args)]
@@ -1139,8 +1142,11 @@ fn main() -> Result<()> {
         Cmd::Import(i) => {
             let report = if use_channel {
                 // Parse the legacy source locally; the daemon merges the fragment.
-                let (fragment, mut report) =
-                    mwsqlctl::import_poc::build_from_dir(&i.from_dir, i.port_base)?;
+                let (fragment, mut report) = mwsqlctl::import_poc::build_from_dir(
+                    &i.from_dir,
+                    i.port_base,
+                    i.query_timeout_secs,
+                )?;
                 // One "name<TAB>port" row per env: the ports it really got.
                 let rows = control_client::rows(&state_dir, &Request::Import(Box::new(fragment)))?;
                 report.envs = rows
@@ -1152,7 +1158,13 @@ fn main() -> Result<()> {
                     .collect();
                 report
             } else {
-                mwsqlctl::import_poc::import(&state_dir, &ks, &i.from_dir, i.port_base)?
+                mwsqlctl::import_poc::import(
+                    &state_dir,
+                    &ks,
+                    &i.from_dir,
+                    i.port_base,
+                    i.query_timeout_secs,
+                )?
             };
             print_import_report(&report);
         }

@@ -5,9 +5,11 @@
 //! credentials. All it knows per env is `{token, host, port}` — minted by
 //! `mwsqlctl grant`, delivered out-of-band, and stored by `mwsql
 //! login` into the *client user's own* keyring (a different OS principal
-//! than the daemon).
+//! than the daemon), or into a 0700 file store when `--file-store` /
+//! `MWSQL_FILE_STORE=1` selects it. The two stores never fall back to each
+//! other.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Everything the wrapper needs to reach an env. Stored as JSON in one
@@ -23,6 +25,8 @@ pub trait ClientTokenStore {
     fn save(&self, env: &str, cred: &StoredCred) -> Result<()>;
     fn load(&self, env: &str) -> Result<StoredCred>;
     fn delete(&self, env: &str) -> Result<()>;
+    /// Every stored env with its credential, sorted by name.
+    fn list(&self) -> Result<Vec<(String, StoredCred)>>;
 }
 
 /// OS keyring backend. One entry per env under service `middlewhere-client`,
@@ -80,10 +84,16 @@ impl ClientTokenStore for OsClientStore {
             Err(e) => Err(anyhow!("keyring delete: {e}")),
         }
     }
+    // ponytail: no index entry; the keyring has no listing API on all platforms.
+    fn list(&self) -> Result<Vec<(String, StoredCred)>> {
+        bail!("the OS keyring cannot be listed; use --file-store to list stored envs")
+    }
 }
 
-/// File backend: `<dir>/<env>.json`. Used in tests and as a fallback for
-/// headless client environments without a secret service.
+/// File backend for machines without a secret service, selected explicitly
+/// (`--file-store` / `MWSQL_FILE_STORE=1`): `<dir>/<hex of env name>.json`.
+/// Hex keeps `PROD` and `prod` apart on case-insensitive filesystems and
+/// leaves no name that can traverse.
 pub struct FileClientStore {
     dir: std::path::PathBuf,
 }
@@ -92,56 +102,188 @@ impl FileClientStore {
     pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
-    fn path(&self, env: &str) -> std::path::PathBuf {
-        self.dir.join(format!("{env}.json"))
+
+    /// `$XDG_CONFIG_HOME/middlewhere/client`, else `~/.config/middlewhere/client`;
+    /// `%APPDATA%\middlewhere\client` on Windows.
+    pub fn default_dir() -> Result<std::path::PathBuf> {
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config"))
+                })
+        };
+        let base = base.ok_or_else(|| anyhow!("cannot find a config dir (set XDG_CONFIG_HOME)"))?;
+        Ok(base.join("middlewhere").join("client"))
+    }
+
+    fn path(&self, env: &str) -> Result<std::path::PathBuf> {
+        mw_core::mutate::check_name("env", env)?;
+        Ok(self.dir.join(format!("{}.json", hex::encode(env))))
+    }
+
+    fn check_dir(&self) -> Result<()> {
+        let m = std::fs::symlink_metadata(&self.dir)
+            .with_context(|| format!("stat {}", self.dir.display()))?;
+        if is_link(&m) || !m.is_dir() {
+            bail!("{} must be a real directory", self.dir.display());
+        }
+        if !private(&m, 0o022) {
+            bail!(
+                "{} must be owned by you and not writable by group or others",
+                self.dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn read(&self, path: &std::path::Path) -> std::io::Result<StoredCred> {
+        use std::io::{Error, ErrorKind::InvalidData, Read};
+        let mut f = no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
+        let m = f.metadata()?;
+        if !m.is_file() || is_link(&m) || !private(&m, 0o077) {
+            return Err(Error::new(
+                InvalidData,
+                format!(
+                    "{} must be a regular file owned by you with mode 0600",
+                    path.display()
+                ),
+            ));
+        }
+        let mut body = String::new();
+        f.read_to_string(&mut body)?;
+        serde_json::from_str(&body).map_err(|e| Error::new(InvalidData, format!("decode: {e}")))
     }
 }
 
 impl ClientTokenStore for FileClientStore {
     fn save(&self, env: &str, cred: &StoredCred) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let p = self.path(env);
-        write_private(&p, serde_json::to_string(cred)?.as_bytes())?;
+        use std::io::Write;
+        let target = self.path(env)?;
+        create_private_dir(&self.dir)?;
+        self.check_dir()?;
+        let tmp = self.dir.join(format!(".{}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let written = no_follow(&mut opts)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(serde_json::to_string(cred)?.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &target));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!("write {}: {e}", target.display()));
+        }
         Ok(())
     }
     fn load(&self, env: &str) -> Result<StoredCred> {
-        let p = self.path(env);
-        let body = std::fs::read_to_string(&p).map_err(|e| {
+        let p = self.path(env)?;
+        self.check_dir().map_err(|e| {
+            if is_missing(&self.dir) {
+                no_creds(env)
+            } else {
+                e
+            }
+        })?;
+        self.read(&p).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow!("no credentials for env {env:?}; run: mwsql login {env} --port <p>")
+                no_creds(env)
             } else {
                 anyhow!("read {}: {e}", p.display())
             }
-        })?;
-        serde_json::from_str(&body).context("decode stored credential")
+        })
     }
     fn delete(&self, env: &str) -> Result<()> {
-        match std::fs::remove_file(self.path(env)) {
+        match std::fs::remove_file(self.path(env)?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow!("delete: {e}")),
         }
     }
+    fn list(&self) -> Result<Vec<(String, StoredCred)>> {
+        if is_missing(&self.dir) {
+            return Ok(Vec::new());
+        }
+        self.check_dir()?;
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let name = path
+                .file_stem()
+                .filter(|_| path.extension().is_some_and(|x| x == "json"))
+                .and_then(|s| s.to_str())
+                .and_then(|s| hex::decode(s).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|n| mw_core::mutate::check_name("env", n).is_ok());
+            if let Some(name) = name {
+                let cred = self
+                    .read(&path)
+                    .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
+                out.push((name, cred));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+}
+
+fn no_creds(env: &str) -> anyhow::Error {
+    anyhow!("no credentials for env {env:?}; run: mwsql login {env} --port <p>")
+}
+
+fn is_missing(p: &std::path::Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    Ok(())
+fn create_private_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes)?;
-    Ok(())
+fn create_private_dir(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))
+}
+
+fn no_follow(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(o, libc::O_NOFOLLOW);
+    o
+}
+
+#[cfg(unix)]
+fn is_link(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn is_link(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    m.file_type().is_symlink() || m.file_attributes() & REPARSE_POINT != 0
+}
+
+/// Owned by the caller and without any of the `bad` mode bits. Windows keeps
+/// per-user ACLs under `%APPDATA%`; no portable owner check there.
+#[cfg(unix)]
+fn private(m: &std::fs::Metadata, bad: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    m.uid() == unsafe { libc::geteuid() } && m.mode() & bad == 0
+}
+
+#[cfg(not(unix))]
+fn private(_: &std::fs::Metadata, _: u32) -> bool {
+    true
 }
 
 fn mysql_opts(env_name: &str, cred: &StoredCred, database: Option<&str>) -> mysql_async::Opts {
@@ -198,6 +340,26 @@ pub async fn run_sql_as(
         }
     };
     Ok(out)
+}
+
+/// Connect with the stored token, send COM_PING, disconnect.
+pub async fn ping_as(
+    env_name: &str,
+    cred: &StoredCred,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let ping = async {
+        let mut conn = mysql_async::Conn::new(mysql_opts(env_name, cred, None))
+            .await
+            .context("connect to proxy")?;
+        mysql_async::prelude::Queryable::ping(&mut conn)
+            .await
+            .context("ping")?;
+        conn.disconnect().await.context("disconnect")
+    };
+    tokio::time::timeout(timeout, ping)
+        .await
+        .map_err(|_| anyhow!("timed out after {}s", timeout.as_secs()))?
 }
 
 fn render_value(v: &mysql_async::Value) -> String {
@@ -283,6 +445,76 @@ mod tests {
         assert!(store.load("stage_w9").is_err());
         // delete is idempotent
         store.delete("stage_w9").unwrap();
+    }
+
+    fn cred(port: u16) -> StoredCred {
+        StoredCred {
+            token: "t".into(),
+            host: "127.0.0.1".into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn names_are_hex_and_case_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileClientStore::new(tmp.path());
+        store.save("PROD", &cred(1)).unwrap();
+        store.save("prod", &cred(2)).unwrap();
+        assert_eq!(store.load("PROD").unwrap().port, 1);
+        assert_eq!(store.load("prod").unwrap().port, 2);
+        assert!(tmp.path().join("50524f44.json").exists());
+        let names: Vec<_> = store.list().unwrap().into_iter().map(|e| e.0).collect();
+        assert_eq!(names, ["PROD", "prod"]);
+        assert!(FileClientStore::new(tmp.path().join("none"))
+            .list()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn traversal_names_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileClientStore::new(tmp.path());
+        for bad in ["../x", "a/b", "", ".hidden", "a\\b"] {
+            assert!(store.save(bad, &cred(1)).is_err(), "{bad}");
+            assert!(store.load(bad).is_err(), "{bad}");
+            assert!(store.delete(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn insecure_store_entries_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("real");
+        let store = FileClientStore::new(&dir);
+        store.save("a", &cred(1)).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("61.json")), 0o600);
+
+        let file = dir.join("61.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(store.load("a").is_err());
+        assert!(store.list().is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.load("a").is_ok());
+
+        let target = tmp.path().join("target.json");
+        std::fs::rename(&file, &target).unwrap();
+        symlink(&target, &file).unwrap();
+        assert!(store.load("a").is_err());
+
+        let link = tmp.path().join("link");
+        symlink(&dir, &link).unwrap();
+        let linked = FileClientStore::new(&link);
+        assert!(linked.save("b", &cred(1)).is_err());
+        assert!(linked.load("a").is_err());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(store.save("b", &cred(1)).is_err());
     }
 
     #[test]

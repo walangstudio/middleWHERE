@@ -37,6 +37,8 @@ use mw_core::token::{double_sha1, generate_token};
 /// First client port for imported envs, the same base as the proxy it
 /// replaces; `import --port-base` moves it so both can run side by side.
 pub const DEFAULT_PORT_BASE: u16 = 6033;
+/// The replaced proxy capped every statement at an hour.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 3600;
 
 #[derive(Debug, Default)]
 pub struct ImportReport {
@@ -128,9 +130,24 @@ fn fingerprints_from_known_hosts(text: &str) -> (Vec<HostKeyFingerprint>, Vec<St
     (out, warns)
 }
 
+fn is_docker_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    [
+        "host.docker.internal",
+        "gateway.docker.internal",
+        "docker.for.mac.localhost",
+        "docker.for.win.localhost",
+    ]
+    .contains(&h.as_str())
+}
+
 /// Build a Config fragment from a source directory. Does not touch disk
 /// beyond reading `<dir>/.env` and `<dir>/secrets/`.
-pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportReport)> {
+pub fn build_from_dir(
+    src_dir: &Path,
+    port_base: u16,
+    query_timeout_secs: u32,
+) -> Result<(Config, ImportReport)> {
     let env_path = src_dir.join(".env");
     let secrets = src_dir.join("secrets");
     let text = std::fs::read_to_string(&env_path)
@@ -244,7 +261,14 @@ pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportR
 
     for (idx, env_up) in env_names_up.iter().enumerate() {
         let env_lc = env_up.to_lowercase();
-        let host = vars.get(&format!("{env_up}_HOST")).unwrap().clone();
+        let mut host = vars.get(&format!("{env_up}_HOST")).unwrap().clone();
+        if is_docker_host(&host) {
+            report.warnings.push(format!(
+                "env {env_up}: host {host} only resolves inside Docker; mapped to 127.0.0.1, \
+                 where the host daemon reaches the database at the host's own address."
+            ));
+            host = "127.0.0.1".to_string();
+        }
         let port: u16 = vars
             .get(&format!("{env_up}_PORT"))
             .map(|s| s.parse())
@@ -311,9 +335,8 @@ pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportR
                     .and_then(|k| vars.get(&format!("{}_MAX_CONNECTIONS", k.to_uppercase())))
             })
             .and_then(|s| s.parse::<u32>().ok());
-        // The replaced proxy capped every statement at an hour.
         let mut pool = PoolSettings {
-            query_timeout_secs: 3600,
+            query_timeout_secs,
             ..PoolSettings::default()
         };
         if let Some(m) = max_conn {
@@ -359,8 +382,9 @@ pub fn import(
     ks: &KeystoreChoice,
     src_dir: &Path,
     port_base: u16,
+    query_timeout_secs: u32,
 ) -> Result<ImportReport> {
-    let (fragment, mut report) = build_from_dir(src_dir, port_base)?;
+    let (fragment, mut report) = build_from_dir(src_dir, port_base, query_timeout_secs)?;
     report.envs = with_config(state_dir, ks, |cfg| {
         mw_core::mutate::merge_import(cfg, fragment)
     })?;
