@@ -86,6 +86,9 @@ impl ClientTokenStore for OsClientStore {
     }
     // ponytail: no index entry; the keyring has no listing API on all platforms.
     fn list(&self) -> Result<Vec<(String, StoredCred)>> {
+        if cfg!(windows) {
+            bail!("Credential Manager cannot be listed by mwsql")
+        }
         bail!("the OS keyring cannot be listed; use --file-store to list stored envs")
     }
 }

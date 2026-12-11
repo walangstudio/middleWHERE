@@ -859,7 +859,8 @@ fn forget(
 }
 
 /// [`end_sessions`] for the sessions in `ids` only; the others keep running.
-/// Returns once all of them are gone.
+/// Returns once all of them are gone, or are aborted and still running after
+/// a second [`STOP_TIMEOUT`].
 async fn end_some(
     sessions: &mut JoinSet<bool>,
     handles: &mut HashMap<tokio::task::Id, AbortHandle>,
@@ -868,21 +869,23 @@ async fn end_some(
 ) -> usize {
     // Ids of sessions that already ended (joined elsewhere) have no handle.
     ids.retain(|id| handles.contains_key(id));
-    let (mut left, deadline, mut aborted) = (0, Instant::now() + STOP_TIMEOUT, false);
+    let (mut left, mut deadline, mut aborted) = (0, Instant::now() + STOP_TIMEOUT, false);
     while !ids.is_empty() {
         let next = sessions.join_next_with_id();
-        let done = if aborted {
-            next.await
-        } else if let Ok(done) = tokio::time::timeout_at(deadline, next).await {
-            done
-        } else {
-            for id in &ids {
-                if let Some(h) = handles.get(id) {
-                    h.abort();
+        let done = match tokio::time::timeout_at(deadline, next).await {
+            Ok(done) => done,
+            // Aborted and still not done (stuck in a poll): counted as left
+            // running; the loop joins it whenever it ends.
+            Err(_) if aborted => return left + ids.len(),
+            Err(_) => {
+                for id in &ids {
+                    if let Some(h) = handles.get(id) {
+                        h.abort();
+                    }
                 }
+                (aborted, deadline) = (true, Instant::now() + STOP_TIMEOUT);
+                continue;
             }
-            aborted = true;
-            continue;
         };
         let Some(done) = done else { break };
         let (id, clean) = match done {
@@ -977,6 +980,39 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    /// A revoked session stuck in a poll, which abort cannot end, holds the
+    /// revoke up for two STOP_TIMEOUTs at most and is counted as left running;
+    /// another client's session is not touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_revoke_gives_up_on_a_session_stuck_in_a_poll() {
+        let mut sessions: JoinSet<bool> = JoinSet::new();
+        let mut handles = HashMap::new();
+        let labels = std::sync::Mutex::new(Labels::default());
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let stuck = {
+            let release = release.clone();
+            sessions.spawn(async move {
+                release.wait();
+                true
+            })
+        };
+        let other = sessions.spawn(std::future::pending::<bool>());
+        let ids = [stuck.id()].into_iter().collect();
+        for h in [stuck, other] {
+            handles.insert(h.id(), h);
+        }
+        let started = Instant::now();
+        let left = end_some(&mut sessions, &mut handles, &labels, ids).await;
+        let took = started.elapsed();
+        assert_eq!(left, 1);
+        assert!(
+            took >= 2 * STOP_TIMEOUT && took < 3 * STOP_TIMEOUT,
+            "{took:?}"
+        );
+        assert_eq!(sessions.len(), 2, "both still in the set");
+        release.wait();
     }
 
     #[test]
