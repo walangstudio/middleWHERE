@@ -143,6 +143,7 @@ pub async fn handshake(
         .filter(|(k, _)| !matches!(k.as_str(), "user" | "database" | "client_encoding"))
         .collect();
     let client = found.flatten();
+    tracing::info!(env = expected_env_name, user = %user, client = ?client, "auth ok");
     let matched = auth
         .get(client.as_deref())
         .cloned()

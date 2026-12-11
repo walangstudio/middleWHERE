@@ -811,15 +811,11 @@ async fn accept_loop(
                 if let Some(gone) = gone {
                     gone.set();
                 }
-                let _ = ended.send(end_some(&mut sessions, &mut handles, ids).await);
+                let _ = ended.send(end_some(&mut sessions, &mut handles, &labels, ids).await);
             }
             // Finished sessions, so the set does not grow.
             Some(done) = sessions.join_next_with_id() => {
-                let id = done.map_or_else(|e| e.id(), |(id, _)| id);
-                handles.remove(&id);
-                for m in labels.lock().expect("labels lock").members.values_mut() {
-                    m.remove(&id);
-                }
+                forget(&mut handles, &labels, done.map_or_else(|e| e.id(), |(id, _)| id));
             }
             accept = listener.accept() => match accept {
                 Ok((sock, peer)) => {
@@ -850,37 +846,55 @@ async fn accept_loop(
     sessions.shutdown().await;
 }
 
+/// A session ended: drop what the accept loop kept for it.
+fn forget(
+    handles: &mut HashMap<tokio::task::Id, AbortHandle>,
+    labels: &std::sync::Mutex<Labels>,
+    id: tokio::task::Id,
+) {
+    handles.remove(&id);
+    for m in labels.lock().expect("labels lock").members.values_mut() {
+        m.remove(&id);
+    }
+}
+
 /// [`end_sessions`] for the sessions in `ids` only; the others keep running.
+/// Returns once all of them are gone.
 async fn end_some(
     sessions: &mut JoinSet<bool>,
     handles: &mut HashMap<tokio::task::Id, AbortHandle>,
+    labels: &std::sync::Mutex<Labels>,
     mut ids: std::collections::HashSet<tokio::task::Id>,
 ) -> usize {
     // Ids of sessions that already ended (joined elsewhere) have no handle.
     ids.retain(|id| handles.contains_key(id));
-    let mut left = 0;
-    let these = async {
-        while !ids.is_empty() {
-            let Some(done) = sessions.join_next_with_id().await else {
-                break;
-            };
-            let (id, clean) = match done {
-                Ok((id, clean)) => (id, clean),
-                Err(e) => (e.id(), false),
-            };
-            handles.remove(&id);
-            if ids.remove(&id) {
-                left += usize::from(!clean);
+    let (mut left, deadline, mut aborted) = (0, Instant::now() + STOP_TIMEOUT, false);
+    while !ids.is_empty() {
+        let next = sessions.join_next_with_id();
+        let done = if aborted {
+            next.await
+        } else if let Ok(done) = tokio::time::timeout_at(deadline, next).await {
+            done
+        } else {
+            for id in &ids {
+                if let Some(h) = handles.get(id) {
+                    h.abort();
+                }
             }
-        }
-    };
-    let _ = tokio::time::timeout(STOP_TIMEOUT, these).await;
-    for id in &ids {
-        if let Some(h) = handles.remove(id) {
-            h.abort();
+            aborted = true;
+            continue;
+        };
+        let Some(done) = done else { break };
+        let (id, clean) = match done {
+            Ok((id, clean)) => (id, clean),
+            Err(e) => (e.id(), false),
+        };
+        forget(handles, labels, id);
+        if ids.remove(&id) {
+            left += usize::from(!clean);
         }
     }
-    left + ids.len()
+    left
 }
 
 /// Wait for sessions that were told to stop, and abort those that do not.

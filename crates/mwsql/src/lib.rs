@@ -198,7 +198,12 @@ impl ClientTokenStore for FileClientStore {
         })
     }
     fn delete(&self, env: &str) -> Result<()> {
-        match std::fs::remove_file(self.path(env)?) {
+        let p = self.path(env)?;
+        if is_missing(&self.dir) {
+            return Ok(());
+        }
+        self.check_dir()?;
+        match std::fs::remove_file(p) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow!("delete: {e}")),

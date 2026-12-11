@@ -27,8 +27,13 @@ use mwsql::{ClientTokenStore, FileClientStore, OsClientStore, StoredCred};
 #[derive(Parser)]
 #[command(name = "mwsql", version, about = "middleWHERE client wrapper")]
 struct Cli {
-    /// Use the file store instead of the OS keyring.
-    #[arg(long, global = true, env = "MWSQL_FILE_STORE")]
+    /// Use the file store instead of the OS keyring (Linux and macOS).
+    #[arg(
+        long,
+        global = true,
+        env = "MWSQL_FILE_STORE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     file_store: bool,
     #[command(subcommand)]
     cmd: Cmd,
@@ -101,6 +106,12 @@ fn main() -> Result<()> {
     let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     default_to_run(&mut argv);
     let cli = Cli::parse_from(argv);
+    // ponytail: no owner/ACL check on Windows yet; Credential Manager covers it.
+    if cfg!(windows) && cli.file_store {
+        bail!(
+            "--file-store is for Linux and macOS; on Windows the token goes to Credential Manager"
+        );
+    }
     let store: Box<dyn ClientTokenStore> = if cli.file_store {
         Box::new(FileClientStore::new(FileClientStore::default_dir()?))
     } else {
@@ -235,6 +246,18 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    /// The only test here that reads MWSQL_FILE_STORE, so setting it races
+    /// with nothing.
+    #[test]
+    fn file_store_env_switch_takes_1_and_0() {
+        for (v, on) in [("1", true), ("true", true), ("0", false), ("no", false)] {
+            std::env::set_var("MWSQL_FILE_STORE", v);
+            let cli = Cli::try_parse_from(["mwsql", "envs"]).unwrap();
+            assert_eq!(cli.file_store, on, "{v}");
+        }
+        std::env::remove_var("MWSQL_FILE_STORE");
     }
 
     #[test]

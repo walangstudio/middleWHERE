@@ -47,10 +47,9 @@ pub struct AuditEvent {
     pub ts: String,
     pub env: String,
     pub client_user: String,
-    /// The `grant --to` label of the token the session used; absent for the
+    /// The `grant --to` label of the token the session used; empty for the
     /// unnamed token.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client: Option<String>,
+    pub client: String,
     pub stmt_hash: String,
     pub stmt_first_64: String,
     pub decision: Decision,
@@ -76,7 +75,7 @@ impl AuditEvent {
             ts: now_iso8601(),
             env: env.into(),
             client_user: client.user,
-            client: client.label,
+            client: client.label.unwrap_or_default(),
             stmt_hash: hash_stmt(sql),
             stmt_first_64: first_64(sql),
             decision,

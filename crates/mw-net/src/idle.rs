@@ -28,6 +28,9 @@ pub struct Stop {
     revoked: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
     /// Held for reading by every running statement.
     running: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// Held too by the statements of one client, so its revoke waits for
+    /// them alone.
+    client_running: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl Default for Stop {
@@ -36,6 +39,7 @@ impl Default for Stop {
             set: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
             revoked: None,
             running: Default::default(),
+            client_running: None,
         }
     }
 }
@@ -67,13 +71,15 @@ impl Stop {
         }
     }
 
-    /// This stop, also set by `revoked`'s [`Stop::set`]. Shares this one's
-    /// running statements, so ending waits as for the env's other sessions.
+    /// This stop, also set by `revoked`'s [`Stop::set`]. Its statements count
+    /// as running for both, so either waits for them, and a revoke for no
+    /// other client's.
     pub fn or_revoked(&self, revoked: &Stop) -> Stop {
         Stop {
             set: self.set.clone(),
             revoked: Some(revoked.set.clone()),
             running: self.running.clone(),
+            client_running: Some(revoked.running.clone()),
         }
     }
 
@@ -91,7 +97,11 @@ impl Stop {
     /// ends sooner frees its locks, and a write waiting for them completes
     /// before its cancel arrives.
     async fn others_cancelled(&self) {
-        let _ = tokio::time::timeout(CANCEL_GRACE, self.running.write()).await;
+        let lock = match &self.client_running {
+            Some(c) if !*self.set.borrow() => c,
+            _ => &self.running,
+        };
+        let _ = tokio::time::timeout(CANCEL_GRACE, lock.write()).await;
     }
 
     /// Why a statement was cut, for the audit log.
@@ -137,6 +147,10 @@ where
 {
     let mut fut = std::pin::pin!(fut);
     let _running = stop.running.read().await;
+    let _client_running = match &stop.client_running {
+        Some(c) => Some(c.read().await),
+        None => None,
+    };
     if stop.is_set() {
         return None;
     }
@@ -211,6 +225,24 @@ pub fn next_wait(idle: Duration, in_txn: bool, last_statement: std::time::Instan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A revoke waits for its client's statements, not another client's.
+    #[tokio::test(start_paused = true)]
+    async fn a_revoke_does_not_wait_for_other_clients() {
+        let env = Stop::default();
+        let (a, b) = (Stop::default(), Stop::default());
+        let (sa, sb) = (env.or_revoked(&a), env.or_revoked(&b));
+        let _b_running = sb.client_running.as_ref().unwrap().read().await;
+        let _env_running = sb.running.read().await;
+        a.set();
+        let started = tokio::time::Instant::now();
+        assert!(
+            within_idle(Duration::ZERO, &sa, std::future::pending::<()>())
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < CANCEL_GRACE);
+    }
 
     #[tokio::test]
     async fn a_revoked_stop_fires_on_either_and_only_its_own() {

@@ -3,7 +3,7 @@
 [![version](https://img.shields.io/github/v/release/walangstudio/middleWHERE?sort=semver)](https://github.com/walangstudio/middleWHERE/releases/latest)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![rust](https://img.shields.io/badge/rust-1.89%2B-orange)
-![tests](https://img.shields.io/badge/tests-482%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-498%20passing-brightgreen)
 
 middleWHERE sits between whoever runs queries and your real database. The
 caller connects to a local port with a name and a token, and runs SQL. They
@@ -730,7 +730,7 @@ mwsql logout <staging-1>          # forget the stored token
 and `--token-file <path>` from a file, for scripts. `mwsql --file-store envs`
 lists the stored envs; `mwsql ping <env>` exits 0 if the proxy takes the token.
 
-Without a keyring (a headless account, a container), pass `--file-store` (or
+Without a keyring on Linux or macOS (a headless account, a container), pass `--file-store` (or
 set `MWSQL_FILE_STORE=1`) on every command: tokens then live in
 `$XDG_CONFIG_HOME/middlewhere/client`, readable by that account only. Anything
 running as that account can read them, as it can the keyring. `mwsql <env>` is shorthand for `mwsql run <env>`, and with no `-e`

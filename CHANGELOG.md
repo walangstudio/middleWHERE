@@ -19,7 +19,7 @@ versions are fixes only.
   Other clients are not touched.
 - `grant --quiet` prints only the token, to stdout or the `--token-file`.
   With `--token-file`, `grant` also says which port the env listens on.
-- **`mwsql` without a keyring:** `--file-store` (or `MWSQL_FILE_STORE=1`)
+- **`mwsql` without a keyring** (Linux and macOS): `--file-store` (or `MWSQL_FILE_STORE=1`)
   keeps tokens in `$XDG_CONFIG_HOME/middlewhere/client`, owner-only. There is
   no fallback either way: pass it on every command. `mwsql login` without it
   and with no usable keyring says so.
