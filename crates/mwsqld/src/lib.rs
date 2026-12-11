@@ -1006,13 +1006,15 @@ mod tests {
         let started = Instant::now();
         let left = end_some(&mut sessions, &mut handles, &labels, ids).await;
         let took = started.elapsed();
+        let still = sessions.len();
+        // Before asserting: a stuck worker would hang the runtime's teardown.
+        release.wait();
         assert_eq!(left, 1);
         assert!(
             took >= 2 * STOP_TIMEOUT && took < 3 * STOP_TIMEOUT,
             "{took:?}"
         );
-        assert_eq!(sessions.len(), 2, "both still in the set");
-        release.wait();
+        assert_eq!(still, 2, "both still in the set");
     }
 
     #[test]

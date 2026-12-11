@@ -600,7 +600,9 @@ async fn revoke_req(
         Ok(0) => {}
         Ok(n) => {
             let msg = format!(
-                "{SAVED_BUT} {n} session(s) of {label} did not end cleanly: a request they                  sent before the revoke may still be running on the server. The token no                  longer works, and every session that used it is closed."
+                "{SAVED_BUT} {n} session(s) of {label} did not end cleanly: they, or a \
+                 request they sent before the revoke, may still be running. The token no \
+                 longer works for new logins."
             );
             return fail_msg(peer, "revoke", &target, &msg);
         }
