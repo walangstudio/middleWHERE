@@ -340,6 +340,7 @@ pub fn build_from_dir(src_dir: &Path, port_base: u16) -> Result<(Config, ImportR
                 listen_port,
                 pool,
                 engine: EngineKind::MySql,
+                client_auths: Default::default(),
             },
         );
         report.envs.push((env_up.clone(), listen_port));

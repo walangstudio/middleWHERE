@@ -81,6 +81,7 @@ fn build_pg_state(
         listen_port: port,
         pool: PoolSettings::default(),
         engine: EngineKind::Postgres,
+        client_auths: Default::default(),
     };
     tweak(&mut env);
     let mut envs = BTreeMap::new();

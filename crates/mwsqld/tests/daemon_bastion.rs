@@ -91,6 +91,7 @@ async fn select_one_through_bastion() {
             listen_port,
             pool: PoolSettings::default(),
             engine: mw_core::config::EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     let cfg = Config {
@@ -189,6 +190,7 @@ async fn bastion_unreachable_at_start_still_binds_the_env() {
             listen_port,
             pool: PoolSettings::default(),
             engine: mw_core::config::EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,7 +3,7 @@
 
 use tokio::net::TcpStream;
 
-use mw_core::config::{ClientAuth, EngineKind, Policy};
+use mw_core::config::{AuthSet, EngineKind, Policy};
 
 use crate::engine::{Backend, BackendOpts, Engine, EngineError, Session};
 
@@ -31,7 +31,7 @@ impl Engine for MsSqlEngine {
         &self,
         _stream: &mut TcpStream,
         _env_name: &str,
-        _auth: &ClientAuth,
+        _auth: &AuthSet,
         _conn_id: u32,
     ) -> Result<Session, EngineError> {
         Err(EngineError::Unsupported)

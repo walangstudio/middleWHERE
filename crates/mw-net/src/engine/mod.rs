@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 
-use mw_core::config::{ClientAuth, EngineKind, Policy};
+use mw_core::config::{AuthSet, ClientAuth, EngineKind, Policy};
 
 pub use crate::mysql_client::BackendOpts;
 
@@ -28,6 +28,20 @@ pub struct Session {
     /// Session settings the client asked for at startup (Postgres
     /// `TimeZone`, `DateStyle`, ...), applied through the SET firewall.
     pub settings: Vec<(String, String)>,
+    /// The `grant --to` label of the token used; `None` for the unnamed one.
+    pub client: Option<String>,
+    /// That token's verification material, to recheck it is still current.
+    pub matched: ClientAuth,
+}
+
+impl Session {
+    /// Who the audit log names.
+    pub fn audit_client(&self) -> mw_core::audit::Client {
+        mw_core::audit::Client {
+            user: self.client_username_seen.clone(),
+            label: self.client.clone(),
+        }
+    }
 }
 
 /// The innermost cause of an error. For a failed backend login that's the
@@ -116,7 +130,7 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         stream: &mut TcpStream,
         env_name: &str,
-        auth: &ClientAuth,
+        auth: &AuthSet,
         conn_id: u32,
     ) -> Result<Session, EngineError>;
 

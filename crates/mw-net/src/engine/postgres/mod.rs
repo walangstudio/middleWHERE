@@ -7,7 +7,7 @@ mod server;
 
 use tokio::net::TcpStream;
 
-use mw_core::config::{ClientAuth, EngineKind, Policy};
+use mw_core::config::{AuthSet, EngineKind, Policy};
 
 use crate::engine::{Backend, BackendOpts, Engine, EngineError, Session};
 use client::{build_pg_pool, PgPool};
@@ -71,7 +71,7 @@ impl Engine for PgEngine {
         &self,
         stream: &mut TcpStream,
         env_name: &str,
-        auth: &ClientAuth,
+        auth: &AuthSet,
         _conn_id: u32,
     ) -> Result<Session, EngineError> {
         let s = server::handshake(stream, env_name, auth).await?;
@@ -80,6 +80,8 @@ impl Engine for PgEngine {
             client_username_seen: s.user_seen,
             database: s.database,
             settings: s.settings,
+            client: s.client,
+            matched: s.matched,
         })
     }
 
@@ -120,7 +122,7 @@ impl Engine for PgEngine {
         server::serve(
             stream,
             &session.env_name,
-            &session.client_username_seen,
+            &session.audit_client(),
             &session.settings,
             &be.0,
             policy,

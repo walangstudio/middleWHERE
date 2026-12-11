@@ -77,9 +77,12 @@ enum Cmd {
     /// Windows) plus the privileged operator steps. Never escalates or
     /// creates accounts itself.
     InstallService(InstallServiceArgs),
-    /// Rotate an env's token and print everything a client identity needs to
-    /// run `mwsql login`. The previous token is invalidated.
+    /// Mint a token and print everything a client identity needs to run
+    /// `mwsql login`. With --to, for that client only; without, the env's
+    /// unnamed token is rotated.
     Grant(GrantArgs),
+    /// Remove one client's token (from `grant --to`) and end its sessions.
+    Revoke(RevokeArgs),
     /// Import an existing `.env` + `secrets/` deployment into the sealed config.
     Import(ImportArgs),
     /// Look for ways around middleWHERE. Run it as the account the AI agent
@@ -160,14 +163,28 @@ struct ImportArgs {
 #[derive(Args)]
 struct GrantArgs {
     env: String,
-    /// Optional label for who this grant is for (audit/readability only;
-    /// does not write another user's keyring — that crosses an OS-principal
-    /// boundary the client does itself via `mwsql login`).
+    /// The client this token is for (a-z, 0-9, '_', '-'; up to 32). It gets
+    /// its own token, named in the audit log, which `revoke` removes; other
+    /// clients' tokens keep working. Granting a client again replaces its
+    /// token: new logins need the new one, open sessions continue.
     #[arg(long)]
     to: Option<String>,
     #[command(flatten)]
     token: TokenArgs,
+    /// Print only the token (to stdout, or the --token-file): no banner.
+    #[arg(long, short = 'q')]
+    quiet: bool,
     /// Don't ask before the current token stops working.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct RevokeArgs {
+    env: String,
+    /// The client, as given to `grant --to`.
+    client: String,
+    /// Don't ask first.
     #[arg(long, short = 'y')]
     yes: bool,
 }
@@ -931,9 +948,15 @@ fn main() -> Result<()> {
             // rotate-token IS grant; take the full DTO from both paths so the
             // daemon's persisted-but-not-live note reaches the operator.
             let out: NewEnvOutputDto = if use_channel {
-                expect_token(&state_dir, Request::Grant { env: name.clone() })?
+                expect_token(
+                    &state_dir,
+                    Request::Grant {
+                        env: name.clone(),
+                        label: None,
+                    },
+                )?
             } else {
-                ops::grant(t, &name)?.into()
+                ops::grant(t, &name, None)?.into()
             };
             eprintln!("env {:?} token rotated.", name);
             mwsqlctl::render_new_env(&name, &out, sink)?;
@@ -1055,29 +1078,63 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Grant(g) => {
-            confirm(
-                g.yes,
-                &format!(
-                    "Rotate env {:?}'s token? The current one stops working for everyone using it",
+            let question = match &g.to {
+                Some(to) => format!(
+                    "Mint a token for {to} on env {:?}? A token {to} already has stops working",
                     g.env
                 ),
-            )?;
-            let sink = g.token.sink()?;
-            let out: NewEnvOutputDto = if use_channel {
-                expect_token(&state_dir, Request::Grant { env: g.env.clone() })?
-            } else {
-                ops::grant(t, &g.env)?.into()
-            };
-            if let Some(to) = &g.to {
-                eprintln!(
-                    "granted env {:?} to {to} (token rotated; any prior token is now dead)",
+                None => format!(
+                    "Rotate env {:?}'s unnamed token? It stops working for everyone using it",
                     g.env
-                );
+                ),
+            };
+            confirm(g.yes, &question)?;
+            let sink = g.token.sink()?;
+            let req = Request::Grant {
+                env: g.env.clone(),
+                label: g.to.clone(),
+            };
+            let out: NewEnvOutputDto = if use_channel {
+                expect_token(&state_dir, req)?
             } else {
-                eprintln!("env {:?} token rotated; any prior token is now dead", g.env);
+                ops::grant(t, &g.env, g.to.as_deref())?.into()
+            };
+            if g.quiet {
+                mwsqlctl::render_token_note(&out.note);
+                mwsqlctl::write_token(&g.env, out.token.expose(), sink)?;
+                return Ok(());
             }
+            match &g.to {
+                Some(to) => eprintln!(
+                    "env {:?}: new token for {to}; its previous one, if any, is dead",
+                    g.env
+                ),
+                None => eprintln!("env {:?} token rotated; any prior token is now dead", g.env),
+            }
+            eprintln!("env {:?} listens on 127.0.0.1:{}", g.env, out.listen_port);
             eprintln!("Deliver the token below to that identity over a secure channel.");
             mwsqlctl::render_new_env(&g.env, &out, sink)?;
+        }
+        Cmd::Revoke(r) => {
+            confirm(
+                r.yes,
+                &format!(
+                    "Revoke {}'s token on env {:?}? Its sessions end now",
+                    r.client, r.env
+                ),
+            )?;
+            if use_channel {
+                expect_ok(
+                    &state_dir,
+                    Request::Revoke {
+                        env: r.env.clone(),
+                        label: r.client.clone(),
+                    },
+                )?;
+            } else {
+                envs::revoke(&state_dir, &ks, &r.env, &r.client)?;
+            }
+            eprintln!("env {:?}: {}'s token revoked", r.env, r.client);
         }
         Cmd::Import(i) => {
             let report = if use_channel {
@@ -1131,6 +1188,7 @@ fn cmd_is_mutation(cmd: &Cmd) -> bool {
         | Cmd::Env(_)
         | Cmd::Policy(_)
         | Cmd::Grant(_)
+        | Cmd::Revoke(_)
         | Cmd::Import(_) => true,
         Cmd::Apply(a) => !a.dry_run,
     }

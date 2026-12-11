@@ -10,7 +10,7 @@ use mysql_async::prelude::Queryable;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info, warn};
 
-use mw_core::audit::{AuditEvent, Decision as AuditDecision};
+use mw_core::audit::{AuditEvent, Client, Decision as AuditDecision};
 use mw_core::config::Policy;
 use mw_core::policy::{self, Leaves, TxnState};
 
@@ -62,7 +62,7 @@ pub(crate) const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn serve_session<S>(
     stream: &mut S,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     pool: &BackendPool,
     pol: &Policy,
     limits: SessionLimits,
@@ -135,7 +135,7 @@ where
 async fn session_loop<S>(
     stream: &mut S,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     pol: &Policy,
     idle_timeout: Duration,
     backend: &mut Pinned<'_>,
@@ -296,7 +296,7 @@ async fn handle_com_query<S>(
     stream: &mut S,
     seq: &mut SequenceCounter,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     sql: &str,
     backend: &mut Pinned<'_>,
     pol: &Policy,
@@ -662,7 +662,7 @@ fn loses_conn(e: &mysql_async::Error) -> bool {
 
 fn audit_handshake_use(
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     db: &str,
     error: Option<&mysql_async::Error>,
     started: Instant,
@@ -692,7 +692,7 @@ async fn refuse_statement<S>(
     stream: &mut S,
     seq: &mut SequenceCounter,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     db: &str,
     error: Option<mysql_async::Error>,
     client_sql: &str,

@@ -173,17 +173,44 @@ impl Proxy {
     }
 
     async fn mysql(&self) -> mysql_async::Conn {
+        self.mysql_as(&self.token, self.port).await.unwrap()
+    }
+
+    async fn mysql_as(&self, token: &str, port: u16) -> mysql_async::Result<mysql_async::Conn> {
         let o = mysql_async::OptsBuilder::default()
             .ip_or_hostname("127.0.0.1")
-            .tcp_port(self.port)
+            .tcp_port(port)
             .user(Some("e"))
-            .pass(Some(self.token.clone()))
+            .pass(Some(token.to_string()))
             .prefer_socket(false)
             // Otherwise asked for on connect, which takes a backend connection.
             .max_allowed_packet(Some(1 << 24))
             .wait_timeout(Some(600))
             .stmt_cache_size(0);
-        mysql_async::Conn::new(o).await.unwrap()
+        mysql_async::Conn::new(o).await
+    }
+
+    async fn grant(&self, label: &str) -> String {
+        let r = self
+            .send(Request::Grant {
+                env: "e".into(),
+                label: Some(label.into()),
+            })
+            .await;
+        match r {
+            Response::Token(t) => t.token.expose().to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn revoke(&self, label: &str) {
+        let r = self
+            .send(Request::Revoke {
+                env: "e".into(),
+                label: label.into(),
+            })
+            .await;
+        assert!(matches!(r, Response::Ok), "{r:?}");
     }
 
     async fn pg(&self) -> tokio_postgres::Client {
@@ -786,4 +813,117 @@ async fn a_failed_tightening_takes_the_env_offline() {
     })
     .await
     .expect("still listening");
+}
+
+/// Revoking a client ends its sessions, also one opened before a backend
+/// rebuild and one running a statement, and no other client's.
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_revoke_ends_only_that_clients_sessions() {
+    let Some(s) = mysql_server() else { return };
+    let p = Proxy::start(&s, 5).await;
+    let (ci, dev) = (p.grant("ci").await, p.grant("dev").await);
+    let mut before_rebuild = p.mysql_as(&ci, p.port).await.unwrap();
+    before_rebuild.ping().await.unwrap();
+    p.rotate(&s).await;
+    let mut sleeper = p.mysql_as(&ci, p.port).await.unwrap();
+    let sleeper = tokio::spawn(async move {
+        let started = Instant::now();
+        let _ = sleeper.query_drop("SELECT SLEEP(30)").await;
+        // Cancelled, SLEEP returns early; the session is then closed.
+        (started.elapsed(), sleeper.ping().await.is_err())
+    });
+    let mut other = p.mysql_as(&dev, p.port).await.unwrap();
+    let mut unnamed = p.mysql().await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let started = Instant::now();
+    p.revoke("ci").await;
+    assert!(
+        started.elapsed() < NOT_WAITED_FOR,
+        "{:?}",
+        started.elapsed()
+    );
+    let (took, closed) = sleeper.await.unwrap();
+    assert!(took < NOT_WAITED_FOR && closed, "{took:?} {closed}");
+    assert!(before_rebuild.ping().await.is_err());
+    other.ping().await.unwrap();
+    unnamed.ping().await.unwrap();
+    assert!(p.mysql_as(&ci, p.port).await.is_err());
+    p.mysql_as(&dev, p.port).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_revoke_cancels_that_clients_statement() {
+    let Some(s) = pg_server() else { return };
+    let p = Proxy::start(&s, 5).await;
+    let (ci, dev) = (p.grant("ci").await, p.grant("dev").await);
+    let sleeper = pg_connect("127.0.0.1", p.port, "e", &ci, None).await;
+    let sleeper = tokio::spawn(async move {
+        let started = Instant::now();
+        let r = sleeper.simple_query("SELECT pg_sleep(30)").await;
+        (started.elapsed(), r.is_err())
+    });
+    let other = pg_connect("127.0.0.1", p.port, "e", &dev, None).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    p.revoke("ci").await;
+    let (took, failed) = sleeper.await.unwrap();
+    assert!(took < NOT_WAITED_FOR && failed, "{took:?} {failed}");
+    other.simple_query("SELECT 1").await.unwrap();
+    let mut c = tokio_postgres::Config::new();
+    c.host("127.0.0.1")
+        .port(p.port)
+        .user("e")
+        .password(ci.as_str());
+    assert!(c.connect(tokio_postgres::NoTls).await.is_err());
+}
+
+/// A handshake that began before a revoke and re-grant of its client, with the
+/// old token, is refused: it was accepted against the snapshot taken at
+/// connect, so the session checks the token is still current.
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_delayed_handshake_across_revoke_and_regrant() {
+    let Some(s) = mysql_server() else { return };
+    let p = Proxy::start(&s, 5).await;
+    let old = p.grant("ci").await;
+    // Connects to the proxy at once, then holds the bytes back.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    let (go, gate) = tokio::sync::oneshot::channel::<()>();
+    let proxy_port = p.port;
+    tokio::spawn(async move {
+        let (mut client, _) = relay.accept().await.unwrap();
+        let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        let _ = gate.await;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+    let late = {
+        let p_token = old.clone();
+        let o = mysql_async::OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(relay_port)
+            .user(Some("e"))
+            .pass(Some(p_token))
+            .prefer_socket(false)
+            .max_allowed_packet(Some(1 << 24))
+            .wait_timeout(Some(600))
+            .stmt_cache_size(0);
+        tokio::spawn(async move {
+            let mut c = mysql_async::Conn::new(o).await?;
+            c.query_drop("SELECT 1").await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.revoke("ci").await;
+    let new = p.grant("ci").await;
+    go.send(()).unwrap();
+    assert!(late.await.unwrap().is_err(), "old token served");
+    p.mysql_as(&new, p.port)
+        .await
+        .unwrap()
+        .ping()
+        .await
+        .unwrap();
 }

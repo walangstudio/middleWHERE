@@ -7,7 +7,7 @@
 
 use tokio::net::TcpStream;
 
-use mw_core::config::{ClientAuth, EngineKind, Policy};
+use mw_core::config::{AuthSet, EngineKind, Policy};
 
 use crate::engine::{Backend, BackendOpts, Engine, EngineError, Session};
 use crate::mysql_pool::{build_pool, BackendPool};
@@ -64,7 +64,7 @@ impl Engine for MySqlEngine {
         &self,
         stream: &mut TcpStream,
         env_name: &str,
-        auth: &ClientAuth,
+        auth: &AuthSet,
         conn_id: u32,
     ) -> Result<Session, EngineError> {
         match handshake(stream, env_name, auth, conn_id).await {
@@ -73,6 +73,8 @@ impl Engine for MySqlEngine {
                 client_username_seen: s.client_username_seen,
                 database: s.database,
                 settings: Vec::new(),
+                client: s.client,
+                matched: s.matched,
             }),
             // handshake already wrote the ERR packet; mirror the old daemon's
             // swallow-and-close behavior.
@@ -116,7 +118,7 @@ impl Engine for MySqlEngine {
         serve_session(
             stream,
             &session.env_name,
-            &session.client_username_seen,
+            &session.audit_client(),
             &be.0,
             policy,
             limits,

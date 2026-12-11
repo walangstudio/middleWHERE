@@ -32,10 +32,21 @@ pub fn rm(state_dir: &Path, ks: &KeystoreChoice, name: &str) -> Result<()> {
     with_config(state_dir, ks, |cfg| mw_core::mutate::rm_env(cfg, name))
 }
 
-/// Rotate the env token and return it together with the env's listen port,
-/// so the operator can hand a client identity everything `mwsql login`
-/// needs. Rotation invalidates the previous token — one env, one live token,
-/// delivered to one place.
-pub fn grant(state_dir: &Path, ks: &KeystoreChoice, name: &str) -> Result<NewEnvOutput> {
-    with_config(state_dir, ks, |cfg| mw_core::mutate::grant_env(cfg, name))
+/// Mint a token for client `label`, or rotate the unnamed one, and return it
+/// with the env's listen port: everything `mwsql login` needs.
+pub fn grant(
+    state_dir: &Path,
+    ks: &KeystoreChoice,
+    name: &str,
+    label: Option<&str>,
+) -> Result<NewEnvOutput> {
+    with_config(state_dir, ks, |cfg| {
+        mw_core::mutate::grant_env(cfg, name, label)
+    })
+}
+
+pub fn revoke(state_dir: &Path, ks: &KeystoreChoice, name: &str, label: &str) -> Result<()> {
+    with_config(state_dir, ks, |cfg| {
+        mw_core::mutate::revoke_env(cfg, name, label)
+    })
 }

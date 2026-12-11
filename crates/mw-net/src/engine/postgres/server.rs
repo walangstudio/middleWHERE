@@ -10,8 +10,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
-use mw_core::audit::{AuditEvent, Decision as AuditDecision};
-use mw_core::config::{ClientAuth, Policy};
+use mw_core::audit::{AuditEvent, Client, Decision as AuditDecision};
+use mw_core::config::{AuthSet, ClientAuth, Policy};
 use mw_core::pg_text;
 use mw_core::policy::{self, Decision, TxnEffect, TxnState};
 use mw_core::token::verify_pg_cleartext;
@@ -38,6 +38,8 @@ const SQLSTATE_QUERY_CANCELED: &str = "57014";
 
 pub struct PgSession {
     pub user_seen: String,
+    pub client: Option<String>,
+    pub matched: ClientAuth,
     pub database: Option<String>,
     /// Startup parameters other than user/database/client_encoding.
     pub settings: Vec<(String, String)>,
@@ -57,7 +59,7 @@ impl From<PgProtoError> for EngineError {
 pub async fn handshake(
     stream: &mut TcpStream,
     expected_env_name: &str,
-    auth: &ClientAuth,
+    auth: &AuthSet,
 ) -> Result<PgSession, EngineError> {
     // Startup phase: a client may first send SSLRequest/GSSENCRequest; we
     // answer 'N' (no encryption — loopback trust boundary) and read again.
@@ -99,13 +101,13 @@ pub async fn handshake(
     };
 
     let user_ok = bool::from(user.as_bytes().ct_eq(expected_env_name.as_bytes()));
-    let token_ok = match auth {
+    let found = auth.find(|a| match a {
         ClientAuth::PgCleartext { sha256 } => verify_pg_cleartext(presented, sha256),
         // Wrong auth material for a PG listener is a config error
         // (validate() rejects the pairing). Fail closed.
         ClientAuth::NativePassword { .. } => false,
-    };
-    if !(user_ok & token_ok) {
+    });
+    if !(user_ok & found.is_some()) {
         warn!(env = expected_env_name, user = %user, "pg auth denied");
         let _ = proto::write_raw(
             stream,
@@ -140,8 +142,15 @@ pub async fn handshake(
         .into_iter()
         .filter(|(k, _)| !matches!(k.as_str(), "user" | "database" | "client_encoding"))
         .collect();
+    let client = found.flatten();
+    let matched = auth
+        .get(client.as_deref())
+        .cloned()
+        .expect("found in this set");
     Ok(PgSession {
         user_seen: user,
+        client,
+        matched,
         database,
         settings,
     })
@@ -823,7 +832,7 @@ fn checked_sql(sql: &str, pol: &Policy) -> Result<(String, Vec<TxnEffect>), &'st
 async fn exec<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     sql: &str,
     backend: &mut Pinned<'_>,
     pol: &Policy,
@@ -1124,7 +1133,7 @@ fn encode_rows(
 pub async fn serve(
     stream: &mut TcpStream,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     settings: &[(String, String)],
     pool: &PgPool,
     pol: &Policy,
@@ -1185,7 +1194,7 @@ pub async fn serve(
 async fn session_loop(
     stream: &mut TcpStream,
     env_name: &str,
-    client_user: &str,
+    client_user: &Client,
     settings: &[(String, String)],
     pol: &Policy,
     idle_timeout: Duration,

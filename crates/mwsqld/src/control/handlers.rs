@@ -21,9 +21,9 @@ use mw_core::control::{
 };
 use mw_core::listing::{bastion_row, cred_row, engine_label, env_row};
 use mw_core::mutate::{
-    add_bastion, add_cred, add_env, grant_env, merge_import, rm_bastion, rm_cred, rm_env,
-    rotate_bastion, rotate_cred, set_bastion, set_cred_user, set_env, set_fingerprints, set_policy,
-    BastionAddArgs, EnvAddArgs, PolicyTarget,
+    add_bastion, add_cred, add_env, grant_env, merge_import, revoke_env, rm_bastion, rm_cred,
+    rm_env, rotate_bastion, rotate_cred, set_bastion, set_cred_user, set_env, set_fingerprints,
+    set_policy, BastionAddArgs, EnvAddArgs, PolicyTarget,
 };
 use mw_core::state::{load_config, with_config};
 
@@ -117,7 +117,8 @@ pub(crate) async fn dispatch(daemon: &Arc<Daemon>, peer: &PeerIdentity, req: Req
         Request::AddEnv(dto) => add_env_req(daemon, peer, dto).await,
         Request::RmEnv { name } => rm_env_req(daemon, peer, name).await,
         Request::SetEnv { name, patch } => set_env_req(daemon, peer, name, patch).await,
-        Request::Grant { env } => grant_req(daemon, peer, env).await,
+        Request::Grant { env, label } => grant_req(daemon, peer, env, label).await,
+        Request::Revoke { env, label } => revoke_req(daemon, peer, env, label).await,
         Request::SetPolicy {
             env,
             target,
@@ -522,28 +523,33 @@ async fn rm_env_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, name: String) -> 
     Response::Ok
 }
 
-async fn grant_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, env: String) -> Response {
+async fn grant_req(
+    daemon: &Arc<Daemon>,
+    peer: &PeerIdentity,
+    env: String,
+    label: Option<String>,
+) -> Response {
     let _guard = daemon.config_write.lock().await;
     let out = {
         let env = env.clone();
         with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
-            grant_env(cfg, &env)
+            grant_env(cfg, &env, label.as_deref())
         })
     };
     let out = match out {
         Ok(o) => o,
         Err(e) => return fail(peer, "grant", &env, e),
     };
-    // Publish the rotated client-auth so new client connections must present the
-    // new token; in-flight sessions keep their snapshot (pool reused).
+    // Publish the new token set so new client connections must present a token
+    // in it. Sessions already open keep running, also those on a token just
+    // replaced (pool reused); `revoke` is what ends a client's sessions.
     let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
         Ok(c) => c,
         Err(e) => return fail(peer, "grant", &env, e),
     };
     match cfg.envs.get(&env) {
         Some(e) => {
-            let new_auth = e.client_auth.clone();
-            if let Err(err) = daemon.apply_swap_authz(&env, new_auth).await {
+            if let Err(err) = daemon.apply_swap_authz(&env, e.auth_set()).await {
                 // The rotated token hash is durable; the cleartext is one-time.
                 // Return it rather than stranding the operator with a token they
                 // just invalidated but never received.
@@ -554,6 +560,54 @@ async fn grant_req(daemon: &Arc<Daemon>, peer: &PeerIdentity, env: String) -> Re
     }
     admin_event(peer, "grant", &env, Decision::Allow, None).emit();
     Response::Token(out.into())
+}
+
+async fn revoke_req(
+    daemon: &Arc<Daemon>,
+    peer: &PeerIdentity,
+    env: String,
+    label: String,
+) -> Response {
+    let target = format!("{env}/{label}");
+    let _guard = daemon.config_write.lock().await;
+    {
+        let (env, label) = (env.clone(), label.clone());
+        if let Err(e) = with_config(&daemon.state_dir, &daemon.ks, move |cfg| {
+            revoke_env(cfg, &env, &label)
+        }) {
+            return fail(peer, "revoke", &target, e);
+        }
+    }
+    let cfg = match load_config(&daemon.state_dir, &daemon.ks) {
+        Ok(c) => c,
+        Err(e) => return fail(peer, "revoke", &target, e),
+    };
+    let Some(e) = cfg.envs.get(&env) else {
+        return fail_msg(peer, "revoke", &target, "env vanished after save");
+    };
+    if !daemon.has_env(&env).await {
+        // Nothing serves it, so no session to end; the next start reads the
+        // saved token set.
+        admin_event(peer, "revoke", &target, Decision::Allow, None).emit();
+        return Response::Ok;
+    }
+    // The token goes first, so no new session starts with it while the open
+    // ones end.
+    if let Err(err) = daemon.apply_swap_authz(&env, e.auth_set()).await {
+        return persisted_but_apply_failed(peer, "revoke", &target, &env, err);
+    }
+    match daemon.apply_revoke(&env, &label).await {
+        Ok(0) => {}
+        Ok(n) => {
+            let msg = format!(
+                "{SAVED_BUT} {n} session(s) of {label} did not end cleanly: a request they                  sent before the revoke may still be running on the server. The token no                  longer works, and every session that used it is closed."
+            );
+            return fail_msg(peer, "revoke", &target, &msg);
+        }
+        Err(err) => return persisted_but_apply_failed(peer, "revoke", &target, &env, err),
+    }
+    admin_event(peer, "revoke", &target, Decision::Allow, None).emit();
+    Response::Ok
 }
 
 async fn set_policy_req(
@@ -1285,7 +1339,15 @@ mod tests {
             other => panic!("expected native password, got {other:?}"),
         };
 
-        let resp = dispatch(&daemon, &peer(), Request::Grant { env: "e".into() }).await;
+        let resp = dispatch(
+            &daemon,
+            &peer(),
+            Request::Grant {
+                env: "e".into(),
+                label: None,
+            },
+        )
+        .await;
         let new_token = match resp {
             Response::Token(dto) => dto.token,
             other => panic!("expected Token, got {other:?}"),
