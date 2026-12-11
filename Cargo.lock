@@ -1893,7 +1893,9 @@ version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
  "keyring",
+ "libc",
  "mw-core",
  "mwsqlctl",
  "mwsqld",
