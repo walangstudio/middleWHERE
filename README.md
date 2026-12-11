@@ -65,7 +65,7 @@ can replace that file gets your database logins.
 Linux / macOS:
 
 ```sh
-ver=v0.6.7; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
+ver=v0.7.0; target=x86_64-unknown-linux-gnu      # or aarch64-…, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/middlewhere-${ver}-${target}.tar.gz"
 curl -fsSLO "https://github.com/walangstudio/middleWHERE/releases/download/${ver}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS         # macOS: shasum -a 256 -c SHA256SUMS
@@ -84,7 +84,7 @@ you create with `sudo mkdir -p /opt/middlewhere` instead.
 Windows (PowerShell, run as administrator):
 
 ```powershell
-$ver = 'v0.6.7'; $target = 'x86_64-pc-windows-msvc'
+$ver = 'v0.7.0'; $target = 'x86_64-pc-windows-msvc'
 $asset = "middlewhere-$ver-$target.zip"
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/$asset" -OutFile $asset
 irm "https://github.com/walangstudio/middleWHERE/releases/download/$ver/SHA256SUMS" -OutFile SHA256SUMS
@@ -666,19 +666,26 @@ it out of shell history. Do both.
 
 ### Handing out access
 
-Each env has one token, and the token is all a caller ever holds. Mint it for
-whoever needs the env; rotating it kills the old one:
+The token is all a caller ever holds. Give each client its own, so the audit
+log names it and you can cut it off alone:
 
 ```sh
-mwsqlctl grant <staging-1>
+mwsqlctl grant <staging-1> --to <ci>      # a token for ci; others keep theirs
+mwsqlctl revoke <staging-1> <ci>          # ci's token dies, its sessions end now
+mwsqlctl grant <staging-1>                # rotates the env's unnamed token
 ```
+
+Up to 16 clients per env; `env list` shows their names. Granting a client
+again replaces its token, but its open sessions continue: `revoke` is what
+ends them.
 
 This prints the token once, plus the exact fields for a GUI client and a
 paste-ready connection URL. `grant` asks before the old token dies; pass
 `--yes` in a script. When stderr is not a terminal, as in CI, the banner
 leaves the token out and only stdout carries it. `--token-file <path>` writes
 it to a file instead (owner-only on Linux and macOS), so it reaches no log
-(`env add` and `env rotate-token` take it too).
+(`env add` and `env rotate-token` take it too). `--quiet` prints the token
+alone.
 
 ### Running queries
 
@@ -720,7 +727,13 @@ mwsql logout <staging-1>          # forget the stored token
 ```
 
 `mwsql login` reads the token interactively; `--token-stdin` takes it on stdin
-for scripts. `mwsql <env>` is shorthand for `mwsql run <env>`, and with no `-e`
+and `--token-file <path>` from a file, for scripts. `mwsql --file-store envs`
+lists the stored envs; `mwsql ping <env>` exits 0 if the proxy takes the token.
+
+Without a keyring (a headless account, a container), pass `--file-store` (or
+set `MWSQL_FILE_STORE=1`) on every command: tokens then live in
+`$XDG_CONFIG_HOME/middlewhere/client`, readable by that account only. Anything
+running as that account can read them, as it can the keyring. `mwsql <env>` is shorthand for `mwsql run <env>`, and with no `-e`
 it reads one statement from stdin.
 
 Under read-only policy a write comes back denied, not executed, and the

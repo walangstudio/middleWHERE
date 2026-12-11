@@ -53,7 +53,7 @@ pub fn env_row(name: &str, e: &Env) -> String {
         _ => "",
     };
     format!(
-        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s{reset}\tclients={}",
+        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s\tclients={}{reset}",
         e.backend_host,
         e.backend_port,
         engine_label(e.engine),
