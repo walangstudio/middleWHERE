@@ -20,11 +20,36 @@ pub enum Decision {
     Error,
 }
 
+/// Who a session is: the user name it sent and its client label.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Client {
+    pub user: String,
+    pub label: Option<String>,
+}
+
+impl From<&str> for Client {
+    fn from(user: &str) -> Self {
+        Self {
+            user: user.to_string(),
+            label: None,
+        }
+    }
+}
+
+impl From<&Client> for Client {
+    fn from(c: &Client) -> Self {
+        c.clone()
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditEvent {
     pub ts: String,
     pub env: String,
     pub client_user: String,
+    /// The `grant --to` label of the token the session used; empty for the
+    /// unnamed token.
+    pub client: String,
     pub stmt_hash: String,
     pub stmt_first_64: String,
     pub decision: Decision,
@@ -38,17 +63,19 @@ pub struct AuditEvent {
 impl AuditEvent {
     pub fn new(
         env: impl Into<String>,
-        client_user: impl Into<String>,
+        client: impl Into<Client>,
         sql: &str,
         decision: Decision,
         deny_reason: Option<String>,
         rows: Option<u64>,
         duration: Duration,
     ) -> Self {
+        let client = client.into();
         Self {
             ts: now_iso8601(),
             env: env.into(),
-            client_user: client_user.into(),
+            client_user: client.user,
+            client: client.label.unwrap_or_default(),
             stmt_hash: hash_stmt(sql),
             stmt_first_64: first_64(sql),
             decision,

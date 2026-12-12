@@ -59,8 +59,14 @@ fn import_maps_poc_faithfully() {
     make_poc(poc.path(), true);
     let (state, ks) = fresh_state();
 
-    let report =
-        import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
+    let report = import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
     assert_eq!(report.bastions, vec!["stage"]);
     let mut creds = report.credentials.clone();
     creds.sort();
@@ -102,7 +108,7 @@ fn import_maps_poc_faithfully() {
     assert_eq!(db2.credential, "stage");
     assert_eq!(loc.credential, "local");
 
-    assert_eq!(loc.backend_host, "host.docker.internal");
+    assert_eq!(loc.backend_host, "127.0.0.1");
     assert_eq!(loc.backend_port, 3307);
     assert_eq!(db1.backend_port, 3306);
 
@@ -118,8 +124,14 @@ fn missing_known_hosts_warns_unpinned() {
     let poc = TempDir::new().unwrap();
     make_poc(poc.path(), false);
     let (state, ks) = fresh_state();
-    let report =
-        import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
+    let report = import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
     assert!(
         report.warnings.iter().any(|w| w.contains("UNPINNED")),
         "{:?}",
@@ -140,8 +152,14 @@ fn missing_password_file_errors() {
     make_poc(poc.path(), false);
     std::fs::remove_file(poc.path().join("secrets/stage_password")).unwrap();
     let (state, ks) = fresh_state();
-    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
-        .unwrap_err();
+    let err = import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("stage_password"), "{err}");
 }
 
@@ -150,10 +168,23 @@ fn collision_with_existing_env_is_refused() {
     let poc = TempDir::new().unwrap();
     make_poc(poc.path(), false);
     let (state, ks) = fresh_state();
-    import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
+    import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
     // Second import of the same POC must refuse (names already present).
-    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
-        .unwrap_err();
+    let err = import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("already exists"), "{err}");
 }
 
@@ -169,7 +200,14 @@ fn parses_quotes_and_export_prefix() {
     std::fs::create_dir_all(&s).unwrap();
     std::fs::write(s.join("db_password"), "p\n").unwrap();
     let (state, ks) = fresh_state();
-    import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE).unwrap();
+    import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
     let cfg = load_config(state.path(), &ks).unwrap();
     assert_eq!(
         cfg.envs.get("DB").unwrap().backend_host,
@@ -189,8 +227,14 @@ fn path_traversal_secret_name_refused() {
     .unwrap();
     std::fs::create_dir_all(poc.path().join("secrets")).unwrap();
     let (state, ks) = fresh_state();
-    let err = import_poc::import(state.path(), &ks, poc.path(), import_poc::DEFAULT_PORT_BASE)
-        .unwrap_err();
+    let err = import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("refusing secret name"), "{err}");
 }
 
@@ -199,13 +243,22 @@ fn port_base_moves_the_imported_ports() {
     let poc = TempDir::new().unwrap();
     make_poc(poc.path(), true);
     let (state, ks) = fresh_state();
-    import_poc::import(state.path(), &ks, poc.path(), 7033).unwrap();
+    import_poc::import(
+        state.path(),
+        &ks,
+        poc.path(),
+        7033,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
     let cfg = load_config(state.path(), &ks).unwrap();
     let mut ports: Vec<u16> = cfg.envs.values().map(|e| e.listen_port).collect();
     ports.sort();
     assert_eq!(ports, [7033, 7034, 7035]);
 
-    let err = import_poc::build_from_dir(poc.path(), u16::MAX).unwrap_err();
+    let err =
+        import_poc::build_from_dir(poc.path(), u16::MAX, import_poc::DEFAULT_QUERY_TIMEOUT_SECS)
+            .unwrap_err();
     assert!(err.to_string().contains("--port-base"), "{err}");
 }
 
@@ -216,4 +269,66 @@ fn checklist_asks_to_pin_only_when_a_key_is_unpinned() {
     assert!(decommission_checklist(true).contains("6. Remove the old .env"));
     assert!(!decommission_checklist(false).contains("UNPINNED"));
     assert!(decommission_checklist(false).contains("5. Remove the old .env"));
+}
+
+#[test]
+fn docker_host_names_map_to_loopback() {
+    let poc = TempDir::new().unwrap();
+    std::fs::write(
+        poc.path().join(".env"),
+        "A_HOST=Host.Docker.Internal.\nA_USER=u\nB_HOST=gateway.docker.internal\nB_USER=u\n\
+         C_HOST=docker.for.mac.localhost\nC_USER=u\nD_HOST=docker.for.win.localhost\nD_USER=u\n\
+         E_HOST=db.example.com\nE_USER=u\n",
+    )
+    .unwrap();
+    let s = poc.path().join("secrets");
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("a_password"), "p").unwrap();
+    for n in ["b", "c", "d", "e"] {
+        std::fs::write(s.join(format!("{n}_password")), "p").unwrap();
+    }
+    let (cfg, report) = import_poc::build_from_dir(
+        poc.path(),
+        import_poc::DEFAULT_PORT_BASE,
+        import_poc::DEFAULT_QUERY_TIMEOUT_SECS,
+    )
+    .unwrap();
+    for n in ["A", "B", "C", "D"] {
+        assert_eq!(cfg.envs[n].backend_host, "127.0.0.1");
+    }
+    assert_eq!(cfg.envs["E"].backend_host, "db.example.com");
+    assert_eq!(report.warnings.len(), 4, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("env A")
+            && report.warnings[0].contains("Host.Docker.Internal.")
+    );
+}
+
+#[test]
+fn query_timeout_survives_the_control_socket_and_merge() {
+    use mw_core::control::{read_frame, write_frame, Request};
+    let poc = TempDir::new().unwrap();
+    make_poc(poc.path(), true);
+    for (secs, want) in [
+        (import_poc::DEFAULT_QUERY_TIMEOUT_SECS, 3600),
+        (0, 0),
+        (45, 45),
+    ] {
+        let (fragment, _) =
+            import_poc::build_from_dir(poc.path(), import_poc::DEFAULT_PORT_BASE, secs).unwrap();
+        // What `mwsqlctl import` sends and the daemon decodes and merges.
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &Request::Import(Box::new(fragment))).unwrap();
+        let Request::Import(fragment) = read_frame::<_, Request>(&mut wire.as_slice()).unwrap()
+        else {
+            panic!("not an import");
+        };
+        let mut cfg = mw_core::config::Config::default();
+        mw_core::mutate::merge_import(&mut cfg, *fragment).unwrap();
+        for (name, e) in &cfg.envs {
+            assert_eq!(e.pool.query_timeout_secs, want);
+            let row = mw_core::listing::env_row(name, e);
+            assert!(row.contains(&format!("query_timeout={want}s")), "{row}");
+        }
+    }
 }

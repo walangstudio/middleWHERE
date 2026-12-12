@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{info, warn};
 
-use mw_core::config::ClientAuth;
+use mw_core::config::{AuthSet, ClientAuth};
 use mw_core::token::verify_native_response;
 
 use crate::framing::{read_nul_string, read_packet, write_packet, FramingError, SequenceCounter};
@@ -43,6 +43,10 @@ pub struct AcceptedSession {
     pub env_name: String,
     pub client_username_seen: String,
     pub database: Option<String>,
+    /// The `grant --to` label of the token used; `None` for the unnamed one.
+    pub client: Option<String>,
+    /// That token's verification material, to recheck it is still current.
+    pub matched: ClientAuth,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -189,7 +193,7 @@ fn parse_handshake_response(buf: &[u8]) -> Result<ParsedHandshakeResponse<'_>, H
 pub async fn handshake<S>(
     stream: &mut S,
     expected_env_name: &str,
-    auth: &ClientAuth,
+    auth: &AuthSet,
     thread_id: u32,
 ) -> Result<AcceptedSession, HandshakeError>
 where
@@ -260,15 +264,15 @@ where
     // username compare is constant-time; verify_native_response is already
     // constant-time internally.
     let user_ok = bool::from(username_seen.as_bytes().ct_eq(expected_env_name.as_bytes()));
-    let token_ok = match auth {
+    let found = auth.find(|a| match a {
         ClientAuth::NativePassword { double_sha1 } => {
             verify_native_response(&scramble, &native_response, double_sha1)
         }
         // Non-MySQL auth material on a MySQL listener is a config error
         // (validate() rejects the pairing). Fail closed if one slips through.
         ClientAuth::PgCleartext { .. } => false,
-    };
-    let allowed = user_ok & token_ok;
+    });
+    let allowed = user_ok & found.is_some();
 
     if !allowed {
         warn!(env = expected_env_name, user = %username_seen, "auth denied");
@@ -286,11 +290,18 @@ where
         .map(|d| String::from_utf8_lossy(d).to_string());
     let _ = parsed.client_caps; // reserved for Phase 3 capability negotiation
     write_packet(stream, &mut seq, &build_ok_packet()).await?;
-    info!(env = expected_env_name, user = %username_seen, db = ?database, "auth ok");
+    let client = found.flatten();
+    info!(env = expected_env_name, user = %username_seen, client = ?client, db = ?database, "auth ok");
+    let matched = auth
+        .get(client.as_deref())
+        .cloned()
+        .expect("found in this set");
     Ok(AcceptedSession {
         env_name: expected_env_name.to_string(),
         client_username_seen: username_seen,
         database,
+        client,
+        matched,
     })
 }
 

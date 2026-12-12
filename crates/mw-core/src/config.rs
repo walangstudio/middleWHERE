@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::secret::{SecretBytes, SecretStr};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+
+/// Labelled client tokens an env may have besides its unnamed one.
+pub const MAX_CLIENT_LABELS: usize = 16;
 
 /// Backend database engine for an env. Selects the front-side wire protocol,
 /// the backend driver, and the firewall dialect. `MySql` is the default so
@@ -151,12 +154,79 @@ pub struct Env {
     pub pool: PoolSettings,
     #[serde(default)]
     pub engine: EngineKind,
+    /// One token per client label (`grant --to`), besides `client_auth`.
+    #[serde(default)]
+    pub client_auths: BTreeMap<String, ClientAuth>,
+}
+
+impl Env {
+    /// The tokens this env's listener accepts.
+    pub fn auth_set(&self) -> AuthSet {
+        AuthSet {
+            unnamed: self.client_auth.clone(),
+            labelled: self.client_auths.clone(),
+        }
+    }
+}
+
+/// An env's unnamed token plus its labelled ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSet {
+    pub unnamed: ClientAuth,
+    pub labelled: BTreeMap<String, ClientAuth>,
+}
+
+impl From<&ClientAuth> for AuthSet {
+    fn from(a: &ClientAuth) -> Self {
+        Self {
+            unnamed: a.clone(),
+            labelled: BTreeMap::new(),
+        }
+    }
+}
+
+impl AuthSet {
+    /// The token `check` accepts: `Some(None)` for the unnamed one,
+    /// `Some(Some(label))` for a labelled one. Always runs `check` on
+    /// `1 + MAX_CLIENT_LABELS` slots (the rest padded with the unnamed token,
+    /// results ignored), so the time taken says nothing about which token
+    /// matched or how many there are.
+    pub fn find(&self, check: impl Fn(&ClientAuth) -> bool) -> Option<Option<String>> {
+        let mut found = None;
+        let slots = std::iter::once((None, &self.unnamed))
+            .chain(self.labelled.iter().map(|(l, a)| (Some(l), a)))
+            .map(|(l, a)| (l, a, true))
+            .chain(std::iter::repeat((None, &self.unnamed, false)))
+            .take(1 + MAX_CLIENT_LABELS);
+        for (label, auth, real) in slots {
+            if check(auth) & real && found.is_none() {
+                found = Some(label.cloned());
+            }
+        }
+        found
+    }
+
+    /// The token `client` matched at login is still this set's: not revoked,
+    /// re-granted or rotated since.
+    pub fn still_has(&self, client: Option<&str>, matched: &ClientAuth) -> bool {
+        match client {
+            None => &self.unnamed == matched,
+            Some(l) => self.labelled.get(l) == Some(matched),
+        }
+    }
+
+    pub fn get(&self, client: Option<&str>) -> Option<&ClientAuth> {
+        match client {
+            None => Some(&self.unnamed),
+            Some(l) => self.labelled.get(l),
+        }
+    }
 }
 
 /// How a client authenticates to the proxy on this env's listener. The proxy
 /// stores whatever material the chosen auth plugin needs to verify a client
 /// response server-side — never the token itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientAuth {
     /// `mysql_native_password`: stores SHA1(SHA1(token)).
@@ -323,6 +393,8 @@ pub enum ConfigError {
     UnsupportedSchema(u32),
     #[error("env {0:?}: client_auth kind does not match engine {1:?}")]
     EngineAuthMismatch(String, EngineKind),
+    #[error("env {0:?}: bad client labels (at most 16, each [a-z0-9_-], 1 to 32 long)")]
+    BadClientLabels(String),
     #[error("config migration failed: {0}")]
     Migrate(String),
 }
@@ -345,7 +417,7 @@ impl Config {
             if !self.credentials.contains_key(&env.credential) {
                 return Err(ConfigError::UnknownCredential(env.credential.clone()));
             }
-            let auth_ok = match (env.engine, &env.client_auth) {
+            let auth_ok = |auth: &ClientAuth| match (env.engine, auth) {
                 (EngineKind::MySql, ClientAuth::NativePassword { .. }) => true,
                 (EngineKind::Postgres, ClientAuth::PgCleartext { .. }) => true,
                 // MsSql is a stub: the daemon refuses it at bind, so any
@@ -354,7 +426,12 @@ impl Config {
                 (EngineKind::MsSql, _) => true,
                 _ => false,
             };
-            if !auth_ok {
+            if env.client_auths.len() > MAX_CLIENT_LABELS
+                || !env.client_auths.keys().all(|l| is_client_label(l))
+            {
+                return Err(ConfigError::BadClientLabels(env_name.clone()));
+            }
+            if !(auth_ok(&env.client_auth) && env.client_auths.values().all(auth_ok)) {
                 return Err(ConfigError::EngineAuthMismatch(
                     env_name.clone(),
                     env.engine,
@@ -370,6 +447,13 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A `grant --to` label: lowercase letters, digits, `_` and `-`, 1 to 32 long.
+pub fn is_client_label(l: &str) -> bool {
+    (1..=32).contains(&l.len())
+        && l.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c))
 }
 
 fn schema_version_of(v: &ciborium::Value) -> Option<u32> {
@@ -406,7 +490,8 @@ fn set_schema_version(v: &mut ciborium::Value, ver: u32) {
 pub fn migrate(mut v: ciborium::Value) -> Result<Config, ConfigError> {
     let sv = schema_version_of(&v).unwrap_or(1);
     match sv {
-        1 => set_schema_version(&mut v, CURRENT_SCHEMA_VERSION),
+        // v1 lacks `engine`, v2 lacks `client_auths`: both default.
+        1 | 2 => set_schema_version(&mut v, CURRENT_SCHEMA_VERSION),
         n if n == CURRENT_SCHEMA_VERSION => {}
         other => return Err(ConfigError::UnsupportedSchema(other)),
     }
@@ -443,6 +528,7 @@ mod migrate_tests {
                 listen_port: 6033,
                 pool: PoolSettings::default(),
                 engine: EngineKind::MySql,
+                client_auths: Default::default(),
             },
         );
         cfg
@@ -481,12 +567,99 @@ mod migrate_tests {
     }
 
     #[test]
-    fn v2_blob_roundtrips_unchanged() {
-        let cfg = one_env_config();
+    fn current_blob_roundtrips_unchanged() {
+        let mut cfg = one_env_config();
+        let ci = ClientAuth::NativePassword {
+            double_sha1: [7; 20],
+        };
+        cfg.envs
+            .get_mut("e")
+            .unwrap()
+            .client_auths
+            .insert("ci".into(), ci.clone());
         let v = ciborium::Value::serialized(&cfg).unwrap();
-        let back = migrate(v).expect("v2 passes through");
+        let back = migrate(v).expect("current passes through");
         assert_eq!(back.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(back.envs["e"].engine, EngineKind::MySql);
+        assert_eq!(back.envs["e"].client_auths["ci"], ci);
+    }
+
+    /// A 0.6.x config: schema 2, no `client_auths`. It loads with none, and a
+    /// newer schema is refused, so an old tool never reseals away the labels.
+    #[test]
+    fn v2_blob_migrates_and_newer_is_refused() {
+        let cfg = one_env_config();
+        let mut v = ciborium::Value::serialized(&cfg).unwrap();
+        if let ciborium::Value::Map(top) = &mut v {
+            for (k, val) in top.iter_mut() {
+                if let (Some("envs"), ciborium::Value::Map(envs)) = (k.as_text(), val) {
+                    for (_, envv) in envs.iter_mut() {
+                        if let ciborium::Value::Map(em) = envv {
+                            em.retain(|(ek, _)| ek.as_text() != Some("client_auths"));
+                        }
+                    }
+                }
+            }
+        }
+        set_schema_version(&mut v, 2);
+        let migrated = migrate(v.clone()).expect("v2 migrates");
+        assert_eq!(migrated.schema_version, 3);
+        assert!(migrated.envs["e"].client_auths.is_empty());
+        set_schema_version(&mut v, CURRENT_SCHEMA_VERSION + 1);
+        assert!(migrate(v).is_err());
+    }
+
+    #[test]
+    fn client_labels_are_validated() {
+        let auth = ClientAuth::NativePassword {
+            double_sha1: [1; 20],
+        };
+        for bad in ["", "Ci", "a b", "a.b", &"x".repeat(33)] {
+            let mut cfg = one_env_config();
+            let e = cfg.envs.get_mut("e").unwrap();
+            e.client_auths.insert(bad.to_string(), auth.clone());
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+        let mut cfg = one_env_config();
+        let e = cfg.envs.get_mut("e").unwrap();
+        for i in 0..=MAX_CLIENT_LABELS {
+            e.client_auths.insert(format!("c{i}"), auth.clone());
+        }
+        assert!(cfg.validate().is_err(), "17 labels");
+        let mut cfg = one_env_config();
+        let e = cfg.envs.get_mut("e").unwrap();
+        e.client_auths
+            .insert("ci".into(), ClientAuth::PgCleartext { sha256: [0; 32] });
+        assert!(cfg.validate().is_err(), "pg auth on a mysql env");
+    }
+
+    /// Every slot is checked whatever matches, and the match is reported by
+    /// label.
+    #[test]
+    fn auth_set_checks_every_slot() {
+        let a = |b| ClientAuth::NativePassword {
+            double_sha1: [b; 20],
+        };
+        let mut set = AuthSet::from(&a(0));
+        for (l, b) in [("ci", 1), ("dev", 2)] {
+            set.labelled.insert(l.into(), a(b));
+        }
+        let calls = std::cell::Cell::new(0);
+        let find = |want: u8| {
+            calls.set(0);
+            let got = set.find(|x| {
+                calls.set(calls.get() + 1);
+                *x == a(want)
+            });
+            assert_eq!(calls.get(), 1 + MAX_CLIENT_LABELS);
+            got
+        };
+        assert_eq!(find(0), Some(None));
+        assert_eq!(find(2), Some(Some("dev".into())));
+        assert_eq!(find(9), None);
+        assert!(set.still_has(Some("ci"), &a(1)));
+        assert!(!set.still_has(Some("ci"), &a(2)));
+        assert!(!set.still_has(None, &a(1)));
     }
 
     /// A config sealed before 0.6.2 has no `reset_on_release`: it loads as

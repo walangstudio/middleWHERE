@@ -62,7 +62,7 @@ async fn client_chain() {
     .unwrap();
 
     // grant → token; login stores {token,host,port} in the client store.
-    let granted = envs::grant(tmp.path(), &ks, "stage_w9").unwrap();
+    let granted = envs::grant(tmp.path(), &ks, "stage_w9", None).unwrap();
     let store = FileClientStore::new(tmp.path().join("client"));
     store
         .save(

@@ -339,7 +339,7 @@ fn env_rotate_token_invalidates_old() {
     )
     .unwrap();
     let old = out.token.expose().to_string();
-    let new = envs::grant(tmp.path(), &ks, "e").unwrap().token;
+    let new = envs::grant(tmp.path(), &ks, "e", None).unwrap().token;
     assert_ne!(new.expose(), old);
 
     let cfg = load(tmp.path(), &ks);
@@ -438,7 +438,7 @@ fn grant_rotates_token_and_reports_port() {
     )
     .unwrap();
 
-    let granted = envs::grant(tmp.path(), &ks, "stage_w9").unwrap();
+    let granted = envs::grant(tmp.path(), &ks, "stage_w9", None).unwrap();
     assert_eq!(
         granted.listen_port, 6055,
         "grant must report the env's listen port"
@@ -468,7 +468,7 @@ fn grant_rotates_token_and_reports_port() {
 #[test]
 fn grant_unknown_env_errors() {
     let (tmp, ks) = fresh_state();
-    let err = envs::grant(tmp.path(), &ks, "ghost").unwrap_err();
+    let err = envs::grant(tmp.path(), &ks, "ghost", None).unwrap_err();
     assert!(err.to_string().contains("not found"), "{err}");
 }
 

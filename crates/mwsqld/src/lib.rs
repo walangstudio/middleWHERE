@@ -17,7 +17,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use mw_core::config::{ClientAuth, Config, EngineKind, Env, Policy};
+use mw_core::config::{AuthSet, Config, EngineKind, Env, Policy};
 use mw_net::engine::{engine_for, Backend, BackendOpts, Engine, EngineError};
 use mw_net::idle::{reaper_interval, Stop};
 use mw_net::ssh::{start_local_forward, BastionRegistry, LocalForward};
@@ -40,7 +40,7 @@ pub struct EnvRuntime {
     /// snapshot while an in-flight session keeps the SAME pool alive.
     pub backend: Arc<dyn Backend>,
     pub policy: Policy,
-    pub client_auth: ClientAuth,
+    pub auth: AuthSet,
     pub listen_addr: SocketAddr,
     /// Close this env's backend connections after this much inactivity. Zero
     /// disables idle reaping for the env.
@@ -72,6 +72,7 @@ struct EnvHandle {
     current: watch::Sender<Arc<EnvRuntime>>,
     abort: AbortHandle,
     pause: mpsc::Sender<Pause>,
+    revoke: mpsc::Sender<Revoke>,
     /// Kept for status/bookkeeping. The env's SSH tunnels now live inside the
     /// published [`EnvRuntime`] (not here), so an in-flight snapshot keeps its
     /// tunnels alive across a swap; see [`EnvRuntime::forwards`].
@@ -87,6 +88,21 @@ struct Pause {
     /// on the server.
     ended: oneshot::Sender<usize>,
     resume: oneshot::Receiver<()>,
+}
+
+/// Asks an env's accept loop to end the sessions of one client label.
+struct Revoke {
+    label: String,
+    /// How many may have left a request running on the server.
+    ended: oneshot::Sender<usize>,
+}
+
+/// Which sessions run under which client label, and the stop that ends them.
+/// Lives in the accept loop, so across runtime rebuilds.
+#[derive(Default)]
+struct Labels {
+    stops: HashMap<String, Stop>,
+    members: HashMap<String, std::collections::HashSet<tokio::task::Id>>,
 }
 
 /// How long sessions get to end by themselves: a cancel and its grace.
@@ -250,12 +266,15 @@ fn spawn_env(
     let listen_addr = runtime.listen_addr;
     let (current, rx) = watch::channel(runtime);
     let (pause, pauses) = mpsc::channel(1);
+    let (revoke, revokes) = mpsc::channel(1);
     let mut sub = shutdown.subscribe();
-    let task = tokio::spawn(async move { accept_loop(listener, rx, pauses, &mut sub).await });
+    let task =
+        tokio::spawn(async move { accept_loop(listener, rx, pauses, revokes, &mut sub).await });
     EnvHandle {
         current,
         abort: task.abort_handle(),
         pause,
+        revoke,
         listen_addr,
     }
 }
@@ -335,14 +354,32 @@ impl Daemon {
         }
     }
 
-    /// Swap the client-auth for an env, reusing the existing pool + forwards.
-    pub(crate) async fn apply_swap_authz(
-        &self,
-        name: &str,
-        new_client_auth: ClientAuth,
-    ) -> Result<()> {
-        self.swap_runtime(name, move |rt| rt.client_auth = new_client_auth)
+    /// Swap the client tokens for an env, reusing the existing pool + forwards.
+    pub(crate) async fn apply_swap_authz(&self, name: &str, auth: AuthSet) -> Result<()> {
+        self.swap_runtime(name, move |rt| rt.auth = auth).await
+    }
+
+    /// End the sessions of client `label`, as a policy tightening does, and
+    /// return how many may have left a request running. Call after the swap
+    /// that removed its token, so no new session can start with it.
+    pub(crate) async fn apply_revoke(&self, name: &str, label: &str) -> Result<usize> {
+        let revoke = {
+            let guard = self.envs.lock().await;
+            let handle = guard
+                .get(name)
+                .ok_or_else(|| anyhow!("no such env {name}"))?;
+            handle.revoke.clone()
+        };
+        let stopped = || anyhow!("env {name} is not accepting connections");
+        let (ended, left) = oneshot::channel();
+        revoke
+            .send(Revoke {
+                label: label.to_string(),
+                ended,
+            })
             .await
+            .map_err(|_| stopped())?;
+        left.await.map_err(|_| stopped())
     }
 
     /// Apply an env's new policy. If it denies something the old one allowed,
@@ -566,7 +603,7 @@ async fn build_env_runtime(
         engine,
         backend: Arc::from(backend),
         policy: env.policy.clone(),
-        client_auth: env.client_auth.clone(),
+        auth: env.auth_set(),
         listen_addr,
         idle_timeout: Duration::from_secs(env.pool.idle_timeout_secs as u64),
         query_timeout: Duration::from_secs(env.pool.query_timeout_secs as u64),
@@ -740,11 +777,14 @@ async fn accept_loop(
     listener: TcpListener,
     rx: watch::Receiver<Arc<EnvRuntime>>,
     mut pauses: mpsc::Receiver<Pause>,
+    mut revokes: mpsc::Receiver<Revoke>,
     shutdown: &mut broadcast::Receiver<()>,
 ) {
     // Each session returns whether it ended with nothing left running.
     let mut sessions: JoinSet<bool> = JoinSet::new();
     let mut stop = Stop::default();
+    let labels: Arc<std::sync::Mutex<Labels>> = Default::default();
+    let mut handles: HashMap<tokio::task::Id, AbortHandle> = HashMap::new();
     loop {
         tokio::select! {
             biased;
@@ -753,6 +793,8 @@ async fn accept_loop(
                 stop.set();
                 let resumed = async {
                     let _ = ended.send(end_sessions(&mut sessions).await);
+                    handles.clear();
+                    labels.lock().expect("labels lock").members.clear();
                     resume.await.is_ok()
                 };
                 tokio::select! {
@@ -761,17 +803,30 @@ async fn accept_loop(
                 }
                 stop = Stop::default();
             }
+            Some(Revoke { label, ended }) = revokes.recv() => {
+                let (gone, ids) = {
+                    let mut l = labels.lock().expect("labels lock");
+                    (l.stops.remove(&label), l.members.remove(&label).unwrap_or_default())
+                };
+                if let Some(gone) = gone {
+                    gone.set();
+                }
+                let _ = ended.send(end_some(&mut sessions, &mut handles, &labels, ids).await);
+            }
             // Finished sessions, so the set does not grow.
-            Some(_) = sessions.join_next() => {}
+            Some(done) = sessions.join_next_with_id() => {
+                forget(&mut handles, &labels, done.map_or_else(|e| e.id(), |(id, _)| id));
+            }
             accept = listener.accept() => match accept {
                 Ok((sock, peer)) => {
                     // Snapshot the current runtime for THIS connection; a later
                     // swap won't disturb it.
                     let rt = rx.borrow().clone();
                     let stop = stop.clone();
-                    sessions.spawn(async move {
+                    let (now, labels) = (rx.clone(), labels.clone());
+                    let h = sessions.spawn(async move {
                         let env = rt.name.clone();
-                        match handle_one(rt, sock, stop).await {
+                        match handle_one(rt, sock, stop, now, labels).await {
                             Ok(()) | Err(EngineError::Stopped) => true,
                             Err(e) => {
                                 warn!(env = %env, peer = %peer, err = %e, "session error");
@@ -779,6 +834,7 @@ async fn accept_loop(
                             }
                         }
                     });
+                    handles.insert(h.id(), h);
                 }
                 Err(e) => {
                     error!(env = %rx.borrow().name, err = %e, "accept failed");
@@ -788,6 +844,60 @@ async fn accept_loop(
         }
     }
     sessions.shutdown().await;
+}
+
+/// A session ended: drop what the accept loop kept for it.
+fn forget(
+    handles: &mut HashMap<tokio::task::Id, AbortHandle>,
+    labels: &std::sync::Mutex<Labels>,
+    id: tokio::task::Id,
+) {
+    handles.remove(&id);
+    for m in labels.lock().expect("labels lock").members.values_mut() {
+        m.remove(&id);
+    }
+}
+
+/// [`end_sessions`] for the sessions in `ids` only; the others keep running.
+/// Returns once all of them are gone, or are aborted and still running after
+/// a second [`STOP_TIMEOUT`].
+async fn end_some(
+    sessions: &mut JoinSet<bool>,
+    handles: &mut HashMap<tokio::task::Id, AbortHandle>,
+    labels: &std::sync::Mutex<Labels>,
+    mut ids: std::collections::HashSet<tokio::task::Id>,
+) -> usize {
+    // Ids of sessions that already ended (joined elsewhere) have no handle.
+    ids.retain(|id| handles.contains_key(id));
+    let (mut left, mut deadline, mut aborted) = (0, Instant::now() + STOP_TIMEOUT, false);
+    while !ids.is_empty() {
+        let next = sessions.join_next_with_id();
+        let done = match tokio::time::timeout_at(deadline, next).await {
+            Ok(done) => done,
+            // Aborted and still not done (stuck in a poll): counted as left
+            // running; the loop joins it whenever it ends.
+            Err(_) if aborted => return left + ids.len(),
+            Err(_) => {
+                for id in &ids {
+                    if let Some(h) = handles.get(id) {
+                        h.abort();
+                    }
+                }
+                (aborted, deadline) = (true, Instant::now() + STOP_TIMEOUT);
+                continue;
+            }
+        };
+        let Some(done) = done else { break };
+        let (id, clean) = match done {
+            Ok((id, clean)) => (id, clean),
+            Err(e) => (e.id(), false),
+        };
+        forget(handles, labels, id);
+        if ids.remove(&id) {
+            left += usize::from(!clean);
+        }
+    }
+    left
 }
 
 /// Wait for sessions that were told to stop, and abort those that do not.
@@ -809,16 +919,38 @@ async fn handle_one(
     rt: Arc<EnvRuntime>,
     mut sock: tokio::net::TcpStream,
     stop: Stop,
+    now: watch::Receiver<Arc<EnvRuntime>>,
+    labels: Arc<std::sync::Mutex<Labels>>,
 ) -> Result<(), EngineError> {
     sock.set_nodelay(true).ok();
     let conn_id = std::process::id().wrapping_add(rand::random::<u32>());
     let accepted = tokio::select! {
         biased;
         _ = stop.wait() => return Ok(()),
-        a = rt.engine.accept(&mut sock, &rt.name, &rt.client_auth, conn_id) => a,
+        a = rt.engine.accept(&mut sock, &rt.name, &rt.auth, conn_id) => a,
     };
     match accepted {
         Ok(session) => {
+            let stop = match &session.client {
+                None => stop,
+                Some(label) => {
+                    let mut l = labels.lock().expect("labels lock");
+                    l.members
+                        .entry(label.clone())
+                        .or_default()
+                        .insert(tokio::task::id());
+                    stop.or_revoked(l.stops.entry(label.clone()).or_default())
+                }
+            };
+            // Joined above, so a revoke from here on ends this session. One
+            // that came during the handshake removed the token it used.
+            if !now
+                .borrow()
+                .auth
+                .still_has(session.client.as_deref(), &session.matched)
+            {
+                return Ok(());
+            }
             rt.engine
                 .serve(
                     &mut sock,
@@ -850,6 +982,41 @@ mod tests {
         }
     }
 
+    /// A revoked session stuck in a poll, which abort cannot end, holds the
+    /// revoke up for two STOP_TIMEOUTs at most and is counted as left running;
+    /// another client's session is not touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_revoke_gives_up_on_a_session_stuck_in_a_poll() {
+        let mut sessions: JoinSet<bool> = JoinSet::new();
+        let mut handles = HashMap::new();
+        let labels = std::sync::Mutex::new(Labels::default());
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let stuck = {
+            let release = release.clone();
+            sessions.spawn(async move {
+                release.wait();
+                true
+            })
+        };
+        let other = sessions.spawn(std::future::pending::<bool>());
+        let ids = [stuck.id()].into_iter().collect();
+        for h in [stuck, other] {
+            handles.insert(h.id(), h);
+        }
+        let started = Instant::now();
+        let left = end_some(&mut sessions, &mut handles, &labels, ids).await;
+        let took = started.elapsed();
+        let still = sessions.len();
+        // Before asserting: a stuck worker would hang the runtime's teardown.
+        release.wait();
+        assert_eq!(left, 1);
+        assert!(
+            took >= 2 * STOP_TIMEOUT && took < 3 * STOP_TIMEOUT,
+            "{took:?}"
+        );
+        assert_eq!(still, 2, "both still in the set");
+    }
+
     #[test]
     fn watch_snapshot_isolates_in_flight_sessions() {
         // A running env publishes its runtime through a watch channel. An
@@ -861,9 +1028,10 @@ mod tests {
             engine: engine_for(EngineKind::MySql),
             backend: Arc::new(StubBackend) as Arc<dyn Backend>,
             policy: Policy::ReadOnly,
-            client_auth: ClientAuth::NativePassword {
+            auth: (&ClientAuth::NativePassword {
                 double_sha1: [0; 20],
-            },
+            })
+                .into(),
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
             query_timeout: Duration::ZERO,
@@ -898,9 +1066,10 @@ mod tests {
             engine: engine_for(EngineKind::MySql),
             backend: Arc::new(StubBackend) as Arc<dyn Backend>,
             policy: Policy::ReadOnly,
-            client_auth: ClientAuth::NativePassword {
+            auth: (&ClientAuth::NativePassword {
                 double_sha1: [0; 20],
-            },
+            })
+                .into(),
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout: Duration::ZERO,
             query_timeout: Duration::ZERO,
@@ -972,6 +1141,7 @@ mod tests {
                 listen_port: 6033,
                 pool: PoolSettings::default(),
                 engine: EngineKind::MsSql,
+                client_auths: Default::default(),
             },
         );
         cfg
@@ -1021,9 +1191,10 @@ mod tests {
             engine: engine_for(EngineKind::MySql),
             backend,
             policy: Policy::ReadOnly,
-            client_auth: ClientAuth::NativePassword {
+            auth: (&ClientAuth::NativePassword {
                 double_sha1: [0; 20],
-            },
+            })
+                .into(),
             listen_addr: "127.0.0.1:1".parse().unwrap(),
             idle_timeout,
             query_timeout: Duration::ZERO,
@@ -1035,6 +1206,7 @@ mod tests {
         let (current, _rx) = watch::channel(Arc::new(rt));
         EnvHandle {
             pause: mpsc::channel(1).0,
+            revoke: mpsc::channel(1).0,
             current,
             abort: tokio::spawn(async {}).abort_handle(),
             listen_addr: "127.0.0.1:1".parse().unwrap(),

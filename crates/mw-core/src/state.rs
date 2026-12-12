@@ -698,6 +698,7 @@ mod tests {
                 listen_port: 6033,
                 pool: crate::config::PoolSettings::default(),
                 engine: crate::config::EngineKind::MySql,
+                client_auths: Default::default(),
             },
         );
         assert!(save_config(tmp.path(), &ks, &cfg).is_err());

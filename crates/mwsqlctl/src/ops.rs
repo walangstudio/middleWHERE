@@ -250,8 +250,8 @@ pub fn add_env(t: Target, input: EnvInput) -> Result<envs::NewEnvOutput> {
     )
 }
 
-pub fn grant(t: Target, env: &str) -> Result<envs::NewEnvOutput> {
-    envs::grant(t.state_dir, t.ks, env)
+pub fn grant(t: Target, env: &str, label: Option<&str>) -> Result<envs::NewEnvOutput> {
+    envs::grant(t.state_dir, t.ks, env, label)
 }
 
 /// A rendered service-manager artifact plus the operator steps that apply it.

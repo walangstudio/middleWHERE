@@ -20,7 +20,7 @@ use crate::secret::SecretStr;
 
 /// Bumped whenever the wire format changes incompatibly. The CLI sends it in
 /// [`Request::Hello`]; the daemon rejects a mismatch before doing any work.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Hard cap on a single frame's CBOR body. Bounds both the CLI's outbound
 /// encode and the daemon's inbound decode allocation.
@@ -117,8 +117,16 @@ pub enum Request {
         name: String,
         patch: EnvPatch,
     },
+    /// Mint a token: for client `label` (added or replaced), else the
+    /// unnamed one (rotated).
     Grant {
         env: String,
+        label: Option<String>,
+    },
+    /// Remove client `label`'s token and end its sessions.
+    Revoke {
+        env: String,
+        label: String,
     },
     SetPolicy {
         env: String,
@@ -321,7 +329,14 @@ mod tests {
                 reset_on_release: true,
             }),
             Request::RmEnv { name: "e".into() },
-            Request::Grant { env: "e".into() },
+            Request::Grant {
+                env: "e".into(),
+                label: Some("ci".into()),
+            },
+            Request::Revoke {
+                env: "e".into(),
+                label: "ci".into(),
+            },
             Request::SetPolicy {
                 env: "e".into(),
                 target: PolicyTarget::ReadWrite,
@@ -413,7 +428,12 @@ mod tests {
                     assert_eq!(a.database, b.database);
                 }
                 (Request::RmEnv { name: a }, Request::RmEnv { name: b }) => assert_eq!(a, b),
-                (Request::Grant { env: a }, Request::Grant { env: b }) => assert_eq!(a, b),
+                (Request::Grant { env: a, label: la }, Request::Grant { env: b, label: lb }) => {
+                    assert_eq!((a, la), (b, lb))
+                }
+                (Request::Revoke { env: a, label: la }, Request::Revoke { env: b, label: lb }) => {
+                    assert_eq!((a, la), (b, lb))
+                }
                 (
                     Request::SetPolicy {
                         env: a,
@@ -489,6 +509,7 @@ mod tests {
                         listen_port: 6033,
                         pool: crate::config::PoolSettings::default(),
                         engine: crate::config::EngineKind::MySql,
+                        client_auths: Default::default(),
                     },
                 );
                 cfg.credentials.insert(

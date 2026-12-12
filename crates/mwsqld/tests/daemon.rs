@@ -89,6 +89,7 @@ fn build_state(
             listen_port: port,
             pool: PoolSettings::default(),
             engine: mw_core::config::EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     let cfg = Config {

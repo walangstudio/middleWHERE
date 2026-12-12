@@ -89,7 +89,9 @@ async fn happy_path_auth_ok() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let session = handshake(&mut server, "stage_w9", &auth, 42).await.unwrap();
+        let session = handshake(&mut server, "stage_w9", &(&auth).into(), 42)
+            .await
+            .unwrap();
         assert_eq!(session.env_name, "stage_w9");
         assert_eq!(session.client_username_seen, "stage_w9");
         assert_eq!(session.database.as_deref(), Some("reports"));
@@ -97,7 +99,7 @@ async fn happy_path_auth_ok() {
         serve_session(
             &mut server,
             "stage_w9",
-            &session.client_username_seen,
+            &session.client_username_seen.as_str().into(),
             &pool,
             &Policy::ReadOnly,
             mw_net::idle::SessionLimits::default(),
@@ -141,7 +143,7 @@ async fn wrong_token_denied() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let err = handshake(&mut server, "stage_w9", &auth, 1)
+        let err = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -172,7 +174,7 @@ async fn wrong_env_name_denied() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let _ = handshake(&mut server, "stage_w9", &auth, 1)
+        let _ = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
             .await
             .unwrap_err();
     });
@@ -215,7 +217,9 @@ async fn non_native_plugin_auth_switch_ok() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let session = handshake(&mut server, "stage_w9", &auth, 1).await.unwrap();
+        let session = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
+            .await
+            .unwrap();
         assert_eq!(session.client_username_seen, "stage_w9");
     });
     let mut seq = SequenceCounter::default();
@@ -243,7 +247,7 @@ async fn auth_switch_wrong_token_denied() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let err = handshake(&mut server, "stage_w9", &auth, 1)
+        let err = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -278,11 +282,13 @@ async fn idle_session_is_closed_after_timeout() {
     };
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let session = handshake(&mut server, "stage_w9", &auth, 1).await.unwrap();
+        let session = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
+            .await
+            .unwrap();
         serve_session(
             &mut server,
             "stage_w9",
-            &session.client_username_seen,
+            &session.client_username_seen.as_str().into(),
             &dead_pool(),
             &Policy::ReadOnly,
             mw_net::idle::SessionLimits {
@@ -355,11 +361,13 @@ async fn dollar_probe_is_answered_locally() {
     let served = pool.clone();
     let (mut server, mut client) = pair().await;
     let server_task = tokio::spawn(async move {
-        let session = handshake(&mut server, "stage_w9", &auth, 1).await.unwrap();
+        let session = handshake(&mut server, "stage_w9", &(&auth).into(), 1)
+            .await
+            .unwrap();
         serve_session(
             &mut server,
             "stage_w9",
-            &session.client_username_seen,
+            &session.client_username_seen.as_str().into(),
             &served,
             &Policy::ReadOnly,
             mw_net::idle::SessionLimits::default(),

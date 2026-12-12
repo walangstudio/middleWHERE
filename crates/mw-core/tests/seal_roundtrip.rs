@@ -79,6 +79,7 @@ fn sample_config() -> Config {
             listen_port: 6033,
             pool: PoolSettings::default(),
             engine: EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     envs.insert(
@@ -96,6 +97,7 @@ fn sample_config() -> Config {
             listen_port: 6034,
             pool: PoolSettings::default(),
             engine: EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     envs.insert(
@@ -113,6 +115,7 @@ fn sample_config() -> Config {
             listen_port: 6035,
             pool: PoolSettings::default(),
             engine: EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
     envs.insert(
@@ -130,6 +133,7 @@ fn sample_config() -> Config {
             listen_port: 6036,
             pool: PoolSettings::default(),
             engine: EngineKind::MySql,
+            client_auths: Default::default(),
         },
     );
 

@@ -5,6 +5,39 @@ ISO-8601. Semantic versioning; the single workspace version applies to all
 three binaries. Pre-1.0: minor versions may carry breaking changes, patch
 versions are fixes only.
 
+## [0.7.0] - 2026-12-11
+
+### Added
+- **A token per client.** `mwsqlctl grant <env> --to <client>` mints a token
+  for that client only, named in the audit log (`client`) and in `env list`;
+  the env's other tokens keep working. Up to 16 per env; names are 1-32 of
+  `a-z`, `0-9`, `_`, `-`. Granting a client again replaces its token: new
+  logins need the new one, its open sessions continue. Without `--to`, `grant`
+  rotates the env's unnamed token as before.
+- **`mwsqlctl revoke <env> <client>`** removes a client's token and ends its
+  sessions at once, cancelling what they run, as a policy tightening does.
+  Other clients are not touched.
+- `grant --quiet` prints only the token, to stdout or the `--token-file`.
+  With `--token-file`, `grant` also says which port the env listens on.
+- **`mwsql` without a keyring** (Linux and macOS): `--file-store` (or `MWSQL_FILE_STORE=1`)
+  keeps tokens in `$XDG_CONFIG_HOME/middlewhere/client`, owner-only. There is
+  no fallback either way: pass it on every command. `mwsql login` without it
+  and with no usable keyring says so.
+- `mwsql login --token-file <path>`, `mwsql envs` (the envs in the file store,
+  with host and port), and `mwsql ping <env> [--timeout 5]`
+  (exit 0, or 1 with one line on stderr).
+- `import --query-timeout-secs <n>` (default 3600, 0 for none).
+
+### Changed
+- `import` maps Docker-only host names (`host.docker.internal` and the like)
+  to 127.0.0.1, with a warning: the daemon runs on the host, not in a
+  container.
+- The config schema is now 3 and the control protocol 5. A 0.6.x `mwsqlctl`
+  refuses a 0.7.0 daemon and config instead of dropping the client tokens;
+  upgrade all three binaries together.
+- `doctor` says a file the running account owns can be replaced by that
+  account, and so by an agent running as it.
+
 ## [0.6.7] - 2026-12-10
 
 ### Fixed

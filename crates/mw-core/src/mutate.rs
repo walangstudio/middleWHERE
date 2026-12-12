@@ -341,6 +341,7 @@ pub fn add_env(cfg: &mut Config, args: EnvAddArgs<'_>) -> Result<NewEnvOutput> {
             listen_port,
             pool,
             engine: args.engine,
+            client_auths: Default::default(),
         },
     );
     Ok(NewEnvOutput {
@@ -495,23 +496,53 @@ pub fn rm_env(cfg: &mut Config, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rotate the env token and return it together with the env's listen port, so
-/// the caller can hand a client identity everything `mwsql login` needs.
-/// Rotation invalidates the previous token — one env, one live token.
-pub fn grant_env(cfg: &mut Config, name: &str) -> Result<NewEnvOutput> {
+/// Mint a token and return it together with the env's listen port, so the
+/// caller can hand a client identity everything `mwsql login` needs. With a
+/// label, that client's token is added or replaced and the others stay; without
+/// one, the unnamed token is rotated.
+pub fn grant_env(cfg: &mut Config, name: &str, label: Option<&str>) -> Result<NewEnvOutput> {
     let token = generate_token();
     let token_for_return = SecretStr::new(token.expose());
     let env = cfg
         .envs
         .get_mut(name)
         .ok_or_else(|| anyhow!("env {:?} not found", name))?;
-    env.client_auth = client_auth_for(env.engine, token.expose());
+    let auth = client_auth_for(env.engine, token.expose());
+    match label {
+        None => env.client_auth = auth,
+        Some(l) => {
+            if !crate::config::is_client_label(l) {
+                bail!("client label {l:?} must be 1 to 32 of a-z, 0-9, '_' or '-'");
+            }
+            if !env.client_auths.contains_key(l)
+                && env.client_auths.len() >= crate::config::MAX_CLIENT_LABELS
+            {
+                bail!(
+                    "env {name:?} already has {} client labels; revoke one first",
+                    crate::config::MAX_CLIENT_LABELS
+                );
+            }
+            env.client_auths.insert(l.to_string(), auth);
+        }
+    }
     Ok(NewEnvOutput {
         token: token_for_return,
         listen_port: env.listen_port,
         engine: env.engine,
         database: env.default_database.clone(),
     })
+}
+
+/// Remove a client label's token.
+pub fn revoke_env(cfg: &mut Config, name: &str, label: &str) -> Result<()> {
+    let env = cfg
+        .envs
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("env {:?} not found", name))?;
+    if env.client_auths.remove(label).is_none() {
+        bail!("env {name:?} has no client {label:?}");
+    }
+    Ok(())
 }
 
 /// Verification material the proxy stores for an env, derived from the token
@@ -966,10 +997,34 @@ mod tests {
     }
 
     #[test]
+    fn grant_to_a_label_keeps_the_others_and_revoke_removes_it() {
+        let mut cfg = cfg_with_cred();
+        add_env(&mut cfg, env_args("e", "c")).unwrap();
+        let unnamed = cfg.envs["e"].client_auth.clone();
+        grant_env(&mut cfg, "e", Some("ci")).unwrap();
+        let ci = cfg.envs["e"].client_auths["ci"].clone();
+        grant_env(&mut cfg, "e", Some("dev")).unwrap();
+        assert_eq!(cfg.envs["e"].client_auth, unnamed);
+        assert_eq!(cfg.envs["e"].client_auths["ci"], ci);
+        grant_env(&mut cfg, "e", Some("ci")).unwrap();
+        assert_ne!(cfg.envs["e"].client_auths["ci"], ci, "re-grant replaces");
+        assert!(grant_env(&mut cfg, "e", Some("Bad")).is_err());
+        revoke_env(&mut cfg, "e", "ci").unwrap();
+        assert!(!cfg.envs["e"].client_auths.contains_key("ci"));
+        assert!(revoke_env(&mut cfg, "e", "ci").is_err(), "unknown label");
+        for i in 0..crate::config::MAX_CLIENT_LABELS - 1 {
+            grant_env(&mut cfg, "e", Some(&format!("c{i}"))).unwrap();
+        }
+        assert!(grant_env(&mut cfg, "e", Some("one-too-many")).is_err());
+        grant_env(&mut cfg, "e", Some("dev")).unwrap();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn grant_env_rotates_and_invalidates_old_token() {
         let mut cfg = cfg_with_cred();
         let old = add_env(&mut cfg, env_args("e", "c")).unwrap();
-        let new = grant_env(&mut cfg, "e").unwrap();
+        let new = grant_env(&mut cfg, "e", None).unwrap();
         assert_ne!(new.token.expose(), old.token.expose());
         assert_eq!(new.listen_port, old.listen_port);
         match &cfg.envs["e"].client_auth {
@@ -981,7 +1036,7 @@ mod tests {
             }
             other => panic!("expected native password, got {other:?}"),
         }
-        assert!(grant_env(&mut cfg, "ghost")
+        assert!(grant_env(&mut cfg, "ghost", None)
             .unwrap_err()
             .to_string()
             .contains("not found"));

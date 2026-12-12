@@ -900,6 +900,7 @@ mod tests {
                 listen_port: 6433,
                 pool: PoolSettings::default(),
                 engine: EngineKind::Postgres,
+                client_auths: Default::default(),
             },
         );
         cfg

@@ -24,15 +24,22 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone)]
 pub struct Stop {
     set: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    /// A second trigger: the client's token was revoked.
+    revoked: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
     /// Held for reading by every running statement.
     running: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// Held too by the statements of one client, so its revoke waits for
+    /// them alone.
+    client_running: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl Default for Stop {
     fn default() -> Self {
         Self {
             set: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
+            revoked: None,
             running: Default::default(),
+            client_running: None,
         }
     }
 }
@@ -43,12 +50,37 @@ impl Stop {
     }
 
     pub fn is_set(&self) -> bool {
-        *self.set.borrow()
+        *self.set.borrow() || self.is_revoked()
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.revoked.as_ref().is_some_and(|r| *r.borrow())
     }
 
     pub async fn wait(&self) {
-        // Never closed: `self` holds the sender.
-        let _ = self.set.subscribe().wait_for(|set| *set).await;
+        // Never closed: `self` holds the senders.
+        let set = async {
+            let _ = self.set.subscribe().wait_for(|set| *set).await;
+        };
+        match &self.revoked {
+            None => set.await,
+            Some(r) => tokio::select! {
+                _ = set => {}
+                _ = async { let _ = r.subscribe().wait_for(|set| *set).await; } => {}
+            },
+        }
+    }
+
+    /// This stop, also set by `revoked`'s [`Stop::set`]. Its statements count
+    /// as running for both, so either waits for them, and a revoke for no
+    /// other client's.
+    pub fn or_revoked(&self, revoked: &Stop) -> Stop {
+        Stop {
+            set: self.set.clone(),
+            revoked: Some(revoked.set.clone()),
+            running: self.running.clone(),
+            client_running: Some(revoked.running.clone()),
+        }
     }
 
     /// `fut`, or `None` as soon as this is set. `fut` is dropped, so only for
@@ -65,12 +97,18 @@ impl Stop {
     /// ends sooner frees its locks, and a write waiting for them completes
     /// before its cancel arrives.
     async fn others_cancelled(&self) {
-        let _ = tokio::time::timeout(CANCEL_GRACE, self.running.write()).await;
+        let lock = match &self.client_running {
+            Some(c) if !*self.set.borrow() => c,
+            _ => &self.running,
+        };
+        let _ = tokio::time::timeout(CANCEL_GRACE, lock.write()).await;
     }
 
     /// Why a statement was cut, for the audit log.
     pub fn cut_reason(&self, limit: Duration) -> String {
-        if self.is_set() {
+        if self.is_revoked() {
+            "the client's token was revoked".into()
+        } else if self.is_set() {
             "the env's policy was tightened".into()
         } else {
             format!("query timeout after {}s", limit.as_secs())
@@ -109,6 +147,10 @@ where
 {
     let mut fut = std::pin::pin!(fut);
     let _running = stop.running.read().await;
+    let _client_running = match &stop.client_running {
+        Some(c) => Some(c.read().await),
+        None => None,
+    };
     if stop.is_set() {
         return None;
     }
@@ -183,6 +225,38 @@ pub fn next_wait(idle: Duration, in_txn: bool, last_statement: std::time::Instan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A revoke waits for its client's statements, not another client's.
+    #[tokio::test(start_paused = true)]
+    async fn a_revoke_does_not_wait_for_other_clients() {
+        let env = Stop::default();
+        let (a, b) = (Stop::default(), Stop::default());
+        let (sa, sb) = (env.or_revoked(&a), env.or_revoked(&b));
+        let _b_running = sb.client_running.as_ref().unwrap().read().await;
+        let _env_running = sb.running.read().await;
+        a.set();
+        let started = tokio::time::Instant::now();
+        assert!(
+            within_idle(Duration::ZERO, &sa, std::future::pending::<()>())
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < CANCEL_GRACE);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_stop_fires_on_either_and_only_its_own() {
+        let env = Stop::default();
+        let (a, b) = (Stop::default(), Stop::default());
+        let (sa, sb) = (env.or_revoked(&a), env.or_revoked(&b));
+        a.set();
+        assert!(sa.is_set() && !sb.is_set() && !env.is_set());
+        sa.wait().await;
+        assert!(sa.cut_reason(Duration::ZERO).contains("revoked"));
+        env.set();
+        assert!(sb.is_set());
+        sb.wait().await;
+    }
 
     /// The future is polled to completion after the cancel, not dropped.
     #[tokio::test(start_paused = true)]

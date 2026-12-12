@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "mw-core"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "mw-net"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1889,11 +1889,13 @@ dependencies = [
 
 [[package]]
 name = "mwsql"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
  "keyring",
+ "libc",
  "mw-core",
  "mwsqlctl",
  "mwsqld",
@@ -1908,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "mwsqlctl"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1931,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "mwsqld"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",

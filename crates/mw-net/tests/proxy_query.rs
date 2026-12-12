@@ -63,13 +63,13 @@ async fn proxy_select_one_through_real_backend() {
             let pool = pool.clone();
             let pol = pol.clone();
             tokio::spawn(async move {
-                let Ok(session) = handshake(&mut sock, "stage_w9", &auth, 1).await else {
+                let Ok(session) = handshake(&mut sock, "stage_w9", &(&auth).into(), 1).await else {
                     return;
                 };
                 let _ = serve_session(
                     &mut sock,
                     "stage_w9",
-                    &session.client_username_seen,
+                    &session.client_username_seen.as_str().into(),
                     &pool,
                     &pol,
                     mw_net::idle::SessionLimits::default(),
@@ -185,13 +185,13 @@ async fn spawn_proxy_opts(
             let (auth, pool) = (auth.clone(), served.clone());
             let limits = limits.clone();
             tokio::spawn(async move {
-                let Ok(s) = handshake(&mut sock, "stage_w9", &auth, 1).await else {
+                let Ok(s) = handshake(&mut sock, "stage_w9", &(&auth).into(), 1).await else {
                     return;
                 };
                 let _ = serve_session(
                     &mut sock,
                     "stage_w9",
-                    &s.client_username_seen,
+                    &s.client_username_seen.as_str().into(),
                     &pool,
                     &Policy::Custom {
                         allow_dml: true,
@@ -1210,13 +1210,13 @@ async fn unreset_connection_pins_profiling_off() {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let (auth, pool) = (auth.clone(), served.clone());
                 tokio::spawn(async move {
-                    let Ok(s) = handshake(&mut sock, "stage_w9", &auth, 1).await else {
+                    let Ok(s) = handshake(&mut sock, "stage_w9", &(&auth).into(), 1).await else {
                         return;
                     };
                     let _ = serve_session(
                         &mut sock,
                         "stage_w9",
-                        &s.client_username_seen,
+                        &s.client_username_seen.as_str().into(),
                         &pool,
                         &Policy::ReadOnly,
                         mw_net::idle::SessionLimits::default(),
@@ -1845,7 +1845,7 @@ impl FakeBackend {
         if self.mute_from.is_some_and(|n| id >= n) {
             std::future::pending::<()>().await;
         }
-        let login = handshake(&mut s, "fake", &auth, id).await.ok()?;
+        let login = handshake(&mut s, "fake", &(&auth).into(), id).await.ok()?;
         self.log("login");
         let login_db = login.database.filter(|d| !d.is_empty());
         let mut db = self

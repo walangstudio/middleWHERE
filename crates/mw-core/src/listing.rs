@@ -53,7 +53,7 @@ pub fn env_row(name: &str, e: &Env) -> String {
         _ => "",
     };
     format!(
-        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s{reset}",
+        "{name}\t{}:{}\t{}\t{}\tdatabase={}\tbastion={}\tcred={}\tport={}\tpool={}\tidle={}s\tquery_timeout={}s\tclients={}{reset}",
         e.backend_host,
         e.backend_port,
         engine_label(e.engine),
@@ -65,5 +65,10 @@ pub fn env_row(name: &str, e: &Env) -> String {
         e.pool.max_size,
         e.pool.idle_timeout_secs,
         e.pool.query_timeout_secs,
+        if e.client_auths.is_empty() {
+            "-".to_string()
+        } else {
+            e.client_auths.keys().cloned().collect::<Vec<_>>().join(",")
+        },
     )
 }

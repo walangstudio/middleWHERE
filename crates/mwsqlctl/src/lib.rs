@@ -162,13 +162,19 @@ pub fn print_token_block(
         eprintln!("    {uri}");
     }
     eprintln!("{bar}\n");
+    write_token(env, token, sink)
+}
+
+/// The token alone, to stdout or the `--token-file`.
+pub fn write_token(env: &str, token: &str, sink: TokenSink) -> anyhow::Result<()> {
     match sink {
         TokenSink::Stdout => println!("{token}"),
         TokenSink::File(p, f) => {
             write_private(&f, &format!("{token}\n")).map_err(|e| {
                 anyhow::anyhow!(
-                    "write the token to {}: {e}. It is lost: run `mwsqlctl grant {cmd_env}` again",
-                    p.display()
+                    "write the token to {}: {e}. It is lost: run `mwsqlctl grant {}` again",
+                    p.display(),
+                    mw_core::mutate::paste_safe(env, "<env>")
                 )
             })?;
         }
